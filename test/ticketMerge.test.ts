@@ -262,6 +262,14 @@ describe("what done looks like, in a ticket that is here", () => {
 		expect(mergedTicket(merge.text, asked("The label is printed", "A second copy goes to the archive", "The lot is stored")).changes).toEqual([]);
 	});
 
+	test("criteria that come with a ticket which is opened again are added open, beside those that are ticked", () => {
+		const first = "It refuses a good dip.\n\n### Done when\n- This dip is taken\n- The same codes as today";
+		const was = here(ticket({ description: first })).replaceAll("- [ ]", "- [x]");
+		const merge = mergedTicket(was, ticket({ description: `${first}\n\n### New on 22 December, and also done when\n- It is compared with the one before it in time` }));
+		expect(merge.changes).toContain("1 criterion new");
+		expect(merge.text).toContain("- [x] The same codes as today\n- [ ] It is compared with the one before it in time");
+	});
+
 	test("a ticket that came in without criteria gets them, also over the template's own line", () => {
 		const now = asked("The label is printed", "The lot is stored");
 		for (const was of [file(ticket()), file(ticket()).replace(/^- \[ \] What must be true.*\n\n/m, "")]) {

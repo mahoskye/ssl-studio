@@ -172,3 +172,156 @@ export function isEnter(changes: readonly { text: string }[], cursors: number): 
 	const breaks = changes.filter((change) => /^\r?\n[ \t]*$/.test(change.text)).length;
 	return breaks > 0 && breaks === cursors && changes.every((change) => change.text === "" || /^\r?\n[ \t]*$/.test(change.text));
 }
+
+/**
+ * The indentation that code on line `line` has to stand level with what is above it: a `level` further in under a statement
+ * that opens a block, or under a bracket that is left open. Not for the end of a block, which has `levelWith`. Empty lines are passed over. Null where the line above does not
+ * end a statement: how far in the rest of one stands is its writer's.
+ */
+export function indentBelow(
+	line: number,
+	textAt: (line: number) => string,
+	codeAt: (line: number) => string | null,
+	words: BlockWords,
+	level: string,
+	comment: (line: number) => boolean = () => false,
+): string | null {
+	let above = line - 1;
+	while (above >= 1 && !textAt(above).trim()) above--;
+	if (above < 1) return "";
+	// A comment of several lines is lined up within itself: where it begins is its place.
+	while (above > 1 && comment(above) && comment(above - 1)) above--;
+	const own = indentOf(textAt(above));
+	if (comment(above)) return own;
+	if (/[([{]\s*$/.test(codeAt(above) ?? textAt(above))) return own + level;
+	// A language whose statements the server says nothing of goes by its lines.
+	if (!words.hold.size) return own;
+	const ended = statementEndingAt(above, codeAt);
+	if (!ended) return null;
+	const at = indentOf(textAt(ended.line));
+	return ended.word && words.hold.has(ended.word) ? at + level : at;
+}
+
+/**
+ * The indentation of a line within a statement that is not at its end: level with the rest above it, and a `level` in
+ * from the line it begins on. For a paste, which has to put it somewhere; typing leaves it to the writer.
+ */
+export function indentWithin(line: number, textAt: (line: number) => string, codeAt: (line: number) => string | null, level: string): string {
+	/** The next line above that has code. */
+	const over = (at: number) => {
+		do at--;
+		while (at >= 1 && !(codeAt(at) ?? textAt(at)).trim());
+		return at;
+	};
+	const above = over(line);
+	if (above < 1) return "";
+	const before = over(above);
+	return indentOf(textAt(above)) + (before >= 1 && !statementEndingAt(before, codeAt) ? "" : level);
+}
+
+/** How a text's lines are set in. */
+export type Tabs = { insertSpaces: boolean; tabSize: number };
+const widthOf = (indent: string, tabSize: number) => [...indent].reduce((width, each) => (each === "\t" ? width + tabSize - (width % tabSize) : width + 1), 0);
+const indentAs = (width: number, { insertSpaces, tabSize }: Tabs) => (insertSpaces ? " ".repeat(width) : "\t".repeat(Math.floor(width / tabSize)) + " ".repeat(width % tabSize));
+
+/**
+ * What a line has to do with the level of its neighbours: it ends a block or goes on with one, and stands `out` of it;
+ * it holds those under it, `in` it; it `begins` one, as `:BEGINCASE` does, which holds nothing but the `:CASE` level
+ * with it; its statement goes on below; or it is no code. `:ELSE` is both out and in.
+ */
+export type LineRole = { out: boolean; in: boolean; begins: boolean; goesOn: boolean; code: boolean };
+const NO_CODE: LineRole = { out: false, in: false, begins: false, goesOn: false, code: false };
+
+/** That of line `line`, by what the server says of its keyword. */
+export function roleOf(line: number, codeAt: (line: number) => string | null, words: BlockWords): LineRole {
+	const code = codeAt(line);
+	// Empty, or a comment and nothing else.
+	if (!code?.trim()) return NO_CODE;
+	const word = /^\s*(:\w+)/.exec(code)?.[1]!.toUpperCase();
+	const ended = statementEndingAt(line, codeAt);
+	return { out: Boolean(word && (words.end.has(word) || words.turn.has(word))), in: Boolean(ended?.word && words.hold.has(ended.word)), begins: Boolean(ended?.word && words.begin.has(ended.word)), goesOn: !ended, code: true };
+}
+
+/** An indentation moved in or out by some columns. What lines something up behind the tabs stays as it is. */
+function movedBy(by: number, indent: string, tabs: Tabs): string {
+	const width = widthOf(indent, tabs.tabSize);
+	const own = tabs.insertSpaces || !indent.startsWith("\t") ? indentAs(width, tabs) : indent;
+	if (by >= 0) return indentAs(by, tabs) + own;
+	let at = 0;
+	while (at < own.length && widthOf(own.slice(0, at), tabs.tabSize) < -by) at++;
+	return own.slice(at);
+}
+
+/**
+ * How far in the first of some lines stood that has lost its indentation, by the lines under it. `filled` are those with
+ * something on them. The next statement tells, and where there is none, the least that a line under it is set in.
+ */
+function lostWidth(lines: readonly string[], filled: readonly number[], tabSize: number, roles?: (line: number) => LineRole): number {
+	const [first, ...under] = filled as [number, ...number[]];
+	if (!under.length) return 0;
+	const width = (line: number) => widthOf(indentOf(lines[line]!), tabSize);
+	const least = under.reduce((a, b) => (width(b) < width(a) ? b : a));
+	const steps = width(least) - (width(least) % tabSize);
+	// Where the statement of the first line ends, if it does.
+	const end = roles ? (filled.find((line) => !roles(line).goesOn) ?? -1) : under.at(-1)!;
+	// A bracket or a string left open at the end of the first line is closed level with it.
+	if (end > first && /[([{"']\s*$/.test(lines[first]!) && /^\s*(?:["']?[)\]}]|["'][,;])/.test(lines[end]!)) return width(end);
+	if (!roles) return steps;
+	const next = end < 0 ? undefined : filled.find((line) => line > end && roles(line).code);
+	// The rest of a statement stands further in than its beginning.
+	if (next === undefined) {
+		// Spaces behind tabs line it up with something in the line above, and the tabs are that line's.
+		const linedUp = /^\t+(?= )/.exec(lines[least]!)?.[0].length;
+		if (roles(first).goesOn && linedUp) return linedUp * tabSize;
+		return roles(first).goesOn || roles(first).in ? Math.max(0, steps - tabSize) : steps;
+	}
+	const { out } = roles(next);
+	return Math.max(0, width(next) - (roles(end).in || (out && roles(end).begins) ? tabSize : 0) + (out ? tabSize : 0));
+}
+
+/** What a string with SQL in it begins with. Most of these words begin a sentence too, "Select a well" or "And then", so something has to be there as well that no sentence has. */
+const SQL_FIRST = /^\s*\(*\s*(?:select|insert into|update|delete from|merge|with|exec(?:ute)?|create|alter|truncate|from|where|(?:(?:inner|left|right|full|cross) )?(?:outer )?join|(?:order|group) by|having|union|and|or|on|set|values)(?=[\s(]|$)/i;
+/** A line that begins with a word of SQL in capitals; a sign that compares, or stands for a value; a table's or a column's name in capitals behind its word. */
+const SQL_SIGN = /^\s*\(*(?:SELECT|INSERT|UPDATE|DELETE|MERGE|FROM|WHERE|(?:(?:INNER|LEFT|RIGHT|FULL|CROSS) )?(?:OUTER )?JOIN|(?:ORDER|GROUP) BY|HAVING|UNION|VALUES|SET)(?=[\s(]|$)|[=<>]|[\s(,]\?(?=[\s,)"']|$)|\b(?:[Ff]rom|[Ii]nto|[Uu]pdate|[Jj]oin|[Tt]able|[Bb]y) [A-Z][A-Z\d_]+\b/m;
+
+/** True where a string that begins on the first of these lines holds SQL. Any quote there may be the one that opens it. */
+const holdsSql = (lines: readonly string[]): boolean =>
+	[...lines[0]!.matchAll(/["'[]/g)].some(({ index }) => {
+		const said = [lines[0]!.slice(index + 1), ...lines.slice(1)].join("\n");
+		return SQL_FIRST.test(said) && SQL_SIGN.test(said);
+	});
+
+/**
+ * The lines of a string that runs over several which a move leaves alone: their blanks are part of what it says. Only
+ * SQL that is set in from the line it begins on was laid out with the code, and moves with it. `from` is how far in
+ * line `first` stood; `within` says of a line that it begins inside a string.
+ */
+function saidAsItIs(lines: readonly string[], within: (line: number) => boolean, first: number, from: number, tabSize: number): boolean[] {
+	const stays = lines.map((line, i) => !line.trim() && within(i));
+	for (let i = 1; i < lines.length; i++) {
+		if (!within(i) || within(i - 1)) continue;
+		let end = i;
+		while (end + 1 < lines.length && within(end + 1)) end++;
+		const begins = i - 1 === first ? from : widthOf(indentOf(lines[i - 1]!), tabSize);
+		// The quote that ends it may stand level with that line.
+		const laidOut = holdsSql(lines.slice(i - 1, end + 1)) && lines.slice(i, end + 1).every((line, n, all) => !line.trim() || (n === all.length - 1 && /^\s*["'\]]/.test(line)) || widthOf(indentOf(line), tabSize) > begins);
+		if (!laidOut) stays.fill(true, i, end + 1);
+	}
+	return stays;
+}
+
+/**
+ * A copied block, moved as a whole so that its first line stands at `indent`. That line has mostly lost its own
+ * indentation, since it is copied from where its text begins (`lostWidth`). Null where there is nothing but blanks.
+ * `within` says of a line that it begins inside a string (`saidAsItIs`).
+ */
+export function blockAt(copied: string, indent: string, tabs: Tabs, roles?: (line: number) => LineRole, within: (line: number) => boolean = () => false): string | null {
+	const lines = copied.split(/\r\n?|\n/);
+	const filled = lines.flatMap((line, i) => (line.trim() ? [i] : []));
+	const [first] = filled;
+	if (first === undefined) return null;
+	const from = widthOf(indentOf(lines[first]!), tabs.tabSize) || lostWidth(lines, filled, tabs.tabSize, roles);
+	const by = widthOf(indent, tabs.tabSize) - from;
+	const stays = saidAsItIs(lines, within, first, from, tabs.tabSize);
+	return lines.map((line, i) => (stays[i] ? line : !line.trim() ? "" : (i === first ? indent : movedBy(by, indentOf(line), tabs)) + line.slice(indentOf(line).length))).join("\n");
+}

@@ -48,7 +48,7 @@ invariants:
 | `W1` | [Shell & Menus](shell-chrome-menus-and-navigation.md) | 17 of 61 | Layout docking, cascading menus, QuickPick, keys (0032, 0044) |
 | `W2` | [Editor & LSP](code-editor-lsp-and-formatting.md) | 15 of 77 | Monaco, LSP silence recovery, opt-in formatting, tabs (0054) |
 | `W2` | [Explorer & Files](explorer-and-workspace-files.md) | 10 of 68 | File tree, watcher, atomic file ops, lossless moves (0009, 0021) |
-| `W2` | [Git & Review](source-control-and-review.md) | 24 of 73 | Multi-repo Git backend/panel, gutter marks, diff review (0022) |
+| `W2` | [Git & Review](source-control-and-review.md) | 25 of 74 | Multi-repo Git backend/panel, gutter marks, diff review (0022) |
 | `W2` | [Search & Replace](search-and-replace.md) | 4 of 62 | Workspace regex/glob search, safe replace & RO skips (0050) |
 | `W2` | [Local History](local-history-and-snapshots.md) | 1 of 54 | SQLite snapshots, size limits, timeline diff & restore (0052) |
 | `W3` | [Markdown Live](markdown-live-preview-and-inspector.md) | 11 of 64 | CM6 live preview, inspector, wiki links, templater (0028, 0041) |
@@ -58,7 +58,7 @@ invariants:
 | `W3` | [Planning Mode](planning-mode-and-flowcharts.md) | 14 of 69 | Flowchart plans, ELK chart, drift check, plan build (0005, 0033) |
 | `W4` | [Agent & Tidy](agent-integration-and-tidy.md) | 12 of 67 | OpenCode adapter, SQLite threads, SSL tidy checks (0004, 0013) |
 | `W4` | [Health & Diag](health-problems-and-output.md) | 7 of 65 | Health, Problems, Output channels, Document Outline (0018, 0047) |
-| `W4` | [Reference](reference-panel-and-read-assist.md) | 1 of 58 | Built-in SSL reference catalog & Read Assist (0003, 0032) |
+| `W4` | [Reference](reference-panel-and-read-assist.md) | 2 of 58 | Built-in SSL reference catalog & Read Assist (0003, 0032) |
 | `W4` | [Terminal & Self](integrated-terminal-and-selftest.md) | 3 of 59 | Integrated PTY terminal, system info & IDE self-test (0001) |
 
 ---

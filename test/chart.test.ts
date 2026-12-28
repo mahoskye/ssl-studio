@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { estimateWidth } from "../src/view/graph/canvas";
 import { alignPlanNodes, batchOffsetPlanNodes } from "../src/view/plan/assist";
-import { applyRouteOffsets, backEdges, besideLine, chartGraph, codeIndicator, compactRoutes, cycleEdge, describeEdge, describeNode, edgeHandles, edgeMidpoint, endsDrawnIn, FAR_LETTERS, fitRegionBounds, KEYS, labelPoint, leastHiding, LINE, namesBeside, NO_WORDS, offsetFor, onDiamond, orthogonalRoute, placeEdgeLabel, REGION_PADDING, rerouteMovedEdge, routeOf, sizeNode, standsOff, statusMark, statusWords, wordsFromAfar, wrapText } from "../src/view/plan/chart";
+import { alongLine, applyRouteOffsets, backEdges, besideLine, chartGraph, codeIndicator, compactRoutes, cycleEdge, describeEdge, describeNode, edgeHandles, edgeMidpoint, endsDrawnIn, FAR_LETTERS, fitRegionBounds, KEYS, labelPoint, leastHiding, LINE, namesBeside, NO_WORDS, offsetFor, onDiamond, orthogonalRoute, placeEdgeLabel, REGION_PADDING, rerouteMovedEdge, routeOf, sizeNode, standsOff, statusMark, statusWords, wordsFromAfar, wrapText } from "../src/view/plan/chart";
 import { parsePlan, type NodeKind, type Plan } from "../src/view/plan/model";
 
 const read = (path: string) => parsePlan(readFileSync(join(import.meta.dir, "..", path), "utf8")).plan!;
@@ -526,6 +526,10 @@ describe("loop route compaction and manual wire segment handles", () => {
 		// Where each hides something it is the smaller thing.
 		expect(leastHiding(places.slice(0, 2), 50, [step, name])).toBe(places[1]);
 		expect(leastHiding([], 50, [step])).toBeUndefined();
+		// Nor does it lie on the arrow beside it, that it would seem to belong to: each stretch of that one counts.
+		const beside = alongLine([{ x: 20, y: 0 }, { x: 20, y: 28 }, { x: 180, y: 28 }], 8);
+		expect(beside).toEqual([{ x: 16, y: -4, width: 8, height: 36 }, { x: 16, y: 24, width: 168, height: 8 }]);
+		expect(leastHiding(places, 50, beside)).toBe(places[1]);
 	});
 
 	test("offsetFor respects layout orientation and rerouteMovedEdge translates rigid moves vs re-routing moved endpoints", () => {

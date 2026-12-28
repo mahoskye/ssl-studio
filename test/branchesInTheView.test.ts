@@ -6,7 +6,7 @@ import { stashName } from "../src/shared/gitStatus";
 import { DEFAULT_SETTINGS, type GitBranchesResult } from "../src/shared/protocol";
 import { connectTestRpc, dialogs, disconnectTestRpc, documents, files, first, openFile, resetAll, setState, state, textOf } from "./viewWithFakeServer";
 
-const { gitMergeBranchForRepo, gitStashForRepo, gitSwitchBranchForRepo } = await import("../src/view/commands");
+const { gitCheckoutAtForRepo, gitCreateBranchForRepo, gitMergeBranchForRepo, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
 const { openConflict, refreshGit, showSide } = await import("../src/view/git");
 const { wrapsLines } = await import("../src/view/project");
 const { closeReview, currentReviewSync, openReview } = await import("../src/view/editor/Review");
@@ -38,6 +38,7 @@ beforeEach(() => {
 	first.answers = (method, args) => {
 		calls.push({ method, args });
 		if (method === "gitBranches") return branches;
+		if (method === "gitHeadSha") return "b".repeat(40);
 		if (method === "docs") return [];
 		if (method === "gitCheckout") return { ok: true, message: `Switched to ${args[0]}` };
 		return undefined;
@@ -59,6 +60,121 @@ describe("branches", () => {
 		dialogs.quickPick = ({ items }) => items.find((item) => item.label === "origin/main")!.value;
 		await gitSwitchBranchForRepo("/ws");
 		expect(called("gitCheckout")).toEqual([["main", "/ws", "origin"]]);
+	});
+
+	test("[REQ-34] a tag is checked out from the list of branches, and commits that are on no branch are asked about before", async () => {
+		let made = true;
+		const before = first.answers;
+		first.answers = (method, args) => {
+			if (method === "gitCheckoutAt") return calls.push({ method, args }), { ok: true, message: "Switched to v2.4.0, commit 7c05035, on no branch." };
+			if (method === "gitCreateBranch") return calls.push({ method, args }), { ok: made, message: "Made." };
+			if (method === "gitTags") return [{ name: "v2.4.0", time: 1, sha: "7c05035" }];
+			if (method === "gitRecentLog") return [{ sha: "a".repeat(40), shortSha: "aaaaaaa", subject: "Now", time: 2 }, { sha: "3292043970".padEnd(40, "0"), shortSha: "3292043", subject: "Before", time: 1 }];
+			return before(method, args);
+		};
+		const picks: ((items: any[]) => any)[] = [];
+		dialogs.quickPick = ({ items }) => picks.shift()!(items);
+		const named = (label: string) => (items: any[]) => items.find((item) => item.label === label)!.value;
+		picks.push(named("Switch to a tag or commit…"), named("v2.4.0"));
+		await gitSwitchBranchForRepo("/ws");
+		expect(called("gitCheckoutAt")).toEqual([["refs/tags/v2.4.0", "/ws"]]);
+		// A commit is found by as much of its id as somebody has, and the one that the folder is at is not offered.
+		picks.push((items) => (expect(items.some((item) => item.label === "Now")).toBe(false), items.find((item) => item.keywords?.includes("3292043970"))!.value));
+		await gitCheckoutAtForRepo("/ws");
+		expect(called("gitCheckoutAt")[1]).toEqual(["3292043970".padEnd(40, "0"), "/ws"]);
+
+		// Two commits are on no branch: to stay, to make a branch for them, or to leave them.
+		branches = { ...branches, current: "bbbbbbb", alone: 2 };
+		const asked: [string, readonly string[]][] = [];
+		const answers = [null, "Create branch…", "Leave them"];
+		dialogs.choose = (question, options) => (asked.push([question, options!]), answers.shift() ?? null);
+		dialogs.ask = () => "kept";
+		const away = [() => gitSwitchBranchForRepo("/ws"), () => gitCheckoutAtForRepo("/ws", { ref: "refs/tags/v2.4.0", name: "v2.4.0" })];
+		for (const go of away) {
+			answers.splice(0, 3, null, "Create branch…", "Leave them");
+			calls.length = 0;
+			const gone = () => called("gitCheckout").length + called("gitCheckoutAt").length;
+			// Stayed; with a branch for them the way goes on to where one wanted to go, and not without one that git refused.
+			for (const [name, times] of [[undefined, 0], ["kept", 1], [undefined, 2]] as const) {
+				picks.push(named("feature/a"));
+				await go();
+				expect([gone(), called("gitCreateBranch").at(-1)?.[0]]).toEqual([times, times ? "kept" : name]);
+			}
+			made = false;
+			answers.push("Create branch…");
+			picks.push(named("feature/a"));
+			await go();
+			made = true;
+			expect(gone()).toBe(2);
+			picks.length = 0;
+		}
+		expect(new Set(asked.map(([question]) => question))).toEqual(new Set(["2 commits made here are on no branch. Once you leave them, they are listed nowhere."]));
+		// A branch that begins elsewhere leaves them too; one that begins here takes them along.
+		answers.splice(0, 3, null);
+		calls.length = 0;
+		await gitCreateBranchForRepo("/ws", { ref: "refs/tags/v2.4.0", name: "v2.4.0" });
+		expect(called("gitCreateBranch")).toEqual([]);
+		await gitCreateBranchForRepo("/ws");
+		expect(called("gitCreateBranch").length).toBe(1);
+		// Chosen in the graph, the commit one stands on is here as well: one question, which is for the name.
+		calls.length = 0;
+		asked.length = 0;
+		await gitCreateBranchForRepo("/ws", { ref: "b".repeat(40), name: "bbbbbbb" });
+		expect([asked, called("gitCreateBranch").map(([name, , ref]) => [name, ref])]).toEqual([[], [["kept", undefined]]]);
+	});
+
+	test("[REQ-09] the latest stash is popped with one command, and only a repository that has one is meant", async () => {
+		const before = first.answers;
+		const status = (more: object) => ({ branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [], ...more });
+		let stashed = ["/wells"];
+		const repo = (root: string) => ({ root, name: root.slice(1), folderRoots: [root], status: status(stashed.includes(root) ? { stashes: 1 } : {}) });
+		first.answers = (method, args) => {
+			if (method === "gitRepos") return [repo("/ws"), repo("/wells")];
+			if (method === "gitStatus") return status({});
+			if (method !== "gitStash") return before(method, args);
+			calls.push({ method, args });
+			return { ok: true, message: "Back.", entries: stashed.length ? [{ ref: "stash@{0}", message: "On main: rain", id: "b".repeat(40) }] : [] };
+		};
+		setState((s) => void s.workspace!.folders!.push({ path: "/wells", name: "wells", primary: false }));
+		flush();
+		const lists: string[] = [];
+		const rows: string[] = [];
+		dialogs.quickPick = ({ title, items }: any) => (lists.push(title!), rows.push(...items.map((each: any) => each.detail ?? each.label)), null);
+		await refreshGit();
+		flush();
+		const pop = async () => (runCommand("git-stash-pop"), await new Promise((done) => setTimeout(done, 30)));
+		await pop();
+		expect([lists, called("gitStash").filter(([what]) => what === "pop")]).toEqual([[], [["pop", "stash@{0}", "/wells", { id: "b".repeat(40) }]]]);
+		// Of two that have one it is asked which.
+		stashed = ["/ws", "/wells"];
+		await refreshGit();
+		flush();
+		await pop();
+		expect(lists).toEqual(["Select repository — Pop Latest Stash"]);
+		// With none there is nothing to choose a repository for.
+		stashed = [];
+		await refreshGit();
+		flush();
+		await pop();
+		expect([lists.length, said().at(-1)]).toEqual([1, "Nothing is stashed."]);
+		// Text that is not saved yet can be put aside: whether to save it is asked on the way.
+		calls.length = rows.length = 0;
+		files.disk.set("/wells/src/Dip.ssl", { text: ":RETURN 1;", mtime: 1 });
+		await openFile("/wells/src/Dip.ssl", { keep: true });
+		setState((s) => void (s.dirty["/wells/src/Dip.ssl"] = true));
+		flush();
+		runCommand("git-stash");
+		await new Promise((done) => setTimeout(done, 30));
+		expect([said().filter((text) => text.includes("Nothing has changed")), called("gitStash").map(([, , root]) => root)]).toEqual([[], ["/wells"]]);
+		expect(rows).toEqual(["Not saved yet: Dip.ssl"]);
+		documents.delete("/wells/src/Dip.ssl");
+		setState((s) => void (s.dirty = {}));
+		lists.length = 1;
+		// Something was put aside in a terminal, and the window has not heard of it: git is asked before that is said.
+		stashed = ["/ws"];
+		calls.length = 0;
+		await pop();
+		expect([lists.length, called("gitStash").filter(([what]) => what === "pop").map(([, , root]) => root)]).toEqual([1, ["/ws"]]);
 	});
 
 	test("A merge that git did not commit is shown as what it is, and the files are read again", async () => {

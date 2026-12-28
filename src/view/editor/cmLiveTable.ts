@@ -36,6 +36,8 @@ import {
 	sortTableByColumn,
 	stepTableCell,
 	emptyCellsEdits,
+	markedAfter,
+	tableStepOn,
 	tableCellTextEdit,
 	updateTableCell,
 	type MarkdownTable,
@@ -44,7 +46,6 @@ import {
 	type TableEdit,
 } from "../../shared/markdownTables";
 import { baseName, relativeTo } from "../../shared/paths";
-import type { RowMenuEntry } from "../../shared/contextMenu";
 import { backend, fileExists, inApp } from "../backend";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { pasteIntoBox } from "../clipboard";
@@ -52,6 +53,8 @@ import { canonical, folderForPath, historyChanged, isPathReadOnly, notify, setSt
 import { byTheBox, keepDrawn } from "./cmBoxState";
 import { boxesFollowed, goesOnIn, placeUnder, type BoxWidget } from "./cmFollowBoxes";
 import { createWithText } from "../templater";
+import { sayNoStep } from "./liveBridge";
+import { COPY, tableMenu } from "./tableMenu";
 import { createTextareaCompleter, type TextareaCompleter } from "./cmCompletion";
 import {
 	followRenderedAnchor,
@@ -524,9 +527,15 @@ export class TableWidget extends WidgetType implements BoxWidget {
 
 		const dispatchEdit = (edit: TableEdit | null, nextFocus?: { row: number; col: number; select?: boolean } | null) => {
 			if (!edit) return;
-			if (nextFocus !== undefined) ctrl.pendingFocus = nextFocus;
 			const curFrom = Math.min(ctrl.from, ctrl.view.state.doc.length);
 			const curTo = Math.min(ctrl.to, ctrl.view.state.doc.length);
+			// Lined up already, or in that order: Undo would take back what nobody saw.
+			if (ctrl.view.state.sliceDoc(curFrom, curTo) === edit.text) {
+				ctrl.movedTo = null;
+				if (nextFocus) ctrl.openCell(nextFocus.row, nextFocus.col, { select: nextFocus.select, atEnd: !nextFocus.select });
+				return;
+			}
+			if (nextFocus !== undefined) ctrl.pendingFocus = nextFocus;
 			ctrl.selfDispatching = true;
 			try {
 				ctrl.view.dispatch({
@@ -1517,10 +1526,25 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			findCellEl(row, col)?.scrollIntoView({ block: "nearest", inline: "nearest" });
 		};
 
-		root.__liveFormat = () => {
+		root.__liveTable = (step, on) => {
 			const latest = latestTable();
 			if (!latest || ctrl.readMode) return false;
-			dispatchEdit(formatTable(latest, 0, 0), null);
+			const cells = on ?? ctrl.selectedRange;
+			const { row, col } = cells ? { row: cells.minRow, col: cells.minCol } : (ctrl.activeCell ?? { row: 0, col: 0 });
+			const several = cells && (cells.maxRow > row || cells.maxCol > col);
+			if (step === "md-table-format") return dispatchEdit(formatTable(latest, row, col), null), true;
+			if (step === "md-table-sort-asc" || step === "md-table-sort-desc") return sortByColumnInPlace(col, step === "md-table-sort-asc" ? "asc" : "desc"), true;
+			const edit = tableStepOn(step, latest, cells ?? { minRow: row, maxRow: row, minCol: col, maxCol: col });
+			if (!edit) return sayNoStep(step, { row }), false;
+			const stay = several ? markedAfter(step, cells) : null;
+			ctrl.selectedRange = stay;
+			dispatchEdit(edit, stay ? null : { row: edit.focusRow, col: edit.focusCol, select: Boolean(edit.selectCell) });
+			if (stay) {
+				ctrl.selectedRange = stay;
+				ctrl.rangeAnchor = { row: stay.minRow, col: stay.minCol };
+				applyRangeClasses();
+				root.focus({ preventScroll: true });
+			}
 			return true;
 		};
 
@@ -1761,75 +1785,7 @@ export class TableWidget extends WidgetType implements BoxWidget {
 			e.stopPropagation();
 			const row = Number(cell.dataset.row);
 			const col = Number(cell.dataset.col);
-			const align = t.alignments[col] ?? "none";
-			const hasRange = Boolean(ctrl.selectedRange);
-			const COPY_TSV = hasRange ? "Copy selection as TSV" : "Copy table as TSV";
-			const COPY_CSV = hasRange ? "Copy selection as CSV" : "Copy table as CSV";
-			const EXPORT_CSV = "Export .csv…";
-			const EMPTY = "Clear selected cells";
-
-			const ROW_ABOVE = "Insert row above";
-			const ROW_BELOW = "Insert row below";
-			const COL_LEFT = "Insert column left";
-			const COL_RIGHT = "Insert column right";
-			const MOVE_ROW_UP = "Move row up";
-			const MOVE_ROW_DOWN = "Move row down";
-			const MOVE_COL_LEFT = "Move column left";
-			const MOVE_COL_RIGHT = "Move column right";
-			const ALIGN_LEFT = "Align left";
-			const ALIGN_CENTER = "Align center";
-			const ALIGN_RIGHT = "Align right";
-			const SORT_ASC = "Sort ascending (A–Z)";
-			const SORT_DESC = "Sort descending (Z–A)";
-			const DEL_ROW = "Delete row";
-			const DEL_COL = "Delete column";
-
-			const copyKey = displayKeyForPlatform("ctrl+c", isMacPlatform());
-			const entries: RowMenuEntry[] = ctrl.readMode
-				? [
-						{ label: COPY_TSV, value: COPY_TSV, keys: hasRange ? copyKey : undefined },
-						COPY_CSV,
-						"separator",
-						EXPORT_CSV,
-					]
-				: [
-						ROW_ABOVE,
-						ROW_BELOW,
-						COL_LEFT,
-						COL_RIGHT,
-						"separator",
-						{
-							label: "Move",
-							children: [
-								{ label: MOVE_ROW_UP, value: MOVE_ROW_UP, disabled: row <= 1 },
-								{ label: MOVE_ROW_DOWN, value: MOVE_ROW_DOWN, disabled: row <= 0 || row >= t.rows.length - 1 },
-								"separator",
-								{ label: MOVE_COL_LEFT, value: MOVE_COL_LEFT, disabled: col <= 0 },
-								{ label: MOVE_COL_RIGHT, value: MOVE_COL_RIGHT, disabled: col >= t.alignments.length - 1 },
-							],
-						},
-						{
-							label: "Align column",
-							children: [
-								{ label: ALIGN_LEFT, value: ALIGN_LEFT, checked: align === "left" },
-								{ label: ALIGN_CENTER, value: ALIGN_CENTER, checked: align === "center" },
-								{ label: ALIGN_RIGHT, value: ALIGN_RIGHT, checked: align === "right" },
-							],
-						},
-						{
-							label: "Sort column",
-							children: [SORT_ASC, SORT_DESC],
-						},
-						"separator",
-						{ label: DEL_ROW, value: DEL_ROW, danger: true, disabled: row <= 0 || t.rows.length <= 1 },
-						{ label: DEL_COL, value: DEL_COL, danger: true, disabled: t.alignments.length <= 1 },
-						"separator",
-						...(hasRange ? [{ label: EMPTY, value: EMPTY, keys: "Delete" }] : []),
-						{ label: COPY_TSV, value: COPY_TSV, keys: hasRange ? copyKey : undefined },
-						COPY_CSV,
-						EXPORT_CSV,
-					];
-
+			const { entries, cells } = tableMenu(t, row, col, ctrl.selectedRange, ctrl.readMode);
 			const at = { x: e.clientX, y: e.clientY };
 			const box = ctrl.activeTextarea && ctrl.activeTextarea.isConnected ? ctrl.activeTextarea : undefined;
 			const startEpoch = workspaceResetEpoch();
@@ -1837,31 +1793,13 @@ export class TableWidget extends WidgetType implements BoxWidget {
 				const { chooseFromMenu } = await import("../panels/RowMenu");
 				const picked = await chooseFromMenu("Table actions", entries, at, box ? { box } : {});
 				if (!picked || !root.isConnected || workspaceResetEpoch() !== startEpoch) return;
-				if (picked === COPY_TSV) return void copyDelimited("tsv", ctrl.selectedRange);
-				if (picked === COPY_CSV) return void copyDelimited("csv", ctrl.selectedRange);
-				if (picked === EXPORT_CSV) return void exportCsv(ctrl.selectedRange);
-				const cur = latestTable();
-				if (!cur || ctrl.readMode) return;
-				if (picked === EMPTY) return emptyMarked();
-				const runEdit = (edit: TableEdit | null) => {
-					if (!edit) return;
-					dispatchEdit(edit, { row: edit.focusRow, col: edit.focusCol, select: Boolean(edit.selectCell) });
-				};
-				if (picked === ROW_ABOVE) runEdit(insertTableRow(cur, row, "above"));
-				else if (picked === ROW_BELOW) runEdit(insertTableRow(cur, row, "below"));
-				else if (picked === COL_LEFT) runEdit(insertTableColumn(cur, row, col, "left"));
-				else if (picked === COL_RIGHT) runEdit(insertTableColumn(cur, row, col, "right"));
-				else if (picked === MOVE_ROW_UP) runEdit(moveTableRow(cur, row, col, -1));
-				else if (picked === MOVE_ROW_DOWN) runEdit(moveTableRow(cur, row, col, 1));
-				else if (picked === MOVE_COL_LEFT) runEdit(moveTableColumn(cur, row, col, -1));
-				else if (picked === MOVE_COL_RIGHT) runEdit(moveTableColumn(cur, row, col, 1));
-				else if (picked === ALIGN_LEFT) runEdit(setTableAlignment(cur, row, col, "left"));
-				else if (picked === ALIGN_CENTER) runEdit(setTableAlignment(cur, row, col, "center"));
-				else if (picked === ALIGN_RIGHT) runEdit(setTableAlignment(cur, row, col, "right"));
-				else if (picked === SORT_ASC) sortByColumnInPlace(col, "asc");
-				else if (picked === SORT_DESC) sortByColumnInPlace(col, "desc");
-				else if (picked === DEL_ROW) runEdit(deleteTableRow(cur, row, col));
-				else if (picked === DEL_COL) runEdit(deleteTableColumn(cur, row, col));
+				if (picked === COPY.tsv) return void copyDelimited("tsv", ctrl.selectedRange);
+				if (picked === COPY.csv) return void copyDelimited("csv", ctrl.selectedRange);
+				if (picked === COPY.file) return void exportCsv(ctrl.selectedRange);
+				if (ctrl.readMode) return;
+				if (picked === COPY.empty) return emptyMarked();
+				if (picked === "md-table-sort-asc" || picked === "md-table-sort-desc") return sortByColumnInPlace(col, picked === "md-table-sort-asc" ? "asc" : "desc");
+				root.__liveTable?.(picked, cells);
 			})();
 		});
 

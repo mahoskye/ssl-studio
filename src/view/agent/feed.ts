@@ -136,6 +136,15 @@ export function lastAsked(entries: readonly Pick<Entry, "role" | "text">[]): str
 	return asked.findLast((text) => text !== GO_ON) ?? "";
 }
 
+/** Whether the agent has done or said anything of the last question, also after it was told to go on with that. */
+export function hasBegun(entries: readonly Pick<Entry, "role" | "text" | "meta">[]): boolean {
+	const asked = entries.findLastIndex((entry) => entry.role === "user" && questionParts(entry.text).asked.trim() !== GO_ON);
+	return entries.slice(asked + 1).some((entry) => entry.role === "agent" || entry.meta?.startsWith("step"));
+}
+
+/** What to ask to have a question done after all that got no whole answer: to go on, or, where there is nothing to go on with, the same again. */
+export const askedNext = (entries: readonly Pick<Entry, "role" | "text" | "meta">[], inSession: boolean): string => (inSession && hasBegun(entries) ? GO_ON : lastAsked(entries));
+
 const times = (n: number) => (n === 1 ? "once" : n === 2 ? "twice" : `${n} times`);
 const files = (n: number) => `${n} ${n === 1 ? "file" : "files"}`;
 

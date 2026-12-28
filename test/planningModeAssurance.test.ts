@@ -497,6 +497,9 @@ describe("Planning Mode — ELK Geometry, Direct Editing, Layout & Selection", (
 				}
 			}
 		}
+		// The bar of a way out is 233 wide with its words, and 127 without. Taken for wider, it found no room beside its own arrow.
+		expect(2 * floatBarHalfWidth("edge", false)).toBeWithin(233, 260);
+		expect(2 * floatBarHalfWidth("edge", true)).toBeWithin(127, 150);
 		// Ultra-narrow pane centers safely rather than inverting min/max
 		expect(clampFloatBarLeft(10, 200, 140, 8)).toBe(100);
 	});

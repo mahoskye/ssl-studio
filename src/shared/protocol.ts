@@ -323,7 +323,8 @@ export type GitBranchInfo = { name: string; current: boolean; upstream?: string;
  * `remote`: branches a remote has, as last fetched, and that have no branch of their name here. `name` is without the remote.
  * `further`: those that have gone on since the branch `of` here, by their whole names, and by how many commits.
  */
-export type GitBranchesResult = { current: string; branches: GitBranchInfo[]; remote: { name: string; remote: string; lastSubject?: string }[]; further: { name: string; of: string; behind: number }[] };
+/** `alone`: on no branch, how many commits here are on none and under no tag. They are lost from sight when another place is gone to. */
+export type GitBranchesResult = { alone?: number; current: string; branches: GitBranchInfo[]; remote: { name: string; remote: string; lastSubject?: string }[]; further: { name: string; of: string; behind: number }[] };
 export type GitActionResult = { ok: boolean; message: string };
 /** The sides of a file in conflict: how large each is, null where that side removed it. */
 /** Which text of a file: the last commit's, the staged one, or of a file in conflict what both began with, ours and theirs. */
@@ -647,6 +648,8 @@ export interface BackendApi {
 	/** Switches to an existing local Git branch. */
 	/** `remote`: the branch is only on that remote. It is made here too, and follows it. */
 	gitCheckout(branch: string, repoRoot?: string, remote?: string): Promise<GitActionResult>;
+	/** Checks out a tag, a commit or where a branch stands (`refs/…`, or a commit's id), on no branch. */
+	gitCheckoutAt(place: string, repoRoot?: string): Promise<GitActionResult>;
 	/** Pushes, pops, applies (optionally by validated `stash@{n}` ref in `message`), or lists local Git stash entries. */
 	gitStash(action: GitStashAction, message?: string, repoRoot?: string, options?: GitStashOptions): Promise<GitStashResult>;
 	/** Makes a branch where the folder stands, or at a tag, a branch or a commit, and switches to it. */

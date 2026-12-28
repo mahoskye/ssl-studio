@@ -2,7 +2,7 @@
 // Left: the language server and the Agent, compact status dots; then the Git branch and the Problems counts (ADR 0049).
 // Right: view-appropriate essentials only (hides text/JSON metadata in visual modes;
 // keeps encoding, LF/CRLF, cursor, and clickable Language Mode selector in code/text views).
-import { stepUnderWay } from "../shared/gitStatus";
+import { standsOn, stepUnderWay } from "../shared/gitStatus";
 import { Icon } from "./Icon";
 import { NoticeBell } from "./Notices";
 import { createEffect, createMemo, createSignal, Show } from "solid-js";
@@ -416,8 +416,8 @@ export function StatusBar() {
 					return (
 						<button
 							class="item git-item"
-							title={`${repoPrefix()}On the branch ${branchText()}; ${countSummary()}. Show Source control.`}
-							aria-label={`${repoPrefix()}Branch ${activeSt()?.branch || "none"}${activeSt()?.ahead ? `, ${activeSt()!.ahead} ahead` : ""}${activeSt()?.behind ? `, ${activeSt()!.behind} behind` : ""}${stepUnderWay(activeSt())}, ${countSummary()}. Show Source control.`}
+							title={`${repoPrefix()}${standsOn(activeSt(), branchText())}; ${countSummary()}. Show Source control.`}
+							aria-label={`${repoPrefix()}${standsOn(activeSt(), activeSt()?.branch)}${activeSt()?.ahead ? `, ${activeSt()!.ahead} ahead` : ""}${activeSt()?.behind ? `, ${activeSt()!.behind} behind` : ""}${stepUnderWay(activeSt())}, ${countSummary()}. Show Source control.`}
 							onClick={() => showPanel("git")}
 						>
 							<Icon name="git-branch" />

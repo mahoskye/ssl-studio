@@ -629,7 +629,7 @@ const { getSchemaHoverProviders, openSchemaAtCursor } = (await import(`${schemaH
 const { LEGEND, semanticRules, translateTokens } = await import("../src/view/editor/semantic");
 const { packTabs, unpackTabs } = await import("../src/view/editor/sessionTabs");
 const { toggleSslComment } = await import("../src/view/editor/sslComments");
-const { installFormatterIndent } = await import("../src/view/editor/sslIndent");
+const { installFormatterIndent, installPasteAndIndent } = await import("../src/view/editor/sslIndent");
 const { tabLabels } = await import("../src/view/editor/tabs");
 const { resetGrammarForTest } = await import("../src/view/editor/textmate");
 const { bindable, defaultKeysForPlatform, effectiveKeys, keysOf } = await import("../src/view/keys");
@@ -1974,12 +1974,8 @@ describe("View, LSP Session & Editor Spec Backing (All Remaining View IDs)", () 
 			const after = options.before ?? "";
 			return pressed(";", text.split("\n").map((line, i) => (at.includes(i + 1) ? `${line.slice(0, line.length - after.length)};${after}` : line)), at, options);
 		};
-		const pressed = async (key: string, lines: string[], at: number[], options: Options) => {
-			const model = createFakeModel(lines.join("\n"), "ssl", makeUri("file", "/ws/enter.ssl"));
-			if (options.spaces) model.updateOptions({ insertSpaces: true, tabSize: options.spaces });
-			// As the editor's own: an edit leaves the lines under it unread, and reading a line reads those above it.
-			const stale = new Set(at);
-			if (options.edited) stale.add(options.edited);
+		/** Has a model read by the grammar. As the editor's own: an edit leaves the lines under it unread, and reading a line reads those above it. */
+		const readable = (model: any, stale: Set<number>) => {
 			model.tokenization = {
 				isCheapToTokenize: (line: number) => ![...stale].some((old) => old < line),
 				forceTokenization: (line: number) => void stale.forEach((old) => old <= line && stale.delete(old)),
@@ -1993,7 +1989,21 @@ describe("View, LSP Session & Editor Spec Backing (All Remaining View IDs)", () 
 						getStandardTokenType: (i: number) => (tokens[i * 2 + 1]! & 0x300) >>> 8,
 					};
 				},
+				getTokenTypeIfInsertingCharacter(line: number, column: number, put: string) {
+					let stack: any = null;
+					for (const above of model.getLinesContent().slice(0, line - 1)) stack = grammar.tokenizeLine2(above, stack, 500).ruleStack;
+					const text = model.getLineContent(line);
+					const { tokens } = grammar.tokenizeLine2(text.slice(0, column - 1) + put + text.slice(column - 1), stack, 500);
+					const at = [...tokens.keys()].filter((i) => i % 2 === 0 && tokens[i]! <= column - 1).at(-1)!;
+					return (tokens[at + 1]! & 0x300) >>> 8;
+				},
 			};
+			return model;
+		};
+		const pressed = async (key: string, lines: string[], at: number[], options: Options) => {
+			const model = createFakeModel(lines.join("\n"), "ssl", makeUri("file", "/ws/enter.ssl"));
+			if (options.spaces) model.updateOptions({ insertSpaces: true, tabSize: options.spaces });
+			readable(model, new Set([...at, ...(options.edited ? [options.edited] : [])]));
 			let cb!: (e: any) => void;
 			let cursors = at.map((line) => [line, model.getLineMaxColumn(line) - (options.before?.length ?? 0)] as const).map(([line, column]) => new FakeSelection(line, column, line, column));
 			const disp = installFormatterIndent({
@@ -2073,10 +2083,129 @@ describe("View, LSP Session & Editor Spec Backing (All Remaining View IDs)", () 
 			expect((await end(":IF a;\n\t:ENDIF x", [2], { before: " x" })).text).toBe(":IF a;\n\t:ENDIF; x");
 			expect((await end(":IF a;\n\t:ENDIF", [2], { locked: true })).text).toBe(":IF a;\n\t:ENDIF;");
 			expect(formatCalls).toBe(0);
+
+			// "Paste and Indent": `¦` is the cursor, or the two ends of what is selected.
+			const { monaco } = await import("../src/view/editor/monaco");
+			const { createModel } = monaco.editor;
+			const page = new EventTarget();
+			const paste = async (text: string, copied: string | null, options: Options & { language?: string; lineOf?: string; twice?: boolean } = {}) => {
+				const [a, b = a] = [...text.matchAll(/¦/g)].map((mark, i) => {
+					const above = text.slice(0, mark.index).replaceAll("¦", "").split("\n");
+					return i < 2 ? { line: above.length, column: above.at(-1)!.length + 1 } : null!;
+				});
+				const model = readable(createFakeModel(text.replaceAll("¦", ""), options.language ?? "ssl", makeUri("file", "/ws/paste.ssl")), new Set());
+				if (options.spaces) model.updateOptions({ insertSpaces: true, tabSize: options.spaces });
+				let action: any;
+				let plain = "";
+				let held: any = null;
+				Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText: async () => (copied === null ? Promise.reject(new Error("no")) : copied) } });
+				(monaco.editor as any).createModel = (own: string, language: string) => readable(createFakeModel(own, language, makeUri("inmemory", "/paste")), new Set());
+				const disp = installPasteAndIndent({
+					addAction: (each: any) => ((action = each), { dispose() {} }),
+					getModel: () => held ?? model,
+					getContainerDomNode: () => ({ ownerDocument: page }),
+					hasTextFocus: () => true,
+					getOption: () => options.locked ?? false,
+					getSelections: () => [held ? new FakeSelection(2, 2, 2, 2) : new FakeSelection(a!.line, a!.column, b!.line, b!.column), ...(options.twice && !held ? [new FakeSelection(1, 1, 1, 1)] : [])],
+					getPosition: () => ({ lineNumber: 1, column: 1 }),
+					pushUndoStop() {},
+					revealPositionInCenterIfOutsideViewport() {},
+					trigger: (_: string, how: string, { text: put, pasteOnNewLine }: any) => void (plain = `${how}${pasteOnNewLine ? " above" : ""} ${put}`),
+					executeEdits: (_: string, [{ range, text: put }]: any[]) => {
+						const now = model.getLinesContent();
+						model.setValue([...now.slice(0, range.startLineNumber - 1), now[range.startLineNumber - 1].slice(0, range.startColumn - 1) + put + now[range.endLineNumber - 1].slice(range.endColumn - 1), ...now.slice(range.endLineNumber)].join("\n"));
+						return true;
+					},
+				} as any);
+				// Copied from this editor before, from the second line of another file, with nothing chosen or with something.
+				if (options.lineOf !== undefined) held = createFakeModel(options.lineOf, "ssl", makeUri("file", "/ws/from.ssl"));
+				if (options.lineOf !== undefined) page.dispatchEvent(new Event("copy"));
+				held = null;
+				await action.run();
+				disp.dispose();
+				return plain || model.getValue();
+			};
+			const block = ":IF b;\n\t\t\ty := 1;\n\n\t\t:ENDIF;";
+			try {
+				const learned = installFormatterIndent({ onDidChangeModelContent: () => ({ dispose() {} }) } as any);
+				await sleep(1);
+				learned.dispose();
+				// Where Enter has put the cursor, at the start of an empty line, and over what is selected.
+				expect(await paste(":IF a;\n\t¦\n:ENDIF;", block)).toBe(":IF a;\n\t:IF b;\n\t\ty := 1;\n\n\t:ENDIF;\n:ENDIF;");
+				expect(await paste(":IF a;\n¦\n:ENDIF;", block)).toBe(":IF a;\n\t:IF b;\n\t\ty := 1;\n\n\t:ENDIF;\n:ENDIF;");
+				expect(await paste(":IF a;\n\t¦x := 1;\n\tz := 1;¦\n:ENDIF;", block)).toBe(":IF a;\n\t:IF b;\n\t\ty := 1;\n\n\t:ENDIF;\n:ENDIF;");
+				// A line that brought its own tab does not get another one.
+				expect(await paste(":IF a;\n\t¦", "\ty := 1;")).toBe(":IF a;\n\ty := 1;");
+				// In front of the indentation that the line has already, it takes the place of that.
+				expect(await paste(":IF a;\n¦\t\n:ENDIF;", "y := 1;")).toBe(":IF a;\n\ty := 1;\n:ENDIF;");
+				// Whole lines in front of code leave that code in its place.
+				expect(await paste("\tx := 1;\n\t¦z := 1;", "a := 1;\r\nb := 1;\r\n")).toBe("\tx := 1;\n\ta := 1;\n\tb := 1;\n\tz := 1;");
+				// Over whole lines, up to the beginning of the next one or into its blanks: that one keeps its own.
+				for (const end of ["¦\t", "\t¦"]) expect(await paste(`:IF a;\n\t¦x := 1;\n${end}z := 1;`, "a := 1;\n")).toBe(":IF a;\n\ta := 1;\n\tz := 1;");
+				// The end of a block goes to its beginning, wherever the cursor stands.
+				expect(await paste(":IF a;\n\tx := 1;\n\t¦", ":ELSE;\n\ty := 1;")).toBe(":IF a;\n\tx := 1;\n:ELSE;\n\ty := 1;");
+				expect(await paste("  :IF a;\n¦", "\ty := 1;\n\t\tz := 1;", { spaces: 2 })).toBe("  :IF a;\n    y := 1;\n      z := 1;");
+				// Another language goes by its lines, and an open bracket.
+				expect(await paste('{\n¦\n}', '"a": {\n\t\t\t"b": 1\n\t\t}', { language: "json" })).toBe('{\n\t"a": {\n\t\t"b": 1\n\t}\n}');
+				// What a string says stays: only the code around it moves. SQL that was laid out with the code moves with it.
+				const letter = 'sText := "Dear reader,\nthe gauge at the ford\n   \n  Level: 3 cm";';
+				expect(await paste(":IF a;\n\t:IF b;\n\t\t¦", `${letter}\nx := 1;`)).toBe(`:IF a;\n\t:IF b;\n\t\t${letter}\n\t\tx := 1;`);
+				// It stays too where it is set in like code, by a blank or by tabs: only SQL is laid out with the code.
+				for (const said of ['sText := "Level of the well\n\t\tis high";', 'sText := "Level\n is high";', 'sText := "Select a well\n\t\tfrom the list";', 'sText := "Close the valve\n\t\tOR call the office";', 'sText := "Level = high\n\t\tat the ford";', 'sText := "\n\t\tFROM: the office\n\t\tTO: the field";']) expect(await paste(":IF a;\n\t:IF b;\n\t\t¦", said)).toBe(`:IF a;\n\t:IF b;\n\t\t${said}`);
+				for (const [begins, goesOn] of [["select LEVEL", "from LEVELS"], ["Select Level", "From Levels Where Well = ?"], [" where DEPTH > 10", "and SITE = ?"], [" order by WELL,", "LEVEL"], ["with latest as (", "select max(DAY) from LEVELS)"], ["exec RECALC", "@SITE = ?"]]) expect(await paste(":IF a;\n\t:IF b;\n\t\t¦", `sSql := "${begins}\n\t\t${goesOn}";`)).toBe(`:IF a;\n\t:IF b;\n\t\tsSql := "${begins}\n\t\t\t${goesOn}";`);
+				expect(await paste(":IF a;\n\t¦", 'sSql := "\n\t\t\tSELECT A\n\n\t\t\t\tFROM B\n\t\t";\n\t\tx := 1;')).toBe(':IF a;\n\tsSql := "\n\t\tSELECT A\n\n\t\t\tFROM B\n\t";\n\tx := 1;');
+				expect(await paste(":IF a;\n\t¦", "\u00a0x := 1;\n\u00a0y := 1;")).toBe(":IF a;\n\t\u00a0x := 1;\n\t\u00a0y := 1;");
+				// Into a string it goes by its lines: SQL has no ";" at their ends.
+				const query = "SELECT WELL,\n\t\t\tLEVEL\n\t\tFROM LEVELS";
+				expect(await paste('\tsSql := "\n¦\n\t";', query)).toBe('\tsSql := "\n\t\tSELECT WELL,\n\t\t\tLEVEL\n\t\tFROM LEVELS\n\t";');
+				expect(await paste('\tsSql := "\n\t\t\t-- all\n¦\n\t";', query)).toBe('\tsSql := "\n\t\t\t-- all\n\t\t\tSELECT WELL,\n\t\t\t\tLEVEL\n\t\t\tFROM LEVELS\n\t";');
+				// Within a statement: where the line that is written over stood, or the one above, or one level in from its first.
+				expect(await paste("aAll := {\n\t\t1,\n¦\t\t2,\n\t\t3,¦\n\t\t4};", "\t20,\n\t30,")).toBe("aAll := {\n\t\t1,\n\t\t20,\n\t\t30,\n\t\t4};");
+				expect(await paste("aAll := {\n\t\t1,\n¦\t\t\t2,¦\n\t\t4};", "20,")).toBe("aAll := {\n\t\t1,\n\t\t\t20,\n\t\t4};");
+				expect(await paste("aAll := {1,\n\t\t2,\n¦", "3,\n\t\t\t4};")).toBe("aAll := {1,\n\t\t2,\n\t\t3,\n\t\t4};");
+				expect(await paste("aAll := {1,\n\t\t2,\n¦", "Sum(3,\n\t\t\t4),\n\t\t5};")).toBe("aAll := {1,\n\t\t2,\n\t\tSum(3,\n\t\t\t4),\n\t\t5};");
+				expect(await paste("\tnAll := 1 +\n¦", "2;")).toBe("\tnAll := 1 +\n\t\t2;");
+				// A line that was copied with nothing chosen goes above the one with the cursor, as with Ctrl+V, and tears none.
+				expect(await paste(":IF a;\n\tnTwo := ¦1;", "nOne := 1;\r\n", { lineOf: ":IF b;\nnOne := 1;" })).toBe(":IF a;\n\tnOne := 1;\n\tnTwo := 1;");
+				expect(await paste("nTwo := ¦1;", "nOne := 1;\n", { lineOf: "x := 1;\ny := 1;" })).toBe("paste nOne := 1;\n");
+				// With several cursors the plain paste does it, which puts such a line above each.
+				expect(await paste("nTwo := ¦1;", "nOne := 1;\n", { lineOf: ":IF b;\nnOne := 1;", twice: true })).toBe("paste above nOne := 1;\n");
+				// Behind text it goes in as it is, and in a file that is locked not at all.
+				expect(await paste("x := ¦", block)).toBe(`paste ${block}`);
+				expect(await paste("\t¦", block, { locked: true })).toBe("\t");
+				expect(await paste("\t¦", null)).toBe("\t");
+				expect(snapshot(state).notices.at(-1)!.text).toContain("Paste with the keyboard");
+			} finally {
+				(monaco.editor as any).createModel = createModel;
+			}
 		} finally {
 			Object.assign(session, orig);
 			resetGrammarForTest();
 		}
+	});
+
+	test("[REQ-04] The right button on a parameter's name shown between the code opens the editor's menu, and leaves the keyboard there", async () => {
+		const { installMenuOnHints } = await import("../src/view/editor/hintMenu");
+		const { monaco } = await import("../src/view/editor/monaco");
+		(monaco.editor as any).MouseTargetType = { CONTENT_TEXT: 6, CONTENT_EMPTY: 7 };
+		const did: string[] = [];
+		let press!: (e: any) => void;
+		installMenuOnHints({
+			onContextMenu: (hear: any) => ((press = hear), { dispose() {} }),
+			focus: () => did.push("keyboard"),
+			getSelections: () => [{ containsPosition: ({ lineNumber }: any) => lineNumber === 3 }],
+			setPosition: ({ lineNumber, column }: any) => did.push(`${lineNumber}:${column}`),
+			getContribution: (id: string) => id === "editor.contrib.contextmenu" && { showContextMenu: (at: string) => did.push(`menu ${at}`) },
+		} as any);
+		const at = (type: number, lineNumber: number, column: number, injectedText: object | null) => {
+			did.length = 0;
+			press({ event: "here", target: { type, position: { lineNumber, column }, detail: { injectedText } } });
+			return [...did];
+		};
+		expect(at(6, 7, 25, {})).toEqual(["keyboard", "7:25", "menu here"]);
+		// What is chosen stays chosen, and the text itself has the library's own menu.
+		expect(at(6, 3, 5, {})).toEqual(["keyboard", "menu here"]);
+		expect([at(6, 7, 25, null), at(7, 7, 25, null)]).toEqual([[], []]);
 	});
 
 	test("[REQ-25] A jump ends the step that Ctrl+Z takes back, and the editor's own indentation leaves a line with the cursor", async () => {

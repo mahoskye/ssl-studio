@@ -79,7 +79,15 @@ describe("a command is found under the name VS Code gives it", () => {
 		["Search: Replace in Files", "replace-in-files"],
 		["Markdown: Open Preview", "toggle-markdown-mode"],
 		["Markdown: Open Preview to the Side", "split-markdown-read"],
+		// Tables in a document go by the names they have in Obsidian.
+		["Table: Add row before", "md-table-row-above"],
+		["Table: Add row after", "md-table-row-below"],
+		["Table: Add column after", "md-table-col-right"],
+		["Table: Delete row", "md-table-row-del"],
+		["Table: Sort by column (A to Z)", "md-table-sort-asc"],
 		["Git: Checkout to...", "git-switch-branch"],
+		["Git: Checkout to (Detached)...", "git-checkout-at"],
+		["Git: Unstage All Changes", "git-unstage-all"],
 		["Git: Cherry Pick...", "git-cherry-pick"],
 		["Git: Merge...", "git-merge-branch"],
 		["Git: Push", "git-push"],
@@ -88,7 +96,8 @@ describe("a command is found under the name VS Code gives it", () => {
 		["Git: Commit Staged", "git-commit"],
 		["Git: Commit (Amend)", "git-amend"],
 		["Git: Stash", "git-stash"],
-		["Git: Pop Latest Stash", "git-stash"],
+		["Git: Pop Latest Stash", "git-stash-pop"],
+		["Git: Apply Stash...", "git-stash"],
 		["Merge Conflict: Next Conflict", "git-next-conflict"],
 		["Merge Conflict: Accept All Incoming", "git-accept-all-incoming"],
 		["Debug: Start Debugging", "debug-run"],
@@ -116,8 +125,10 @@ describe("a command is found under the name VS Code gives it", () => {
 	});
 
 	test("the first word of a name is enough where only one command has it", () => {
-		expect(found("checkout")).toEqual(["git-switch-branch"]);
-		expect(found("Checkout to")).toEqual(["git-switch-branch"]);
+		expect(found("blame")).toEqual(["git-blame-line"]);
+		expect(found("row below")[0]).toBe("md-table-row-below");
+		// A branch is gone to more often than a commit.
+		expect([found("checkout")[0], found("Checkout to")[0]]).toEqual(["git-switch-branch", "git-switch-branch"]);
 	});
 });
 

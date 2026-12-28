@@ -204,6 +204,17 @@ describe("Reference catalog — taxonomy, URLs, search, and grouping", () => {
 		expect(flatOps.indexOf("==")).toBeLessThan(flatOps.indexOf(":="));
 		expect(flatOps.indexOf(":=")).toBeLessThan(flatOps.indexOf("^="));
 
+		// What goes by the name that is typed stands first, in its group and the groups themselves; the text about it comes after.
+		const about = { kind: 3, detail: "", documentation: "Shortens the text and gives it back." };
+		const everything = [...all, ...buildReferenceEntries(["SubStr", "Len", "LenLeft", "ExecFunction", "AEval", "_AND"].map((label) => ({ ...about, label })))];
+		const firsts = (query: string) => {
+			const [section] = groupReferenceTree(filterReferenceEntries(everything, { query, section: "all" }), query);
+			const [category] = section!.categories;
+			return (category!.entries.length ? category!.entries : category!.subcategories[0]!.entries)[0]!.label;
+		};
+		expect(["AND", ".and.", "_and", "len", "substr", "exec", "+"].map(firsts)).toEqual([".AND.", ".AND.", "_AND", "Len", "SubStr", "ExecFunction", "+"]);
+		expect(groupReferenceTree(all).map(({ meta }) => meta.id)).toEqual(groupReferenceTree(all, " ").map(({ meta }) => meta.id));
+
 		// Database subcategories stay grouped cleanly under Database.
 		const fnTree = groupReferenceTree(filterReferenceEntries(all, { query: "", section: "functions" }));
 		const dbCat = fnTree[0]!.categories.find((c) => c.label === "Database")!;

@@ -314,6 +314,7 @@ const {
 	deleteThread,
 	effectiveAgentModels,
 	migrateWorkspaceThreadsKey,
+	patience,
 	persistCurrentThread,
 	pinThread,
 	replyForm,
@@ -363,12 +364,19 @@ const {
 	rewriteFileLinksBeforeParse,
 } = await import("../src/view/agent/markdown");
 const { loadKatex } = await import("../src/view/editor/markdownHtml");
+/** Waits until something holds, for two seconds at most. */
+const until = async (holds: () => boolean) => {
+	for (let i = 0; i < 400 && !holds(); i++) await new Promise((done) => setTimeout(done, 5)), flush();
+	expect(holds()).toBe(true);
+};
+const { askedNext, GO_ON, hasBegun } = await import("../src/view/agent/feed");
 const { CLOSING_WORDS, composeQuestion, newFilesIn, NOT_SENT, stepAction } = await import("../src/view/agent/logic");
 const {
 	AgentPanel,
 	aggregateReleaseNotesCommits,
 	answeredQuestion,
 	askAbout,
+	askOn,
 	askWhenDone,
 	attachFileToAgent,
 	buildExportThreadItems,
@@ -588,6 +596,96 @@ describe("Store & Streaming Ratchets (B2, B3, Q1, Q4, Q5, REQ-04/05/13/18)", () 
 		// Pre-tool and post-tool text rendered in separate chronological agent bubbles!
 		const agentBubbles = entries.filter((e) => e.role === "agent");
 		expect(agentBubbles.map((b) => b.text)).toEqual(["Before tool. ", "After tool."]);
+	});
+
+	test("[REQ-04] while the model's server is away the panel says so, and offers to ask again what was never begun", async () => {
+		const ws = makeWorkspace({ root: "/ws-away" });
+		setState((s) => void (s.workspace = ws));
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		setAgent((s) => void (s.status = { state: "ready", version: "2.6.7" }));
+		const away = "litellm.InternalServerError: InternalServerError: Hosted_vllmException - Cannot connect to host models.example.test:8006";
+		const seen: string[] = [];
+		const push = (type: string, data = {}) => (activeSocket?.push("agent", { type, data: { sessionID: "s-away", ...data } }), flush(), seen.push(snapshot(agent).trouble));
+		const turn = (then: () => void, error?: string) => {
+			seen.length = 0;
+			rpcHandler = (method, args) => {
+				if (method !== "agent" || args[0] !== "ask") return method === "agentThreadsList" ? [] : null;
+				queueMicrotask(() => {
+					push("session");
+					push("session.retry.scheduled", { attempt: 1, error: away });
+					push("session.step.started");
+					push("session.retry.scheduled", { attempt: 2, error: "" });
+					then();
+				});
+				return new Promise<AgentReply>((res) => setTimeout(async () => (await until(over), res({ sessionID: "s-away", text: error ? "" : "There.", outcome: error ? "failed" : "succeeded", error })), 15));
+			};
+		};
+		let over = () => true;
+		turn(() => {}, away);
+		await ask("Which stations lack a datum?", { keep: true });
+		// It stands there while the next try is under way too, and is gone when the turn is over.
+		expect(seen).toEqual(["", "The model's server cannot be reached. Trying again…", "The model's server cannot be reached. Trying again…", "The model's server did not answer. Trying again (2 times so far)…"]);
+		expect(snapshot(agent).trouble).toBe("");
+		// What was said is in Output for a plan's or a review's turn as well.
+		await ask("Fill in the plan.", { title: "Plan", channel: "automation" });
+		expect(snapshot(state).output.filter((line) => /The agent could not answer · .*Hosted_vllmException/.test(line)).length).toBe(1);
+		const failed = snapshot(agent).entries;
+		expect(failed.at(-1)!.text).toBe("The agent could not answer\nThe model's server cannot be reached. Start it, or choose another model; what was said is in Output.");
+		expect(snapshot(state).output.some((line) => line.includes("Hosted_vllmException"))).toBe(true);
+		// There is nothing to go on with: the same is asked again. After the first word or step there is.
+		expect(hasBegun(failed)).toBe(false);
+		turn(() => push("session.text.delta", { delta: "There." }));
+		await ask("Which stations lack a datum?", { keep: true });
+		expect(seen.at(-1)).toBe("");
+		// One that is reached and reads the question for minutes says nothing either: it is not called away for that long.
+		const wait = patience.reached;
+		patience.reached = 2;
+		let later = "not looked";
+		over = () => later !== "not looked";
+		turn(() => (push("session.step.started"), setTimeout(() => (flush(), (later = snapshot(agent).trouble)), 10)));
+		await ask("Which stations lack a datum?", { keep: true });
+		patience.reached = wait;
+		expect([seen.at(-1), later]).toEqual(["The model's server did not answer. Trying again (2 times so far)…", ""]);
+		expect(hasBegun(snapshot(agent).entries)).toBe(true);
+		const each = (role: "user" | "agent" | "note", text = "", meta?: string) => ({ role, text, meta });
+		expect([hasBegun([each("user"), each("note", "", "step:read")]), hasBegun([each("agent"), each("user"), each("note")]), hasBegun([])]).toEqual([true, false, false]);
+		const [question, goOn, ended] = [each("user", "Write the list."), each("user", GO_ON), each("note", "The agent could not answer")];
+		expect([askedNext([question, ended], true), askedNext([question, each("note", "", "step:edit"), ended], true), askedNext([question, each("agent", "Half."), ended], false)]).toEqual(["Write the list.", GO_ON, "Write the list."]);
+		// Told to go on while the server was away: half of the list is there still, and is not asked for anew.
+		expect([askedNext([question, each("agent", "Half."), ended, goOn, ended], true), askedNext([question, ended, goOn, ended], true)]).toEqual([GO_ON, "Write the list."]);
+	});
+
+	test("[REQ-04] a command that got no answer is asked again as the command, with the script", async () => {
+		const ws = makeWorkspace({ root: "/ws-again" });
+		setState((s) => {
+			s.workspace = ws;
+			s.settings = { ...structuredClone(DEFAULT_SETTINGS), agentModel: "ollama/qwen3:14b" };
+		});
+		syncWorkspaceThreads(canonical(ws.root), ws.root);
+		setAgent((s) => {
+			s.status = { state: "ready", version: "2.6.7" };
+			s.models = [{ providerID: "ollama", id: "qwen3:14b", name: "Qwen3", local: true, tools: true, variants: [] }];
+			s.chatSession = "s-again";
+		});
+		flush();
+		const asked: string[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "agent" && args[0] === "ask") return asked.push((args[1] as any)[0].text), { sessionID: "s-again", text: "There.", outcome: "succeeded" };
+			return method === "agentThreadsList" || method === "agent" ? [] : null;
+		};
+		let dispose!: () => void;
+		createRoot((done) => ((dispose = done), AgentPanel()));
+		flush();
+		try {
+			askOn("/ssl-review the write of a dip");
+			await until(() => asked.length === 1);
+			await until(() => !snapshot(agent).busy);
+			askOn(GO_ON);
+			await until(() => asked.length === 2);
+		} finally {
+			dispose();
+		}
+		expect([asked[0]!.includes("/ssl-review"), asked[0]!.includes("the write of a dip"), asked[1]!.includes(GO_ON)]).toEqual([false, true, true]);
 	});
 
 	test("[B2][REQ-13][REQ-19] deleteThread succeeds on saved .ssl-workspace fallback threads while rejecting mismatched workspaces", async () => {

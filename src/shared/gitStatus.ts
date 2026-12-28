@@ -158,6 +158,9 @@ export function stepMessage(status: Pick<GitStatus, "merging" | "step"> | null |
 	return `${parts[1]}${parts[2]}${parts[3]}Revert "${parts[4]}${said!.slice(parts[0].length)}`;
 }
 
+/** Where a repository stands, for what is read aloud or shown on pointing: with a commit checked out it stands on no branch. */
+export const standsOn = (status: GitStatus | null | undefined, named = status ? branchLabel(status) : ""): string => (status?.detached ? `On no branch, at ${named}` : `Branch ${named || "none"}`);
+
 /** The branch without what is due to its remote, for where a button beside it says that. */
 export const branchName = (status: GitStatus): string => branchLabel({ ...status, ahead: 0, behind: 0 });
 

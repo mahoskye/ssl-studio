@@ -1008,7 +1008,7 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 		const paletteSrc = readSrc("src/view/panels/Palette.tsx");
 		const linkBlock = between(paletteSrc, "const linkDoc = (d: DocFile) => {", "const openLinkedDoc = (item:");
 		expect(linkBlock).toContain("isPathReadOnly(plan.path)");
-		expect(linkBlock).toContain("if (!applyText(plan.path,");
+		expect(linkBlock).toContain("if (!savePlan(plan.path,");
 
 		const planViewSrc = readSrc("src/view/plan/PlanView.tsx");
 		const createDoc = between(planViewSrc, "const createDocForStep = async (", "const runAlign = (");
@@ -2312,7 +2312,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		let buttons: { x: number; y: number; width: number; height: number } | null = null;
 		const buttonsAt = (place: typeof buttons) => void (buttons = place);
 		/** Shows the chart in a window of that size, presses keys in it (`click` and `dblclick` are the mouse's, on the last step; what is given a function is what the last step is made of), leaves the tab. Says where the chart stood then. */
-		const shown = async (size: { width: number; height: number }, ...keys: (string | ((part: (is: (props: any) => boolean) => any, wordsBox: () => { value: string; press: (key: string) => void }) => void))[]) => {
+		const shown = async (size: { width: number; height: number }, ...keys: (string | ((part: (is: (props: any) => boolean) => any, wordsBox: () => { value: string; press: (key: string) => void }, chart: { part: (is: (props: any) => boolean) => any; press: (key: string) => void; way: (from: string, to: string) => any; point: (at: string | null) => void }) => void))[]) => {
 			let page: any;
 			const drawn = <T,>(draw: () => T): T => {
 				g.__sslCaptureJsx = true;
@@ -2350,9 +2350,24 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 				for (const key of keys) {
 					if (typeof key === "function" || key === "click" || key === "dblclick") {
 						const all = part((props) => typeof props.children === "function" && Array.isArray(props.each) && props.each.includes("n3"));
-						const one = runWithOwner(owner, () => drawn(() => all.children("n3").props));
-						const step = runWithOwner(owner, () => drawn(() => one.children(() => one.when).props));
-						if (typeof key === "function") key((is) => find(step.children, is), wordsBox);
+						const stepOf = (id: string) => {
+							const one = runWithOwner(owner, () => drawn(() => all.children(id).props));
+							return runWithOwner(owner, () => drawn(() => one.children(() => one.when).props));
+						};
+						const step = stepOf("n3");
+						if (typeof key === "function")
+							key((is) => find(step.children, is), wordsBox, {
+								part,
+								// A key that a button beside the chart has, and not the chart itself.
+								press: (pressed) => (page.props.onKeyDown({ ...event, key: pressed, target: {}, currentTarget: {} }), flush()),
+								/** The pointer comes over a step, or leaves the one it was at. */
+								point: (at) => (at ? stepOf(at).onMouseEnter() : step.onMouseLeave(), flush()),
+								way: (from, to) => {
+									const ways = part((props) => typeof props.children === "function" && Array.isArray(props.each) && props.each.some((k: unknown) => typeof k === "string" && k.includes(from) && k.includes(to)));
+									const way = runWithOwner(owner, () => drawn(() => ways.children(ways.each.find((k: string) => k.startsWith(from) && k.endsWith(to))).props));
+									return runWithOwner(owner, () => drawn(() => way.children(() => way.when).props));
+								},
+							});
 						else if (key === "click") heard.click?.(), step.onClick(event);
 						else step.onDblClick(event);
 					} else canvas.onKeyDown({ ...event, key: key.replace("ctrl+", ""), ctrlKey: key.startsWith("ctrl+") });
@@ -2437,6 +2452,77 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		} finally {
 			done();
 		}
+	});
+
+	test("[REQ-07] Escape closes the legend also when the button that opened it has the keyboard", async () => {
+		const { shown, done } = drawnChart();
+		type Chart = { part: (is: (props: any) => boolean) => any; press: (key: string) => void };
+		const button = (chart: Chart) => chart.part((props) => props["aria-label"] === "Keyboard shortcuts and legend");
+		const open = (chart: Chart) => button(chart)["aria-pressed"];
+		try {
+			await shown(
+				{ width: 1200, height: 800 },
+				(_, __, chart) => (button(chart).onClick({ detail: 0 }), flush(), expect(open(chart)).toBe("true")),
+				(_, __, chart) => (chart.press("a"), expect(open(chart)).toBe("true")),
+				(_, __, chart) => (chart.press("Escape"), expect(open(chart)).toBe("false")),
+				// With the chart itself in hand it goes as it always did, and "?" opens it.
+				"?",
+				(_, __, chart) => expect(open(chart)).toBe("true"),
+				"Escape",
+				(_, __, chart) => expect(open(chart)).toBe("false"),
+			);
+		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-07] the way out that is chosen is the only strong one of its step", async () => {
+		const { path, shown, done } = drawnChart();
+		const model = documents.get(path)!.model;
+		const plan = JSON.parse(model.getValue());
+		const [from, others] = plan.edges.map((e: any) => [e.from, plan.edges.filter((x: any) => x.from === e.from || x.to === e.from)] as const).find(([, all]: any) => all.length > 1)!;
+		const [mine, other] = [others.find((e: any) => e.from === from), others.find((e: any) => e.to === from)];
+		setState((s) => void (s.cursor = { ...s.cursor, line: 1 + model.getValue().split("\n").findIndex((line: string) => line.includes(`"id": "${from}"`)) }));
+		flush();
+		const strong = (chart: any, e: any) => { const [, is] = chart.way(e.from, e.to).class; return { on: is.on, near: is.near }; };
+		try {
+			await shown(
+				{ width: 1200, height: 800 },
+				(_, __, chart) => expect([strong(chart, mine), strong(chart, other)]).toEqual([{ on: false, near: true }, { on: false, near: true }]),
+				"e",
+				(_, __, chart) => expect([strong(chart, mine), strong(chart, other)]).toEqual([{ on: true, near: false }, { on: false, near: false }]),
+				// The pointer that clicked the step rests on it. At a step elsewhere it shows that one's ways.
+				(_, __, chart) => (chart.point(from), expect(strong(chart, other)).toEqual({ on: false, near: false })),
+				(_, __, chart) => (chart.point(other.from), expect(strong(chart, other)).toEqual({ on: false, near: true }), chart.point(null)),
+				"Escape",
+				(_, __, chart) => expect(strong(chart, other)).toEqual({ on: false, near: true }),
+			);
+		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-13] the paper beside a chart that has none is asked for once, and again when one is there", async () => {
+		const { planPath } = setupPlanWorkspace();
+		const paper = "/ws/design/Lone.plan.md";
+		const text = printPlan(parsePlan(diskFiles.get(planPath) ?? documents.get(canonical(planPath))!.model.getValue()).plan!);
+		const model = monaco.editor.createModel(text, "json", monaco.Uri.file("/ws/design/Lone.plan.json"));
+		const asked = () => readCalls.filter((p) => p === paper).length;
+		const settled = () => new Promise((next) => setTimeout(next, 330));
+		trackPlan(model);
+		await settled();
+		expect(asked()).toBe(1);
+		for (const title of ["One", "Two", "Three"]) {
+			model.setValue(text.replace(/"title": "[^"]*"/, `"title": "${title}"`));
+			await settled();
+		}
+		expect(asked()).toBe(1);
+		diskFiles.set(paper, "# The paper\n");
+		await fileChangedOnDisk(paper);
+		model.setValue(text);
+		await settled();
+		expect(asked()).toBe(2);
+		model.dispose();
 	});
 
 	test("[REQ-06] undo and redo choose what the step was made on: one step, several, or an arrow", async () => {

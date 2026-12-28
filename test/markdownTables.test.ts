@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import {
 	cellRangeInLine,
 	cellValueForEdit,
+	cellsChosen,
+	chosenAfter,
 	createEmptyTable,
 	deleteTableColumn,
 	deleteTableRow,
@@ -21,6 +23,8 @@ import {
 	sortTableByColumn,
 	splitTableRow,
 	stepTableCell,
+	tableAt,
+	tableStepOn,
 	updateTableCell,
 } from "../src/shared/markdownTables";
 
@@ -167,6 +171,45 @@ describe("Advanced Tables navigation & formatting", () => {
 		const singleCol = parseMarkdownTable(["| Only |", "| --- |", "| One |"], 0)!;
 		expect(deleteTableColumn(singleCol, 0, 0)).toBeNull();
 		expect(formatTable(table, 0, 0).lines.length).toBe(4);
+	});
+
+	test("a table whose lines are not set in alike is one table, from each of its lines, and nothing is taken out of a list", () => {
+		/** Runs a step from line `line` of the text, and gives the lines that are its table then. */
+		const step = (id: string, text: string, line: number) => {
+			const at = tableAt(text, line, 4);
+			const edit = at && tableStepOn(id, at.table, { minRow: at.row, maxRow: at.row, minCol: at.col, maxCol: at.col });
+			return edit && [edit.startLine, edit.endLine, edit.text];
+		};
+		const uneven = "| a | b |\n|---|---|\n  | 1 | one |\n | 2 | two |\n| 3 | red |";
+		for (const line of [0, 2, 3, 4]) expect([line, step("md-table-format", uneven, line)]).toEqual([line, [0, 4, "| a   | b   |\n| --- | --- |\n| 1   | one |\n| 2   | two |\n| 3   | red |"]]);
+		// A line that is moved stays as it was written.
+		expect(step("md-table-row-up", uneven, 3)).toEqual([0, 4, "| a | b |\n|---|---|\n | 2 | two |\n  | 1 | one |\n| 3 | red |"]);
+		expect(step("md-table-row-up", "> | a | b |\n>|---|---|\n>  | 1 | one |\n> | 2 | two |", 3)).toEqual([0, 3, "> | a | b |\n>|---|---|\n> | 2 | two |\n>  | 1 | one |"]);
+		// Set in by four more it is code, and by less than the words of its list's item a line is not in that item.
+		expect(step("md-table-row-del", "| a | b |\n|---|---|\n| 1 | one |\n    | 2 | two |", 2)).toEqual([0, 3, "| a | b |\n|---|---|\n    | 2 | two |"]);
+		const inItem = "- x\n\n  | a | b |\n  |---|---|\n  | 1 | one |\n| 2 | two |";
+		expect([2, 4].map((line) => step("md-table-row-below", inItem, line))).toEqual([2, 4].map((line) => [2, 4, line === 2 ? "  | a | b |\n  |---|---|\n  |  |  |\n  | 1 | one |" : "  | a | b |\n  |---|---|\n  | 1 | one |\n  |  |  |"]));
+		expect(step("md-table-format", inItem, 5)).toBeNull();
+		expect(step("md-table-format", "- x\n\n  | a | b |\n|---|---|\n| 1 | one |", 2)).toBeNull();
+		// An item is no row: not the one below a table, nor the one that a table begins in, whose mark would be a cell.
+		for (const item of ["- run `a | b`", "1. run `a | b`"]) expect(step("md-table-sort-desc", `  | a | b |\n  |---|---|\n  | 1 | one |\n  | 2 | two |\n${item}`, 3)).toEqual([0, 3, "  | a | b |\n  |---|---|\n  | 2 | two |\n  | 1 | one |"]);
+		for (const mark of ["- ", "1. ", "2. "]) for (const line of [0, 1, 2]) expect([mark, line, step("md-table-row-below", `${mark}| a | b |\n${" ".repeat(mark.length)}|---|---|\n${" ".repeat(mark.length)}| 1 | one |`, line)]).toEqual([mark, line, null]);
+	});
+
+	test("rows and cells that were chosen are chosen still after they have been moved or lined up", () => {
+		const text = "| a | b |\n|---|---|\n| 1 | one |\n| 2 | two |\n| 3 | red |";
+		const chosen = (id: string, from: string, to: string) => {
+			const place = (at: number) => ((above) => ({ line: above.length - 1, before: above.at(-1)!.length }))(text.slice(0, at).split("\n"));
+			const at = cellsChosen(text, place(text.indexOf(from)), place(text.indexOf(to) + to.length))!;
+			const edit = tableStepOn(id, at.table, at.cells)!;
+			const now = chosenAfter(id, edit, at.cells, at.table.prefix);
+			return edit.text.slice(now.from, now.to);
+		};
+		expect(chosen("md-table-row-down", "| 1", "two |")).toBe("| 1 | one |\n| 2 | two |");
+		expect(chosen("md-table-row-up", "| 2", "red |")).toBe("| 2 | two |\n| 3 | red |");
+		expect(chosen("md-table-align-center", "1 |", "one")).toBe("1 | one");
+		// Of one row it is the cell, as before, and a row that is new has nothing in it.
+		expect([chosen("md-table-row-down", "one", "one"), chosen("md-table-row-below", "| 1", "two |")]).toEqual(["", ""]);
 	});
 
 	test("creates a starter formatted 3x2 table with cursor in first header cell", () => {

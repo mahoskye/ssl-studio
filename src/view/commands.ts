@@ -2,7 +2,7 @@
 // A command's keys are in DEFAULT_KEYS and nowhere else; the user's own are
 // in the `keys` setting.
 import type { Side } from "../shared/conflicts";
-import { stashName } from "../shared/gitStatus";
+import { stagedOf, stashName, type GitStatus } from "../shared/gitStatus";
 import type { GitRemoteResult, RemoteOptions, RemoteStep } from "../shared/gitRemote";
 import { OS, shownPath } from "../shared/osWords";
 import { flush, snapshot, untrack } from "solid-js";
@@ -40,7 +40,7 @@ import { crowdedOut, layoutWasReset, movePanel, narrowHosted, narrowPanels, pane
 import { explorerDelete, explorerNewFile, explorerNewFolder, explorerMove, explorerRename, explorerRevealInFileManager, showExplorerAtOpenFile, showInExplorer } from "./panels/Explorer";
 import { shouldLetSearchHandleAltKey } from "./panels/searchLines";
 import { requestTerminalFind } from "./panels/terminalBridge";
-import { insertTemplate, tabStopsIn } from "./panels/Palette";
+import { insertTableInMd, insertTemplate, tabStopsIn } from "./panels/Palette";
 import { TEMPLATES } from "../shared/houseStyle";
 import { askAbout, attachFileToAgent } from "./agent/Agent";
 import { startTidy } from "./agent/tidy";
@@ -366,6 +366,25 @@ function openLinkAtCursor() {
 	if (editor?.getDomNode()?.offsetParent) void editor.getAction("editor.action.openLink")?.run();
 }
 
+/** What can be done to the row or the column of a document's table that has the cursor: id, name, what it does, and the names it has elsewhere. */
+const TABLE_COMMANDS: readonly (readonly [id: string, label: string, detail: string, ...names: string[]])[] = [
+	["md-table-row-above", "Insert row above", "In a document's table, above the row with the cursor", "Table: Add row before"],
+	["md-table-row-below", "Insert row below", "In a document's table, below the row with the cursor or the rows that are marked", "Table: Add row after"],
+	["md-table-col-left", "Insert column left", "In a document's table, left of the column with the cursor", "Table: Add column before"],
+	["md-table-col-right", "Insert column right", "In a document's table, right of the column with the cursor or the columns that are marked", "Table: Add column after"],
+	["md-table-row-up", "Move row up", "In a document's table, the row with the cursor or the rows that are marked"],
+	["md-table-row-down", "Move row down", "In a document's table, the row with the cursor or the rows that are marked"],
+	["md-table-col-move-left", "Move column left", "In a document's table, the column with the cursor or the columns that are marked"],
+	["md-table-col-move-right", "Move column right", "In a document's table, the column with the cursor or the columns that are marked"],
+	["md-table-row-del", "Delete row", "In a document's table, the row with the cursor or the rows that are marked"],
+	["md-table-col-del", "Delete column", "In a document's table, the column with the cursor or the columns that are marked"],
+	["md-table-align-left", "Align column left", "In a document's table, the column with the cursor or the columns that are marked", "Table: Align left"],
+	["md-table-align-center", "Align column center", "In a document's table, the column with the cursor or the columns that are marked", "Table: Align center"],
+	["md-table-align-right", "Align column right", "In a document's table, the column with the cursor or the columns that are marked", "Table: Align right"],
+	["md-table-sort-asc", "Sort rows by column (A to Z)", "In a document's table, by the column with the cursor", "Table: Sort by column (A to Z)"],
+	["md-table-sort-desc", "Sort rows by column (Z to A)", "In a document's table, by the column with the cursor", "Table: Sort by column (Z to A)"],
+];
+
 /** Runs an Obsidian Markdown formatting action in whichever text engine (CodeMirror Live or Monaco Source) is active. */
 function runMarkdownEdit(id: string) {
 	const p = activePath();
@@ -379,7 +398,9 @@ function runMarkdownEdit(id: string) {
 		return;
 	}
 	const editor = activeEditor();
-	if (editor?.getDomNode()?.offsetParent) runMonacoMarkdownAction(editor, id);
+	if (editor?.getDomNode()?.offsetParent && editor.getModel()?.getLanguageId() === "markdown") runMonacoMarkdownAction(editor, id);
+	else if (!p || !isMarkdown(p)) notify(id.startsWith("md-table-") ? "That is for a table in a document." : "Open a Markdown document first.");
+	else if (markdownMode(p, state.activeGroup) === "read") notify("The document is shown for reading. Switch it to Live or Source to change it.");
 }
 
 /** Obsidian Ctrl+E: toggles a Markdown document between Live Preview (or Source) and Read view in the active group. */
@@ -621,8 +642,9 @@ export const commands: Command[] = [
 	{ id: "md-new-from-template", label: "Markdown: New note from template…", detail: "Create a new note from a customizable Templater template", run: () => void newNoteFromTemplate() },
 	{ id: "md-manage-templates", label: "Markdown: Customize or create template…", detail: "Copy a built-in template or create a custom one in docs/templates/", run: () => void manageTemplates() },
 	{ id: "md-insert-callout", label: "Markdown: Insert callout…", detail: "Insert or wrap selection in > [!important], [!note], [!warning], …", run: () => void insertCalloutInteractive() },
-	{ id: "md-insert-table", label: "Markdown: Insert table", detail: "Insert a formatted 3×2 table with Tab/Enter cell navigation", run: () => runMarkdownEdit("md-table-insert") },
+	{ id: "md-insert-table", label: "Markdown: Insert table", detail: "Insert a formatted 3×2 table with Tab/Enter cell navigation", run: () => void insertTableInMd() },
 	{ id: "md-format-table", label: "Markdown: Format table", detail: "Align pipes and pad columns on the table at the cursor", run: () => runMarkdownEdit("md-table-format") },
+	...TABLE_COMMANDS.map(([id, label, detail, ...names]): Command => ({ id, label: `Table: ${label}`, detail, names, run: () => runMarkdownEdit(id) })),
 	{ id: "md-format-code-block", label: "Markdown: Format code block", detail: "Format the fenced code block at the cursor (SSL, SQL, JS/TS, XML/XFD, JSON, HTML, CSS, YAML)", run: () => void formatActiveCodeBlock() },
 	{ id: "md-insert-image", label: "Markdown: Insert image…", detail: "Pick a workspace image or enter a URL (or paste/drop directly)", run: () => void insertImageInteractive() },
 	{ id: "md-toc", label: "Markdown: Insert / update table of contents", detail: "Insert or refresh a <!-- toc --> section list from the document's headings", run: () => void upsertMarkdownToc() },
@@ -716,6 +738,7 @@ export const commands: Command[] = [
 	{ id: "import-mermaid-plan", label: "Plan: Import Mermaid Flowchart as Plan…", detail: "Convert a Mermaid flowchart from the open document, the clipboard or a file into a .plan.json chart", run: () => void importMermaidPlanCommand() },
 	{ id: "git-blame-line", label: "Git: Show Line Commit & Ticket (Blame)", detail: "Show the commit, author, date, and ticket that last modified the current line", run: () => void gitBlameLineCommand() },
 	{ id: "git-switch-branch", label: "Git: Switch Branch…", detail: "Switch to another local Git branch", names: ["Git: Checkout to…"], run: () => void gitSwitchBranchCommand() },
+	{ id: "git-checkout-at", label: "Git: Switch to Tag or Commit…", detail: "Set the folder to a tag or a commit, on no branch: to try what was delivered", names: ["Git: Checkout to (Detached)…"], run: () => void gitCheckoutAtForRepo() },
 	{ id: "git-create-branch", label: "Git: Create Branch…", detail: "Make a branch where the folder stands now, and switch to it", run: () => void gitCreateBranchForRepo() },
 	{ id: "git-create-branch-from", label: "Git: Create Branch From…", detail: "Make a branch at a tag, another branch or a commit: the maintenance branch of a release begins at its tag", run: () => void gitCreateBranchFromForRepo() },
 	{ id: "git-cherry-pick", label: "Git: Cherry-Pick…", detail: "Bring one commit of another branch over to this one, such as a bug mended in a maintenance branch", names: ["Git: Cherry Pick…"], run: () => void gitCherryPickForRepo() },
@@ -729,6 +752,7 @@ export const commands: Command[] = [
 	{ id: "git-abort-merge", label: "Git: Abort Merge, Cherry-Pick or Revert…", detail: "Give up a merge, or a commit that is being brought over or taken back, before it is committed, and put the files back", names: ["Git: Abort Cherry Pick"], run: () => void gitAbortMergeForRepo() },
 	{ id: "git-commit", label: "Git: Commit", detail: "Commit what is staged with the message in Source control, or go there to write it", names: ["Git: Commit Staged"], run: () => void gitPanelCommand("commit") },
 	{ id: "git-stage-all", label: "Git: Stage All Changes", detail: "Put every changed file into the next commit", run: () => void gitPanelCommand("stage-all") },
+	{ id: "git-unstage-all", label: "Git: Unstage All Changes", detail: "Take every staged file out of the next commit; its changes stay", run: () => void gitPanelCommand("unstage-all") },
 	{ id: "git-stage-selected", label: "Git: Stage Selected Ranges", detail: "Put the selected lines, or the change the cursor is in, into the next commit", run: () => void stagePartCommand(false) },
 	{ id: "git-unstage-selected", label: "Git: Unstage Selected Ranges", detail: "Take the selected lines of a staged change, or the one the cursor is in, out of the next commit", run: () => void stagePartCommand(true) },
 	{ id: "next-change", label: "Go to Next Change", detail: "In a comparison, or in this file: the next lines that differ from what git has", run: () => void goToChangeCommand() },
@@ -743,7 +767,8 @@ export const commands: Command[] = [
 	{ id: "git-push", label: "Git: Push", detail: "Send this branch's commits to the remote, or publish a branch that is new", names: ["Git: Publish Branch…"], run: () => void gitRemoteForRepo("push") },
 	{ id: "git-amend", label: "Git: Amend Last Commit…", detail: "Add what is staged to the last commit, or change its message, while no remote has it", names: ["Git: Commit (Amend)", "Git: Commit Staged (Amend)"], run: () => void gitLastCommitCommand("amend") },
 	{ id: "git-undo-commit", label: "Git: Undo Last Commit", detail: "Take the last commit back and leave its changes staged, while no remote has it", run: () => void gitLastCommitCommand("undo") },
-	{ id: "git-stash", label: "Git: Stash Changes / Pop Stash…", detail: "Stash working tree changes, pop the latest stash, or inspect saved stashes", names: ["Git: Stash", "Git: Pop Latest Stash", "Git: Apply Stash…", "Git: Drop Stash…", "Git: View Stash…"], run: () => void gitStashCommand() },
+	{ id: "git-stash-pop", label: "Git: Pop Latest Stash", detail: "Bring back what was put aside last, and take it off the list", run: () => void gitPopLatestCommand() },
+	{ id: "git-stash", label: "Git: Stash…", detail: "Put the changes aside, or bring back, look at or drop what was", names: ["Git: Stash (Include Untracked)", "Git: Pop Stash…", "Git: Apply Stash…", "Git: Drop Stash…", "Git: View Stash…"], run: () => void gitStashCommand() },
 	{ id: "project-state", label: "Project state…", detail: "Where the project stands, in plain words", run: () => void newState() },
 	{ id: "update-catalogs", label: "Update catalogs", detail: "Write each INDEX.md's list afresh", run: () => void updateCatalogs() },
 	{ id: "start-catalogs", label: "Start folder catalogs", detail: "An INDEX.md for the docs, code and tests folders, where one has none", run: () => void startFolderCatalogs() },
@@ -2869,24 +2894,46 @@ async function isGitRepoReadOnlyNow(repoRoot?: string): Promise<boolean> {
 	);
 }
 
+/** What a git command is about: whether a repository has it, and what is said when none has. */
+type GitConcern = { has: (status: GitStatus, root: string) => boolean; none: string };
+const STAGED_FILES: GitConcern = { has: (status) => stagedOf(status).length > 0, none: "Nothing is staged." };
+const STASHES: GitConcern = { has: (status) => Boolean(status.stashes), none: "Nothing is stashed." };
+/** Text that is not saved yet is a change as well: before the stash it is asked whether to save it. */
+const unsavedIn = (root: string) => [...documents.keys()].filter((path) => state.dirty[path] && isInside(root, path));
+const STASHES_OR_CHANGES: GitConcern = { has: (status, root) => Boolean(status.stashes || status.files.length || unsavedIn(root).length), none: "Nothing has changed, and nothing is stashed." };
+
 async function resolveGitCommandRepo(
 	actionLabel: string,
 	explicitRepoRoot?: string,
 	allowReadOnly = false,
+	/** Repositories that do not have it are not offered, and one alone that has it is not asked for. */
+	concern?: GitConcern,
 ): Promise<{ root?: string; name?: string; readOnly?: boolean } | null> {
 	if (!state.workspace) {
 		notify("Open a folder first.");
 		return null;
 	}
-	const { gitRepos, gitWorkspaceIdentity, repoForPath } = await import("./git");
+	const { gitRepos, gitWorkspaceIdentity, refreshGit, repoForPath } = await import("./git");
 	const { branchLabel } = await import("../shared/gitStatus");
 	const startId = gitWorkspaceIdentity();
-	const allRepos = gitRepos() ?? [];
+	let allRepos = gitRepos() ?? [];
 	const locked = (r: (typeof allRepos)[number]) => Boolean(r.readOnly || isPathReadOnly(r.root) || r.folderRoots?.some((fr) => isPathReadOnly(fr)));
-	const all = allRepos.filter((r) => r.status !== null);
+	const all = () => allRepos.filter((r) => r.status !== null);
 	// One where it cannot be done is not offered.
-	const open = allowReadOnly ? all : all.filter((r) => !locked(r));
-	const withGit = open.length ? open : all.slice(0, 1);
+	const open = () => (allowReadOnly ? all() : all().filter((r) => !locked(r)));
+	const meant = (among = open()) => among.filter((r) => concern!.has(r.status!, r.root));
+	if (concern && !explicitRepoRoot && open().length && !meant().length) {
+		// Something may have been staged or put aside in a terminal a moment ago.
+		await refreshGit();
+		if (gitWorkspaceIdentity() !== startId) return null;
+		allRepos = gitRepos() ?? [];
+		if (!meant().length) {
+			if (meant(all()).length) notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
+			else notify(concern.none);
+			return null;
+		}
+	}
+	const withGit = concern && meant().length ? meant() : open().length ? open() : all().slice(0, 1);
 
 	if (explicitRepoRoot) {
 		const explicitCanon = canonical(explicitRepoRoot);
@@ -2981,6 +3028,7 @@ async function confirmDirtyFilesForGitAction(actionDescription: string, repoRoot
 
 const NEW_BRANCH = "create new branch";
 const MERGE_BRANCH = "merge a branch";
+const AT_COMMIT = "a tag or a commit";
 const THERE = "on a remote ";
 
 /** After a step that changed which commit the folder stands on, or what is in its files. */
@@ -3009,13 +3057,13 @@ function remoteBranches(info: GitBranchesResult): QuickPickOption<GitPlace>[] {
 
 /** The tags, the other branches and the last commits, for a question about one place in the history. */
 async function gitPlaces(root: string | undefined, withLast: boolean): Promise<QuickPickOption<GitPlace>[]> {
-	const [tags, branches, recent] = await Promise.all([backend.gitTags(root).catch(() => []), backend.gitBranches(root).catch(() => null), backend.gitRecentLog(50, root, true).catch(() => [])]);
+	const [tags, branches, recent] = await Promise.all([backend.gitTags(root).catch(() => []), backend.gitBranches(root).catch(() => null), backend.gitRecentLog(200, root, true).catch(() => [])]);
 	const day = (time: number) => localDay(new Date(time));
 	return [
 		...tags.map((tag) => ({ label: tag.name, value: { ref: `refs/tags/${tag.name}`, name: tag.name }, icon: "tag" as const, description: day(tag.time) })),
 		...(branches?.branches ?? []).filter((branch) => !branch.current).map((branch, at) => ({ label: branch.name, value: { ref: `refs/heads/${branch.name}`, name: branch.name }, icon: "git-branch" as const, description: branch.lastSubject, divide: at === 0 && tags.length > 0 })),
 		...(branches ? remoteBranches(branches) : []),
-		...recent.slice(withLast ? 0 : 1).map((commit, at) => ({ label: commit.subject, value: { ref: commit.sha, name: commit.shortSha }, icon: "git-commit" as const, description: `${commit.shortSha} · ${day(commit.time)}`, divide: at === 0 })),
+		...recent.slice(withLast ? 0 : 1).map((commit, at) => ({ label: commit.subject, value: { ref: commit.sha, name: commit.shortSha }, icon: "git-commit" as const, description: `${commit.shortSha} · ${day(commit.time)}`, keywords: commit.sha, divide: at === 0 })),
 	];
 }
 
@@ -3056,8 +3104,8 @@ export async function gitReviewBranchForRepo(explicitRepoRoot?: string) {
 }
 
 /** Staging all and committing happen in Source control, where what goes in is seen: these are its buttons, for the keyboard. */
-async function gitPanelCommand(step: "commit" | "stage-all") {
-	const target = await resolveGitCommandRepo(step === "commit" ? "Commit" : "Stage All Changes", undefined, false);
+async function gitPanelCommand(step: "commit" | "stage-all" | "unstage-all") {
+	const target = await resolveGitCommandRepo({ commit: "Commit", "stage-all": "Stage All Changes", "unstage-all": "Unstage All Changes" }[step], undefined, false, step === "unstage-all" ? STAGED_FILES : undefined);
 	const root = target?.root ?? state.workspace?.root;
 	if (!target || !root) return;
 	showWorkspacePanel("git");
@@ -3065,11 +3113,11 @@ async function gitPanelCommand(step: "commit" | "stage-all") {
 }
 
 /** What the git commands below have in common: which repository, and whether it is still the one that is open. */
-async function gitCommandAt(label: string, explicitRepoRoot?: string) {
+async function gitCommandAt(label: string, explicitRepoRoot?: string, concern?: GitConcern) {
 	const { gitWorkspaceIdentity } = await import("./git");
 	const startId = gitWorkspaceIdentity();
 	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
-	const target = await resolveGitCommandRepo(label, explicitRepoRoot, false);
+	const target = await resolveGitCommandRepo(label, explicitRepoRoot, false, concern);
 	return !target || isStale() ? null : { root: target.root, title: (text: string) => `${target.name ? `${target.name} — ` : ""}${text}`, startId, isStale };
 }
 
@@ -3205,21 +3253,58 @@ export async function gitCreateBranchFromForRepo(explicitRepoRoot?: string) {
 	if (from && !git.isStale()) await gitCreateBranchForRepo(git.root, from);
 }
 
-/** Makes a branch where the folder stands, or at another place, for a name that is typed. What is not committed comes along, as with git itself. */
-export async function gitCreateBranchForRepo(explicitRepoRoot?: string, from?: GitPlace) {
+/**
+ * Asks, before another place is gone to, what becomes of commits that were made on no branch: git names them nowhere
+ * once the folder has left them. True when it may be gone on: they were on a branch, are now, or are to be left.
+ */
+async function leavesCommitsAlone(root: string | undefined, known?: GitBranchesResult): Promise<boolean> {
+	const alone = (known ?? (await backend.gitBranches(root).catch(() => null)))?.alone;
+	if (!alone) return true;
+	const [MAKE, LEAVE] = ["Create branch…", alone === 1 ? "Leave it" : "Leave them"];
+	const answer = await choose(`${alone === 1 ? "One commit made here is" : `${alone} commits made here are`} on no branch. Once you leave ${alone === 1 ? "it, it is" : "them, they are"} listed nowhere.`, [MAKE, LEAVE], { danger: LEAVE });
+	return answer === MAKE ? gitCreateBranchForRepo(root) : answer === LEAVE;
+}
+
+/** Checks out a tag or a commit by itself, on no branch: to look at what was delivered, or to try something against it. */
+export async function gitCheckoutAtForRepo(explicitRepoRoot?: string, place?: GitPlace) {
+	const git = await gitCommandAt("Switch to a Commit", explicitRepoRoot);
+	if (!git) return;
+	const items = place ? [] : await gitPlaces(git.root, false);
+	if (git.isStale()) return;
+	if (!place && !items.length) return notify("There is no other commit here to switch to.");
+	const at = place ?? (await quickPick<GitPlace>({ title: git.title("Switch to a tag or commit"), placeholder: "Which tag, branch or commit?", items }));
+	if (!at || git.isStale()) return;
+	if (!(await leavesCommitsAlone(git.root)) || git.isStale()) return;
+	if (!(await confirmDirtyFilesForGitAction(`switching to ${at.name}`, git.root, git.startId)) || git.isStale()) return;
+	const res = await backend.gitCheckoutAt(at.ref, git.root).catch(gitFailed);
+	if (git.isStale()) return;
+	if (res.ok) await afterGitChanged(git.root, git.isStale);
+	mentionDone(res.ok, res.message);
+}
+
+/**
+ * Makes a branch where the folder stands, or at another place, for a name that is typed, and switches to it. What is not
+ * committed comes along, as with git itself. True when it is there.
+ */
+export async function gitCreateBranchForRepo(explicitRepoRoot?: string, at?: GitPlace): Promise<boolean> {
 	const { gitWorkspaceIdentity } = await import("./git");
 	const startId = gitWorkspaceIdentity();
 	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
 	const target = await resolveGitCommandRepo("Create Branch", explicitRepoRoot, false);
-	if (!target || isStale()) return;
+	if (!target || isStale()) return false;
+	// Where the folder stands, a new branch takes along what is on none, and no file changes.
+	const from = at && at.ref !== (await backend.gitHeadSha(target.root).catch(() => null)) ? at : undefined;
+	if (isStale()) return false;
+	if (from && (!(await leavesCommitsAlone(target.root)) || isStale())) return false;
 	const typed = await ask(from ? `Name of the new branch, from ${from.name}` : "Name of the new branch", ticketAtHand() && !from ? `${ticketAtHand()}-` : "");
-	if (!typed?.trim() || isStale()) return;
+	if (!typed?.trim() || isStale()) return false;
 	// The files change with it, as with a switch.
-	if (from && (!(await confirmDirtyFilesForGitAction(`switching to "${asRefName(typed)}"`, target.root, startId)) || isStale())) return;
+	if (from && (!(await confirmDirtyFilesForGitAction(`switching to "${asRefName(typed)}"`, target.root, startId)) || isStale())) return false;
 	const res = await backend.gitCreateBranch(asRefName(typed), target.root, from?.ref).catch(gitFailed);
-	if (isStale()) return;
+	if (isStale()) return false;
 	if (res.ok) await afterGitChanged(target.root, isStale);
 	mentionDone(res.ok, res.message);
+	return res.ok;
 }
 
 /** Merges a branch that is chosen into the one that is checked out. Files both sides changed are left to settle, and the first of them opens. */
@@ -3451,18 +3536,20 @@ export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
 			})),
 			// A branch's name has no space in it, so none of these can be one.
 			{ label: "Create new branch…", value: NEW_BRANCH, icon: "add" as const, divide: true, detail: "From where the folder stands now" },
+			{ label: "Switch to a tag or commit…", value: AT_COMMIT, icon: "git-commit" as const, detail: "On no branch" },
 			...(otherBranches(info, "git-merge").length ? [{ label: `Merge a branch into ${info.current || "this commit"}…`, value: MERGE_BRANCH, icon: "git-merge" as const }] : []),
 		],
 	});
 	if (!answer || isStale()) return;
 	if (answer === NEW_BRANCH) return gitCreateBranchForRepo(target.root);
 	if (answer === MERGE_BRANCH) return gitMergeBranchForRepo(target.root);
+	if (answer === AT_COMMIT) return gitCheckoutAtForRepo(target.root);
 	const there = answer.startsWith(THERE) ? elsewhere[Number(answer.slice(THERE.length))] : undefined;
 	const picked = there?.name ?? answer;
 	// A new repository is on a branch that has no commit: the one of that name on the remote can still be gone to.
 	if (!there && picked === info.current) return notify(`Already on branch ${picked}.`);
 	if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot switch branch in a read-only workspace folder.", "error");
-	if (isStale()) return;
+	if (isStale() || !(await leavesCommitsAlone(target.root, info)) || isStale()) return;
 	if (!(await confirmDirtyFilesForGitAction(`switching to branch "${picked}"`, target.root, startId))) return;
 	if (isStale()) return;
 	if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot switch branch in a read-only workspace folder.", "error");
@@ -3533,7 +3620,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 	const { bumpTreeWithoutDoubleGitPoll, gitWorkspaceIdentity, reconcileOpenTabsForRepo, refreshGit } = await import("./git");
 	const startId = gitWorkspaceIdentity();
 	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
-	const target = await resolveGitCommandRepo("Git Stash", explicitRepoRoot, true);
+	const target = await resolveGitCommandRepo("Git Stash", explicitRepoRoot, true, STASHES_OR_CHANGES);
 	if (!target || isStale()) return;
 	const targetReadOnly = Boolean(target.readOnly || (await isGitRepoReadOnlyNow(target.root)));
 	if (isStale()) return;
@@ -3548,6 +3635,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 	const files = repoStatusFor(target.root)?.files ?? [];
 	const fresh = files.filter((f) => f.unstaged === "untracked" && !f.repository);
 	const known = files.length - fresh.length;
+	const unsaved = target.root ? unsavedIn(target.root) : [];
 	const count = (n: number, what: string) => `${n} ${what} ${n === 1 ? "file" : "files"}`;
 	const action = await quickPick<"push" | "push-all" | "pop" | "list">({
 		title: `${prefix}Git stash`,
@@ -3556,11 +3644,11 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 			...(!targetReadOnly
 				? [
 						// With nothing changed and something stashed there is one thing to do here: to bring it back.
-						...(known || !(fresh.length || entries.length)
+						...(known || unsaved.length || !(fresh.length || entries.length)
 							? [{
 									label: "Stash changes…",
 									value: "push" as const,
-									detail: fresh.length ? `${count(known, "changed")}. ${fresh.length === 1 ? `${baseName(fresh[0]!.path)}, which is new, stays` : `${count(fresh.length, "new")} stay`}` : known ? count(known, "changed") : "Nothing has changed",
+									detail: fresh.length ? `${count(known, "changed")}. ${fresh.length === 1 ? `${baseName(fresh[0]!.path)}, which is new, stays` : `${count(fresh.length, "new")} stay`}` : known ? count(known, "changed") : unsaved.length ? `Not saved yet: ${unsaved.length === 1 ? baseName(unsaved[0]!) : count(unsaved.length, "changed")}` : "Nothing has changed",
 									icon: "layers" as const,
 								}]
 							: []),
@@ -3602,21 +3690,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 		mentionDone(res.ok, res.message || (res.ok ? "Stashed working changes." : "Could not stash changes."));
 		return;
 	}
-	if (action === "pop") {
-		if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot modify the Git stash in a read-only workspace folder.", "error");
-		if (isStale()) return;
-		if (!(await confirmDirtyFilesForGitAction("popping the latest stash", target.root, startId))) return;
-		if (isStale()) return;
-		if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot modify the Git stash in a read-only workspace folder.", "error");
-		const res = await backend.gitStash("pop", undefined, target.root).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
-		if (isStale()) return;
-		await reconcileOpenTabsForRepo(target.root);
-		if (isStale()) return;
-		bumpTreeWithoutDoubleGitPoll();
-		await refreshGit();
-		mentionDone(res.ok, res.message || (res.ok ? "Popped latest stash." : "Could not pop stash."));
-		return;
-	}
+	if (action === "pop") return gitStashStep("pop", entries[0]!, target.root);
 	if (!entries.length) {
 		notify("No local Git stashes exist.");
 		return;
@@ -3713,6 +3787,18 @@ async function gitStashStep(step: "apply" | "pop" | "drop", { ref, message, id }
 	if (isStale()) return;
 	await afterGitChanged(repoRoot, isStale);
 	mentionDone(res.ok, res.message || (res.ok ? `${step === "apply" ? "Applied" : "Popped"} ${ref}.` : `Could not ${step} ${ref}.`));
+}
+
+/** Brings back what was put aside last. Of several repositories only those that have a stash are asked about. */
+async function gitPopLatestCommand() {
+	const git = await gitCommandAt("Pop Latest Stash", undefined, STASHES);
+	if (!git) return;
+	const listed = await backend.gitStash("list", undefined, git.root).catch((e: any): GitStashResult => gitFailed(e));
+	if (git.isStale()) return;
+	if (!listed.ok) return notify(listed.message, "error");
+	const last = listed.entries?.[0];
+	if (!last) return notify("Nothing is stashed here.");
+	await gitStashStep("pop", last, git.root);
 }
 
 async function gitStashCommand() {

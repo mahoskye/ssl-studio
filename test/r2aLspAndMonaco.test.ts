@@ -1763,6 +1763,58 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 		}
 	});
 
+	test("[REQ-10] a block pasted with its indentation stands as the formatter has it, whichever lines were copied and however far in they stood", async () => {
+		const { asCode, blockAt, indentBelow, indentOf, levelWith, roleOf } = await import("../src/shared/blockIndent");
+		const { s, own } = await realSession();
+		own.hear((method, params) => method === "textDocument/publishDiagnostics" && (s as any).publish(params));
+		try {
+			const words = await s.blockWords();
+			const root = join(import.meta.dir, "../examples");
+			const texts = await Promise.all([...new Bun.Glob("**/*.ssl").scanSync(root)].map((file) => Bun.file(join(root, file)).text()));
+			const tabs = { insertSpaces: false, tabSize: 4 };
+			let [blocks, places] = [0, 0];
+			const wrong: string[] = [];
+			for (const text of texts) {
+				const formatted = await own.format(text);
+				const lines = formatted.split("\n");
+				const lexed = await own.lexical(formatted);
+				const code = lines.map((line, at) => {
+					const type = new Array<number>(line.length).fill(0);
+					for (const { kind, range } of lexed) {
+						if (!/comment|string/i.test(kind) || range.start.line > at || range.end.line < at) continue;
+						type.fill(/comment/i.test(kind) ? 1 : 2, range.start.line === at ? range.start.character : 0, range.end.line === at ? range.end.character : line.length);
+					}
+					return asCode(line, type.map((_, i) => i + 1), type);
+				});
+				const read = (n: number) => code[n - 1] ?? null;
+				const roles = lines.map((_, i) => roleOf(i + 1, read, words));
+				const begins = (i: number) => Boolean(code[i]?.trim()) && (i === 0 || !code.slice(0, i).some((c, n) => c.trim() && roles[n]!.goesOn && code.slice(n + 1, i).every((between) => !between.trim())));
+				lines.forEach((line, i) => {
+					if (!begins(i)) return;
+					// The place: level with what is above, and one level out for what ends a block there.
+					const block = roles[i]!.out ? levelWith(i + 1, read, words) : null;
+					const put = block !== null ? indentOf(lines[block - 1]!) : indentBelow(i + 1, (n) => lines[n - 1]!, read, words, "\t", (n) => Boolean(lines[n - 1]!.trim()) && !code[n - 1]!.trim());
+					places++;
+					if (put !== null && put !== indentOf(line)) wrong.push(`below: ${lines.slice(Math.max(0, i - 3), i + 1).join("\n")}`);
+					for (const length of [1, 2, 3, 5, 9]) {
+						const part = lines.slice(i, i + length);
+						if (part.length < length || (part.length > 1 && !part.slice(1).some((each) => each.trim()))) continue;
+						for (const moved of [0, 2]) {
+							const copied = [part[0]!.trimStart(), ...part.slice(1).map((each) => (each.trim() ? "\t".repeat(moved) + each : each))].join("\n");
+							blocks++;
+							if (blockAt(copied, indentOf(line), tabs, (n) => roles[i + n]!) !== part.map((each) => (each.trim() ? each : "")).join("\n")) wrong.push(`${moved}:\n${copied}`);
+						}
+					}
+				});
+			}
+			expect([blocks > 5000, places > 500]).toEqual([true, true]);
+			// Nothing ends :ERROR, so the :ENDPROC that follows takes two levels at once; and the text of a region is no code.
+			expect(wrong.filter((each) => !/^\d:\n:RETURN "";\n\t*:ENDPROC;|\n\t*:ENDREGION;(?:\n|$)/.test(each))).toEqual([]);
+		} finally {
+			own.stop();
+		}
+	});
+
 	test("Fix All goes on until nothing is left that it can mend", async () => {
 		const { s, own } = await realSession();
 		try {

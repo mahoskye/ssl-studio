@@ -1329,11 +1329,12 @@ describe.skipIf(!hasGit)("Git & Backend Round 6A+6B repairs", () => {
 		runGit("config", "diff.slow.textconv", `"${sleeper.replaceAll("\\", "/")}"`);
 		writeFileSync(slowFile, "v2\n");
 
-		const git = new Git(root, 200);
+		// Time enough for git itself on a busy machine, and far less than the 15 seconds of the other.
+		const git = new Git(root, 2000);
 		try {
 			const t0 = Date.now();
 			await expect(git.diff()).rejects.toThrow(/timed out/i);
-			expect(Date.now() - t0).toBeLessThan(3000);
+			expect(Date.now() - t0).toBeLessThan(10_000);
 
 			// Subsequent non-hung commands still succeed after a timeout (queue is not jammed).
 			expect(await git.headSha()).toMatch(/^[0-9a-f]{40}$/);

@@ -718,7 +718,7 @@ export function PlanAssistant(props: {
 			</section>
 
 			<Show when={a().progress}>
-				<p class="plan-assist-progress"><span role="status">{a().progress}</span><Show when={agent.busy}> <Waited /></Show></p>
+				<p class="plan-assist-progress"><span role="status">{agent.trouble || a().progress}</span><Show when={agent.busy}> <Waited /></Show></p>
 			</Show>
 			<For each={a().warnings}>
 				{(w) => (
@@ -1286,7 +1286,7 @@ export function PlanAssistant(props: {
 								</div>
 								{/* Said here too: the line at the top of the assistant is scrolled out of sight. */}
 								<Show when={a().running === "tests" && a().progress}>
-									<p class="plan-assist-progress">{a().progress}<Show when={agent.busy}> <Waited /></Show></p>
+									<p class="plan-assist-progress">{agent.trouble || a().progress}<Show when={agent.busy}> <Waited /></Show></p>
 								</Show>
 							</Show>
 

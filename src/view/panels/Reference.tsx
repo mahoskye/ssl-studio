@@ -544,7 +544,7 @@ export function createReferencePanelState(refs?: {
 		}),
 	);
 
-	const tree = createMemo(() => groupReferenceTree(shown()));
+	const tree = createMemo(() => groupReferenceTree(shown(), filter()));
 
 	const visibleGuides = createMemo(() => {
 		if (sectionFilter() !== "all") return [];

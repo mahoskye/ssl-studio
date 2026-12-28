@@ -61,6 +61,7 @@ Observable, testable requirements backed by ADRs `0009`, `0010`, `0022`, `0032`,
 | `REQ-31` | Bring one over | Cmd / menu | Offers commits not here first; keeps message & author; a conflict goes as in a merge. |
 | `REQ-32` | Revert a commit | Graph / cmd / menu | Takes one commit back into the staged changes with its message; committed or given up by hand. |
 | `REQ-33` | Go to a change | `Alt+F5` / arrows | Steps to the next or previous change, in a comparison in each layout and in an open file. |
+| `REQ-34` | Tag or commit | Cmd / list / graph | Switches to a tag or commit, on no branch, and asks before commits there are left (0115). |
 
 **Behavioral details:**
 - For `REQ-01` and `REQ-02`, `Git.repository(true)` checks `nearestDotGit(root)` on each `status()` or `init()` call so a folder initialized in a terminal (`git init`), cloned later, or stripped of `.git` is discovered without restarting the app, while avoiding redundant `rev-parse` spawns when `.git` has not moved. Paths inside a subdirectory workspace preserve leading spaces in both `--show-prefix` and `-z` filenames, and `git.diff()` defaults to `-- .` so parent-repository changes outside the workspace folder are never leaked.
@@ -78,6 +79,8 @@ Observable, testable requirements backed by ADRs `0009`, `0010`, `0022`, `0032`,
 - For `REQ-30` (ADR 0091), `Git.createTag()` names a commit without signing, `pushTag()` sends that tag alone, and a tag that is there already is refused, here and on the remote. `Git.createBranch()` takes `from`, a full ref or an id.
 - For `REQ-31` (ADR 0091), `Git.commitsToPick()` compares with `--cherry-pick --right-only` and puts the last ones that were `brought` over under them, and `Git.cherryPick()` refuses a merge and what is under way. `GitStatus.step` says that it is no merge that is under way; `merging` has its message. `abortMerge()` gives up any of the three and keeps what was staged beside it, and the commits before it where a terminal began with several (`toCome`, `between`, from git's `sequencer/todo`). One that changes nothing here is skipped.
 - For `REQ-32` (ADR 0091), `Git.revert()` never commits: it runs `git revert --no-commit`, which leaves `REVERT_HEAD`, so the box, the branch label and `abortMerge()` treat it as a step under way. It refuses a merge, staged changes (they would go into the same commit) and a commit of which nothing is left. `stepMessage()` puts the ticket first where the reverted commit began with one of the project's keys.
+- For `REQ-34` (ADR 0115), `Git.checkoutAt()` takes a full ref or a commit's id and runs `git switch --detach`. `Git.branches()` counts as `alone` the commits that no branch, tag or remote names, and `leavesCommitsAlone()` asks about them before each switch and before a branch that begins elsewhere. `standsOn()` words the state for the status bar and the panel.
+- Commands that need something, as `Pop Latest Stash` needs a stash, name it as a `GitConcern`: repositories without it are not offered, one alone is taken, and where none has it git is asked once more and then it is said.
 - For `REQ-13`, `detectBranchTicketMismatch()` knows a key by the tickets of the project or the active one: `maint-5.1` is none. The active ticket is the first of the keys offered for a message.
 - For `REQ-10` (`Q7`), `git-blame-line` warns when the active file has unsaved edits (noting blame reflects saved disk lines) and distinguishes cursor lines past disk EOF from `"outside Git or untracked file"`.
 - For `REQ-11` (`B9`), Tree View folder rows support `onMenu` keyboard context menus (`ContextMenu` / `Shift+F10` / right-click) for folder-level Stage, Unstage, and Discard (ADR 0010), and Graph commit file rows support `ContextMenu` / `Shift+F10` matching Ticket commit rows.
@@ -135,7 +138,7 @@ Lifecycle states (`STATE-*`) and invalid-input / error-recovery paths (`ERR-*`).
 | `STATE-01` | No ws / loading | Clears & polls | Resets status/repos/failure; shows `"Asking git…"` until first reply. |
 | `STATE-02` | Not a Git repo | Init CTA shown | `status === null`; hides branch/Graph; auto-detects later `git init` or `.git` loss. |
 | `STATE-03` | Unborn HEAD | `initial` badge | 0 commits: unstages via `rm --cached`, Graph empty msg, `headSha()` is `null`. |
-| `STATE-04` | Detached HEAD | Short SHA label | `detached: true`; shows 7-char OID; switching local branch re-attaches HEAD. |
+| `STATE-04` | Detached HEAD | Short SHA label | `detached: true`; shows 7-char OID; switching local branch re-attaches HEAD; `REQ-34`. |
 | `STATE-05` | Clean repo | No changes hint | Shows `"No changes detected."`, expands Graph (`tall`), commit blocked. |
 | `STATE-06` | Merge conflicts | `Merge Changes` | Listed w/ `!`, blocks commit, not staged in bulk while marks are left; a row opens it at them. |
 | `STATE-07` | Staged + unstaged | Dual-section file | Staged diff compares HEAD..index; unstaged & marks compare index..live; discard->index. |
@@ -281,6 +284,10 @@ Append-only log of changes from the initial design.
 | `2026-12-27` | Conflict in Blocks | Open box taken away | The view turns to text once the box that somebody types in is left (`REQ-26`). |
 | `2026-12-27` | Which repository | All were offered | A read-only one is left out where nothing can be done in it. With one left there is no question. |
 | `2026-12-27` | Asked about a stash | “stash@{0}” | The question has the stash's name, as its row has. |
+| `2026-12-27` | A state delivered | Terminal only | “Git: Switch to Tag or Commit…” sets the folder to it, on no branch (`REQ-34`, ADR 0115). |
+| `2026-12-27` | On no branch | Called a branch | Source control and the status bar say “On no branch”, with “Create branch…” (`REQ-34`). |
+| `2026-12-27` | Unstage all | Under the pointer | It is a command as well, and is about the repository with staged files (`REQ-04`). |
+| `2026-12-27` | Latest stash | In a list of steps | “Git: Pop Latest Stash” brings it back at once, from the repository that has one (`REQ-09`). |
 
 ## 6. Verification & Traceability
 
@@ -321,6 +328,7 @@ Verified `2026-12-13` via Cycle 3 deterministic suites (Bun `1.4.4`, `LC_ALL=C` 
 | `REQ-31` | `PASS` | `unit, live-ui` | `test/gitMergeAndStash.test.ts`, `test/gitReviewViewAssurance.test.ts` |
 | `REQ-32` | `PASS` | `unit, live-ui` | `test/gitMergeAndStash.test.ts`, `test/gitReviewViewAssurance.test.ts` |
 | `REQ-33` | `PASS` | `unit, live-ui` | `test/gitReviewViewAssurance.test.ts`, looked at 2026-12-27 in each layout and in open files |
+| `REQ-34` | `PASS` | `unit, live-ui` | `test/gitReviewAssurance.test.ts`, `test/branchesInTheView.test.ts`, looked at 2026-12-27 |
 | `KNOB-01` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), QA reload live-ui |
 | `KNOB-02` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), QA reload live-ui |
 | `KNOB-03` | `PASS` | `pairwise, live-ui` | `test/gitReviewAssurance.test.ts` (12-row pairwise), `test/r6AgentGitSearch.test.ts`, QA live-ui |

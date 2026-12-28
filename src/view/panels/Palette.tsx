@@ -35,15 +35,15 @@ import { recall, remember } from "../graph/canvas";
 import { buildDriftAgentDraft, openQuestions } from "../plan/assist";
 import { CODE_INDICATOR_WORDS } from "../plan/chart";
 import { driftFor, movedScriptOf, resolveLinkedDocPath } from "../plan/drift";
-import { addNodeDoc, nodeDocsOf, printPlan, removeNodeDoc, SHAPE_DRAG, type NodeKind, type Plan } from "../plan/model";
+import { addNodeDoc, nodeDocsOf, removeNodeDoc, SHAPE_DRAG, type NodeKind, type Plan } from "../plan/model";
 import { PlanAssistant } from "../plan/PlanAssistant";
 import { NodeImplementation, PlanImplementation } from "../plan/PlanCodeDrilldown";
 import { activePlanBridge, pendingField, planPaletteTabRequest, setActivePlanTab } from "../plan/planBridge";
 import "../plan/planExtra.css";
 import { NodeTests, PlanTests } from "../plan/PlanTests";
-import { assistOf, planAgentHandoffOptions } from "../plan/run";
+import { assistOf, planAgentHandoffOptions, savePlan } from "../plan/run";
 import { docs, isMarkdown } from "../project";
-import { activeDoc, activePath, applyText, holdsPendingEdit, isPathReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, planMode, setMarkdownMode, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { activeDoc, activePath, holdsPendingEdit, isPathReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, planMode, setMarkdownMode, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, loadMarkdownTemplates, manageTemplates, newNoteFromTemplate } from "../templater";
 import { FoldAll, IconButton, Row, RowGroup, Rows } from "./Rows";
 import { SectionSplitter } from "./SectionSplitter";
@@ -234,6 +234,7 @@ async function ensureEditableMd() {
 			) {
 				return null;
 			}
+			activeLiveEditor()?.leaveBox?.();
 		}
 	}
 	const live = activeLiveEditor();
@@ -292,6 +293,7 @@ export async function insertSnippet(file: DocFile, readSnippet: (f: DocFile) => 
 			await new Promise((r) => setTimeout(r, 40));
 			if (state.centerView !== "editors" || review() || state.workspace?.root !== startRoot || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch || activePath() !== path) return;
 			live = activeLiveEditor();
+			live?.leaveBox?.();
 		}
 	}
 	if (!live && !activeBlocksView() && !visibleMonacoEditor()) return notify("Open an editable text view to insert a snippet into. Its row's title says where it is kept.");
@@ -1659,7 +1661,7 @@ export function Palette() {
 																	}
 																	const cur = p();
 																	if (!cur) return;
-																	if (!applyText(plan.path, printPlan(addNodeDoc(cur, node().id, docRelPath(d))))) return;
+																	if (!savePlan(plan.path, addNodeDoc(cur, node().id, docRelPath(d)))) return;
 																	setDocPickerOpen(false);
 																	setDocPickerQuery("");
 																	setDocPickerIdx(0);
@@ -1672,7 +1674,7 @@ export function Palette() {
 																	}
 																	const cur = p();
 																	if (!cur) return;
-																	applyText(plan.path, printPlan(removeNodeDoc(cur, node().id, ref)));
+																	savePlan(plan.path, removeNodeDoc(cur, node().id, ref));
 																};
 																const openLinkedDoc = (item: { ref: string; doc: DocFile | null }) => {
 																	if (item.doc) return void openFile(item.doc.path);

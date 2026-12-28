@@ -3526,8 +3526,7 @@ describe("Cycle 3 Adversarial Hardening — Redaction, Confinement, Bounds, Seve
 				},
 				async () => {
 					trackToml(tomlModel as any);
-					await new Promise((r) => setTimeout(r, 20));
-					flush();
+					for (const end = Date.now() + 5000; !diagnostics[tomlModel.uri.toString()]?.length && Date.now() < end; flush()) await new Promise((r) => setTimeout(r, 5));
 					expect(diagnostics[tomlModel.uri.toString()]?.[0]?.line).toBe(1);
 					expect(diagnostics[tomlModel.uri.toString()]?.[0]?.message).toBe("Zero line fault");
 

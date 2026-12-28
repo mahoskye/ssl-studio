@@ -128,8 +128,8 @@ export type TableWidgetHost = HTMLDivElement & BoxOwner & {
 	__liveCut?: () => boolean;
 	/** Pastes onto them, from the first one on. */
 	__livePaste?: () => boolean;
-	/** Writes the table afresh with its bars below one another. */
-	__liveFormat?: () => boolean;
+	/** Does what a command for tables does, at the open cell or the marked ones. False when that changed nothing. */
+	__liveTable?: (step: string, on?: TableCellRange) => boolean;
 };
 
 /** What of the state decides whether a table or a callout is drawn, beside the document, the selection and the search. */

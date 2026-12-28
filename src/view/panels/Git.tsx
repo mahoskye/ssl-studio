@@ -9,7 +9,7 @@ import { Menu, type MenuItem } from "../Menu";
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, useContext } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { branchBeside, canFetch, lastCommitProblem, remoteDue } from "../../shared/gitRemote";
-import { amendProblem, branchLabel, changeLetter, changeWord, chosenSaid, commitAsks, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED, SETTLED_NOT_STAGED, stagedOf, stashName, stepMessage, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
+import { amendProblem, branchLabel, changeLetter, changeWord, chosenSaid, commitAsks, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED, SETTLED_NOT_STAGED, stagedOf, standsOn, stashName, stepMessage, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
 import { formatTicketChangelog } from "../../shared/markdownDiff";
 import { detectBranchTicketMismatch, ticketsOfBranch } from "../../shared/menuBar";
 import type { RowMenuEntry } from "../../shared/contextMenu";
@@ -248,9 +248,9 @@ export function reviewBranch(root: string, ref: string) {
 }
 
 /** What the panel does when a command asks for it, while it is drawn. */
-let doInPanel: ((step: "commit" | "stage-all", root: string) => Promise<void>) | null = null;
+let doInPanel: ((step: "commit" | "stage-all" | "unstage-all", root: string) => Promise<void>) | null = null;
 /** Commits or stages everything as the panel's own buttons do. The panel may only be drawn in a moment, when the command has just opened it. */
-export async function askOfPanel(step: "commit" | "stage-all", root: string) {
+export async function askOfPanel(step: "commit" | "stage-all" | "unstage-all", root: string) {
 	for (let tries = 0; !doInPanel && tries < 40; tries++) await new Promise((next) => setTimeout(next, 25));
 	await doInPanel?.(step, root);
 }
@@ -348,6 +348,19 @@ const AmendNote = (props: { root: string }) => (
 				</button>
 			</p>
 		)}
+	</Show>
+);
+
+/** Said over the message where a commit would be made on no branch: it is easily left behind, and then listed nowhere. */
+const AloneNote = (props: { root: string; status: GitStatus | null | undefined }) => (
+	<Show when={props.status?.detached}>
+		<p class="git-amend-note" role="status">
+			<Icon name="git-commit" />
+			<span title="A commit is checked out, and no branch. What is committed here belongs to none until one is made.">On no branch, at {props.status!.branch}</span>
+			<button type="button" class="link" onClick={() => void import("../commands").then((c) => c.gitCreateBranchForRepo(props.root))}>
+				Create branch…
+			</button>
+		</p>
 	</Show>
 );
 
@@ -1457,14 +1470,16 @@ export function GitPanel() {
 		const MESSAGE = "Copy Commit Message";
 		const TAG = "Create Tag…";
 		const BRANCH = "Create Branch…";
+		const CHECKOUT = "Switch to This Commit";
 		const SINCE = "Files Changed Since…";
 		const REVERT = "Revert Commit…";
 		const isLast = recentCommits()?.[0]?.sha === commitItem.sha;
-		const action = await chooseFromMenu(`${commitItem.shortSha} ${commitItem.subject}`, [...(repoReadOnly() ? [] : [TAG, BRANCH, REVERT]), ...(isLast ? [] : [SINCE]), ID, MESSAGE], at);
+		const action = await chooseFromMenu(`${commitItem.shortSha} ${commitItem.subject}`, [...(repoReadOnly() ? [] : [...(isLast ? [] : [CHECKOUT]), TAG, BRANCH, REVERT]), ...(isLast ? [] : [SINCE]), ID, MESSAGE], at);
 		if (!action || !startId || gitWorkspaceIdentity() !== startId) return;
-		const { copyText, gitCreateBranchForRepo, gitCreateTagForRepo, gitFilesSinceCommand, gitRevertForRepo } = await import("../commands");
+		const { copyText, gitCheckoutAtForRepo, gitCreateBranchForRepo, gitCreateTagForRepo, gitFilesSinceCommand, gitRevertForRepo } = await import("../commands");
 		if (action === ID) await copyText(commitItem.sha, `Copied the ID of ${commitItem.shortSha}.`);
 		else if (action === MESSAGE) await copyText(await backend.gitCommitMessage(commitItem.sha, root).catch(() => commitItem.subject), `Copied the message of ${commitItem.shortSha}.`);
+		else if (action === CHECKOUT) await gitCheckoutAtForRepo(root, place);
 		else if (action === TAG) await gitCreateTagForRepo(root, place);
 		else if (action === BRANCH) await gitCreateBranchForRepo(root, place);
 		else if (action === REVERT) await gitRevertForRepo(root, commitItem.sha);
@@ -1606,13 +1621,17 @@ export function GitPanel() {
 			</li>
 		);
 	};
-	const doForCommand = async (step: "commit" | "stage-all", root: string) => {
+	const doForCommand = async (step: "commit" | "stage-all" | "unstage-all", root: string) => {
 		const repo = gitRepos()?.find((each) => canonical(each.root) === canonical(root));
 		const status = repo?.status ?? currentStatus();
 		if (step === "stage-all") {
 			const files = status ? unstagedOf(status) : [];
 			if (!files.length) return notify(status && stagedOf(status).length ? "Everything that is changed is staged already." : "Nothing is changed.");
 			return void (await stageAllFiles(files));
+		}
+		if (step === "unstage-all") {
+			const files = status ? stagedOf(status) : [];
+			return void (files.length ? await unstage(files, root) : notify("Nothing is staged."));
 		}
 		// As in VS Code, where a message is asked for when there is none yet. Here it has its place.
 		if (!messageForRepo(root).trim()) return typeMessageFor(root);
@@ -2101,10 +2120,6 @@ export function GitPanel() {
 		const isRo = () => isRepoReadOnly(props.repo);
 		const isPrim = () => isPrimaryRepo(props.repo);
 		const st = () => props.repo.status;
-		const rBranchText = () => {
-			const cur = st();
-			return cur ? branchLabel(cur) : "";
-		};
 		const rBranchShort = () => {
 			const cur = st();
 			return cur ? branchBeside(cur) : "";
@@ -2214,8 +2229,8 @@ export function GitPanel() {
 								disabled={isRo()}
 								title={
 									isRo()
-										? `Branch ${rBranchText()} (read-only folder — branch switching disabled)`
-										: `Branch ${rBranchText()}. Click to switch local branch in ${props.repo.name}.`
+										? `${standsOn(st())} (read-only folder — branch switching disabled)`
+										: `${standsOn(st())}. Click to switch local branch in ${props.repo.name}.`
 								}
 								onClick={() => !isRo() && void runGitSwitchBranch(props.repo.root)}
 							>
@@ -2272,6 +2287,7 @@ export function GitPanel() {
 								<Show when={!isRo()}>
 									<form class="git-commit" onSubmit={(e) => (e.preventDefault(), void makeForRepo(props.repo))}>
 										<AmendNote root={props.repo.root} />
+										<AloneNote root={props.repo.root} status={st()} />
 										<Show when={rTickets().length > 0}>
 											<div class="git-ticket-chips">
 												<For each={rTickets()}>
@@ -2585,10 +2601,10 @@ export function GitPanel() {
 						disabled={repoReadOnly()}
 						title={
 							repoReadOnly()
-								? `Branch ${currentBranchText()} (read-only folder — branch switching disabled)`
+								? `${standsOn(currentStatus(), currentBranchText())} (read-only folder — branch switching disabled)`
 								: currentStatus()?.upstream
 									? `Branch ${currentBranchText()} (follows ${currentStatus()?.upstream}). Click to switch local branch.`
-									: `Branch ${currentBranchText()}. Click to switch local branch.`
+									: `${standsOn(currentStatus(), currentBranchText())}. Click to switch local branch.`
 						}
 						onClick={() => !repoReadOnly() && void runGitSwitchBranch(currentRepoRoot() || undefined)}
 					>
@@ -2612,6 +2628,7 @@ export function GitPanel() {
 				<Show when={!repoReadOnly()}>
 					<form class="git-commit" onSubmit={(e) => (e.preventDefault(), void make())}>
 						<AmendNote root={currentRepoRoot()} />
+						<AloneNote root={currentRepoRoot()} status={currentStatus()} />
 						<Show when={visibleTicketChips().length > 0 && (staged().length > 0 || changes().length > 0 || message().trim())}>
 							<div class="git-ticket-chips">
 								<For each={visibleTicketChips()}>

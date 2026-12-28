@@ -9,10 +9,11 @@
 // level in at once, and the ";" of ":ENDIF;" or ":ELSE;" takes that line back out, by what the server said when it
 // started (shared/blockIndent.ts, ADR 0068 and 0069): nothing is asked, and no other line is touched.
 import { snapshot } from "solid-js";
-import { asCode, indentOf, isEnd, isEnter, levelsAfterEnter, levelWith, NO_BLOCK_WORDS, openedAt, type BlockWords } from "../../shared/blockIndent";
+import { asCode, blockAt, indentBelow, indentOf, indentWithin, isEnd, isEnter, levelsAfterEnter, levelWith, NO_BLOCK_WORDS, openedAt, roleOf, type BlockWords, type LineRole } from "../../shared/blockIndent";
 import { columnAfterIndent, newLineIndent, newLineQuestion, ownLineIndent, ownLineQuestion, typedForIndent } from "../../shared/formatterIndent";
+import { readClipboard } from "../clipboard";
 import { session } from "../lsp/session";
-import { folderForPath, isPathReadOnly, resolveLiveSettingsForPath, state } from "../state";
+import { folderForPath, isPathReadOnly, notify, resolveLiveSettingsForPath, state } from "../state";
 import { monaco, sslCommentTokens } from "./monaco";
 import { writtenElsewhere } from "./writeAnew";
 
@@ -53,8 +54,11 @@ type Tokenized = {
 		isCheapToTokenize(line: number): boolean;
 		forceTokenization(line: number): void;
 		getLineTokens(line: number): { getCount(): number; getEndOffset(i: number): number; getStandardTokenType(i: number): number };
+		getTokenTypeIfInsertingCharacter(line: number, column: number, character: string): number;
 	};
 };
+/** Whether a line begins inside a string that a line above has left open. Of an empty line its tokens do not tell. */
+const beginsInString = (model: monaco.editor.ITextModel, line: number) => (model as Tokenized).tokenization?.getTokenTypeIfInsertingCharacter(line, 1, "x") === 2;
 
 /**
  * How many lines the grammar may be made to read on the way to the one asked for. Each edit leaves the lines under it to
@@ -146,6 +150,120 @@ function outdentCloser(editor: monaco.editor.IStandaloneCodeEditor, model: monac
 	// A step of its own to undo: the line goes back in, and what was typed stays.
 	editor.pushUndoStop();
 	editor.executeEdits("indent", edits, () => after);
+}
+
+/** The lines of a text that is in no editor, as code (`codeAt`), and which of them begin inside a string. */
+function linesAsCode(text: string, language: string): { code: (string | null)[]; within: boolean[] } {
+	const model = monaco.editor.createModel(text, language);
+	try {
+		const lines = model.getLinesContent();
+		return { code: lines.map((_, i) => codeAt(model, i + 1)), within: lines.map((_, i) => beginsInString(model, i + 1)) };
+	} finally {
+		model.dispose();
+	}
+}
+
+/** The line that was copied last with nothing chosen, if that was what was copied last. */
+let lineCopied: string | null = null;
+const unbroken = (text: string) => text.replace(/\r\n?/g, "\n");
+/** Has `lineCopied` know of what is copied or cut in an editor, before that is done. */
+function noteCopiedLine(editor: monaco.editor.IStandaloneCodeEditor): () => void {
+	const page = editor.getContainerDomNode?.()?.ownerDocument;
+	const note = () => {
+		const [model, selections] = [editor.getModel(), editor.getSelections()];
+		const line = editor.hasTextFocus() && model && selections?.length === 1 && selections[0]!.isEmpty() ? selections[0]!.positionLineNumber : null;
+		if (line !== null) lineCopied = `${model!.getLineContent(line)}\n`;
+		else if (editor.hasTextFocus()) lineCopied = null;
+	};
+	for (const each of ["copy", "cut"] as const) page?.addEventListener(each, note, true);
+	return () => {
+		for (const each of ["copy", "cut"] as const) page?.removeEventListener(each, note, true);
+	};
+}
+
+/**
+ * Pastes a block at the level of the place it is pasted at, as Sublime Text's "Paste and Indent": the block is moved as a
+ * whole, and stands as it was within itself. Pasted behind text, or at several cursors, it goes in as it is. A line that
+ * was copied whole, with nothing chosen, goes above the one with the cursor, as with the plain key.
+ */
+export function pasteIndented(editor: monaco.editor.IStandaloneCodeEditor, copied: string) {
+	const model = editor.getModel();
+	const [selection, ...others] = editor.getSelections() ?? [];
+	if (!model || !selection || isEditorOrModelReadOnly(editor, model)) return;
+	const wholeLine = lineCopied !== null && unbroken(copied) === lineCopied;
+	const above = selection.isEmpty() && wholeLine;
+	const { startLineNumber: line, endLineNumber } = selection;
+	const [startColumn, endColumn] = above ? [1, 1] : [selection.startColumn, selection.endColumn];
+	const before = model.getLineContent(line).slice(0, startColumn - 1);
+	const asItIs = () => editor.trigger("keyboard", "paste", { text: copied, pasteOnNewLine: wholeLine });
+	if (others.length || before.trim()) return asItIs();
+	const { insertSpaces, indentSize, tabSize } = model.getOptions();
+	const level = insertSpaces ? " ".repeat(indentSize ?? tabSize) : "\t";
+	const rest = model.getLineContent(endLineNumber).slice(endColumn - 1);
+	const textAt = (n: number) => model.getLineContent(n);
+	// What stands in a string is another language's: SQL has no ";" at the end of its lines.
+	const inString = model.getLanguageId() === "ssl" && codeAt(model, line) !== null && beginsInString(model, line);
+	const isSsl = model.getLanguageId() === "ssl" && !inString;
+	const { code, within } = isSsl ? linesAsCode(copied, "ssl") : { code: [], within: [] };
+	const roles = code.map((_, i): LineRole => roleOf(i + 1, (n) => code[n - 1] ?? null, words));
+	// Blanks in front of the cursor were put there for what comes: by Enter, or by hand.
+	const first = copied.split(/\r\n?|\n/).findIndex((each) => each.trim());
+	// What ends a block stands level with its beginning, wherever that is.
+	const block = roles[first]?.out ? levelWith(line, (n) => (n === line ? code[first]! : codeAt(model, n)), words) : null;
+	const comment = (n: number) => isSsl && Boolean(textAt(n).trim()) && codeAt(model, n)?.trim() === "";
+	const placed =
+		block !== null ? indentOf(textAt(block))
+		: before && !rest.trim() ? before
+		: inString ? indentBelow(line, textAt, textAt, NO_BLOCK_WORDS, level)! + (beginsInString(model, line - 1) ? "" : level)
+		: indentBelow(line, textAt, (n) => codeAt(model, n), isSsl ? words : NO_BLOCK_WORDS, level, comment);
+	// What goes into the middle of a statement is a part of one: its lines are level, but for what a bracket holds.
+	if (placed === null && isSsl) {
+		let open = 0;
+		const statement = roles.findIndex((role) => role.code && !role.goesOn);
+		code.slice(0, statement < 0 ? undefined : statement).forEach((line, i) => {
+			for (const each of line?.match(/[([{)\]}]/g) ?? []) open += "([{".includes(each) ? 1 : -1;
+			roles[i] = { ...roles[i]!, goesOn: open > 0 };
+		});
+	}
+	// A line that is written over tells where, or the one above.
+	const there = placed ?? (textAt(line).trim() ? indentOf(textAt(line)) : indentWithin(line, textAt, (n) => codeAt(model, n), level));
+	const moved = blockAt(copied, there, { insertSpaces, tabSize: indentSize ?? tabSize }, isSsl ? (i) => roles[i]! : undefined, (i) => within[i] ?? false);
+	if (moved === null) return asItIs();
+	// Whole lines pasted in front of code: that code keeps the place it has. On a line further down it has its own.
+	const left = endLineNumber > line ? textAt(endLineNumber).slice(0, endColumn - 1) : before;
+	const text = moved + (moved.endsWith("\n") && rest.trim() ? (left.trim() ? before : left) : "");
+	editor.pushUndoStop();
+	// Blanks alone behind the cursor were the indentation of the line, which it has now.
+	const upTo = rest.trim() ? endColumn : model.getLineMaxColumn(endLineNumber);
+	editor.executeEdits("paste", [{ range: new monaco.Range(line, 1, endLineNumber, upTo), text, forceMoveMarkers: true }]);
+	editor.pushUndoStop();
+	editor.revealPositionInCenterIfOutsideViewport(editor.getPosition()!);
+}
+
+/** "Paste and Indent" with its key, in the right button's menu and the palette. A document's key pastes plain text instead. */
+export function installPasteAndIndent(editor: monaco.editor.IStandaloneCodeEditor): monaco.IDisposable {
+	const stopNoting = noteCopiedLine(editor);
+	const action = editor.addAction({
+		id: "app.paste-and-indent",
+		label: "Paste and Indent",
+		precondition: "!editorReadonly && editorLangId != 'markdown'",
+		keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyV],
+		contextMenuGroupId: "9_cutcopypaste",
+		contextMenuOrder: 4.5,
+		run: async () => {
+			const model = editor.getModel();
+			const held = await readClipboard(true);
+			if (editor.getModel() !== model) return;
+			if (!held) return notify("This window was not allowed to read the clipboard. Paste with the keyboard.");
+			pasteIndented(editor, held.plain);
+		},
+	});
+	return {
+		dispose() {
+			stopNoting();
+			action.dispose();
+		},
+	};
 }
 
 export function installFormatterIndent(editor: monaco.editor.IStandaloneCodeEditor): monaco.IDisposable {

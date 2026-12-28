@@ -12,6 +12,7 @@ import { startWebHost } from "../src/bun/web";
 import {
 	GIT_ACTIONS,
 	branchLabel,
+	standsOn,
 	commitProblem,
 	countDiskLines,
 	parseStatus,
@@ -387,6 +388,47 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 		}
 	}, 30_000);
 
+	test("[REQ-34] a tag and a commit are checked out by themselves, and what is committed there is counted until a branch or a tag has it", async () => {
+		const dir = join(rootTmp, "a-place");
+		mkdirSync(dir, { recursive: true });
+		const git = new Git(dir);
+		try {
+			expect((await git.init()).ok).toBe(true);
+			const f = join(dir, "First.ssl");
+			writeFileSync(f, ":RETURN 1;\n");
+			await git.stage([f]);
+			await git.commit("First");
+			const [sha, curBranch] = [await git.headSha(), (await git.branches())!.current];
+			expect((await git.createTag("release-1")).ok).toBe(true);
+			writeFileSync(f, ":RETURN 2;\n");
+			await git.stage([f]);
+			await git.commit("Second");
+			expect(await git.checkoutAt("refs/tags/release-1")).toEqual({ ok: true, message: `Switched to release-1, commit ${sha!.slice(0, 7)}, on no branch.` });
+			expect(readFileSync(f, "utf8")).toBe(":RETURN 1;\n");
+			expect((await git.branches())!.alone).toBeUndefined();
+			// A commit is no branch, and is not said to be one.
+			const there = (await git.status())!;
+			expect([standsOn(there), standsOn({ ...there, detached: false, branch: "main", ahead: 2 }), standsOn(null)]).toEqual([`On no branch, at ${sha!.slice(0, 7)}`, "Branch main ↑2", "Branch none"]);
+			writeFileSync(f, ":RETURN 3;\n");
+			// What is not committed and would be lost is git's to refuse.
+			expect((await git.checkoutAt(`refs/heads/${curBranch}`)).ok).toBe(false);
+			await git.stage([f]);
+			await git.commit("Beside every branch");
+			expect((await git.branches())!.alone).toBe(1);
+			const beside = (await git.headSha())!;
+			expect((await git.createTag("kept")).ok).toBe(true);
+			expect((await git.branches())!.alone).toBeUndefined();
+			expect(await git.checkoutAt(sha!)).toEqual({ ok: true, message: `Switched to ${sha!.slice(0, 7)}, on no branch.` });
+			expect((await git.checkoutAt(beside.slice(0, 10))).ok).toBe(true);
+			for (const none of ["refs/tags/none", "0123456789", "--orphan", "release-1", "HEAD~1", "refs/tags/../x"]) expect(await git.checkoutAt(none)).toEqual({ ok: false, message: `There is no ${none.replace("refs/tags/", "")} here.` });
+			expect(await git.headSha()).toBe(beside);
+			await git.checkout(curBranch);
+			expect((await git.branches())!.alone).toBeUndefined();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}, 30_000);
+
 	test.skipIf(!hasGit)("[REQ-02][REQ-04][KNOB-08][CTR-03][CTR-04][STATE-06][STATE-07] subdir scope, >100 batching, dual staged+unstaged, merge conflicts & discard to index", async () => {
 		const { root, runGit } = initRepo("subdir-batch-conflict");
 		const sub = join(root, "sub");
@@ -556,6 +598,7 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 			await expect(backend.api.gitUnstage([f])).rejects.toThrow(/read-only/i);
 			await expect(backend.api.gitDiscard(f)).rejects.toThrow(/read-only/i);
 			await expect(backend.api.gitCommit("nope", root)).rejects.toThrow(/read-only/i);
+			expect((await backend.api.gitCheckoutAt("refs/tags/v1.0", root)).message).toMatch(/read-only/i);
 			const roCheckout = await backend.api.gitCheckout("feature/demo", root);
 			expect(roCheckout.ok).toBe(false);
 			expect(roCheckout.message).toMatch(/read-only/i);

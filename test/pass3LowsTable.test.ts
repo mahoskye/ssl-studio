@@ -16,7 +16,6 @@ import {
 	tableToTsv,
 } from "../src/shared/csv";
 import {
-	cellBeforeInTabOrder,
 	cellSortNumber,
 	compareRowsBySorts,
 	compareSortValues,
@@ -188,31 +187,6 @@ describe("keys and the focus when the active cell's row is not drawn", () => {
 		expect(focusAfterRowsDrawn({ ...at, held: true, cellDrawn: true })).toEqual({ focus: null, held: false });
 		// The table has the focus for another reason (after a column was renamed) and nothing was held.
 		expect(focusAfterRowsDrawn({ ...at, onTable: true, cellDrawn: true })).toEqual({ focus: null, held: false });
-	});
-
-	test("Shift+Tab in the first cell stays in the first cell", () => {
-		expect(cellBeforeInTabOrder(0, 0, 4)).toEqual({ visRow: 0, visCol: 0 });
-		expect(cellBeforeInTabOrder(0, 0, 1)).toEqual({ visRow: 0, visCol: 0 });
-		// Elsewhere it goes where it went: the cell before, and from a row's first cell the last cell of the row above.
-		expect(cellBeforeInTabOrder(0, 3, 4)).toEqual({ visRow: 0, visCol: 2 });
-		expect(cellBeforeInTabOrder(5, 1, 4)).toEqual({ visRow: 5, visCol: 0 });
-		expect(cellBeforeInTabOrder(5, 0, 4)).toEqual({ visRow: 4, visCol: 3 });
-		expect(cellBeforeInTabOrder(1, 0, 1)).toEqual({ visRow: 0, visCol: 0 });
-		// A row or column that is not among those shown has no cell before it: it stays too.
-		expect(cellBeforeInTabOrder(-1, 0, 4)).toEqual({ visRow: -1, visCol: 0 });
-		expect(cellBeforeInTabOrder(0, -1, 4)).toEqual({ visRow: 0, visCol: -1 });
-	});
-
-	test("Shift+Tab walks every cell back to the first and stops there", () => {
-		const cols = 3;
-		let at = { visRow: 2, visCol: 2 };
-		const seen: string[] = [];
-		for (let step = 0; step < 20; step++) {
-			seen.push(`${at.visRow}:${at.visCol}`);
-			at = cellBeforeInTabOrder(at.visRow, at.visCol, cols);
-		}
-		expect(seen.slice(0, 9)).toEqual(["2:2", "2:1", "2:0", "1:2", "1:1", "1:0", "0:2", "0:1", "0:0"]);
-		expect(new Set(seen.slice(8))).toEqual(new Set(["0:0"]));
 	});
 });
 

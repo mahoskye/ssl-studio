@@ -1599,7 +1599,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		askHandler = async (_message, initial) => initial ?? "x";
 		quickPickHandler = async () => "bundle";
 		await withMockBackend(
-			(method, args) => {
+			async (method, args) => {
 				const path = String(args[0]).replace(`${ROOT}/`, "");
 				if (method === "docs") return [...tickets, ...more];
 				if (method === "files") return [...Object.keys(files).map((name) => `${ROOT}/${name}`), ...Object.keys(further?.files ?? {}).map((name) => `${further!.path}/${name}`)];
@@ -1622,8 +1622,10 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 					const commits = names.length ? [{ sha: path, shortSha: path, time: 1, author: "", subject: path, files: names.map((name) => ({ status: "M", path: name, inWorkspace: true })) }] : [];
 					if (!gitAsked.pause) return commits;
 					gitAsked.most = Math.max(gitAsked.most, ++gitAsked.now);
-					// The first asked is the last to answer: the order of the list is the tickets', not the answers'.
-					return new Promise((done) => setTimeout(() => (gitAsked.now--, done(commits)), path.endsWith("-01") ? 60 : 5));
+					// The first asked answers after the second: the order of the list is the tickets', not the answers'.
+					if (path.endsWith("-01")) for (const end = Date.now() + 5000; gitAsked.most < 2 && Date.now() < end; ) await Bun.sleep(5);
+					await Bun.sleep(path.endsWith("-01") ? 60 : 5);
+					return gitAsked.now--, commits;
 				}
 				if (method === "read" && path in files) return { binary: false, text: files[path] };
 				if (method === "stat") throw new Error("ENOENT");
@@ -4293,13 +4295,16 @@ describe("7. Cycle 3 Adversarial QA View Ratchets [REQ-02][REQ-07][REQ-09][REQ-1
 					useProject();
 				});
 				try {
-					await new Promise((r) => setTimeout(r, 200));
+					for (let i = 0; i < 100 && !docsCall; i++) await new Promise((r) => setTimeout(r, 20));
 					expect(docsCall).toBe(1);
 					// Same Primary root & same workspaceKey — ONLY workspaceResetEpoch() increments!
 					triggerSamePrimaryReset();
 					expect(workspaceResetEpoch()).toBeGreaterThan(epochBefore);
 					releaseFirstDocs();
-					await new Promise((r) => setTimeout(r, 220));
+					for (let i = 0; i < 100 && !docs().some((d) => d.name === "fresh.md"); i++) {
+						expect(docs().some((d) => d.name === "stale.md")).toBe(false);
+						await new Promise((r) => setTimeout(r, 20));
+					}
 					expect(docs().some((d) => d.name === "stale.md")).toBe(false);
 					expect(docs().some((d) => d.name === "fresh.md")).toBe(true);
 					await drainResets();
@@ -6067,6 +6072,7 @@ describe("a folder that is not set up as a project", () => {
 				const questions: string[] = [];
 				chooseHandler = (question: string) => (questions.push(question), null);
 				button.props.onClick();
+				for (const end = Date.now() + 5000; !questions.length && Date.now() < end; ) await Bun.sleep(5);
 				await Bun.sleep(30);
 				expect(questions).toHaveLength(1);
 				expect(questions[0]).toContain("  .ssl-studio/project.toml\n  AGENTS.md");

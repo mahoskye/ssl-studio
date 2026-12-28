@@ -2048,7 +2048,7 @@ async function followPlanPaths(rawPairs: readonly { from: string; to: string }[]
 			...(nextBuilt !== undefined ? { built: nextBuilt } : {}),
 			nodes: nextNodes,
 		};
-		const nextText = printPlan(nextPlan);
+		const nextText = printPlan(nextPlan, rawText);
 		return nextText !== rawText ? { nextText, hits } : null;
 	};
 
@@ -3020,7 +3020,7 @@ export async function unlinkDocumentFromTicket(ticketPath: string, key: string, 
 				if (parsed.plan && typeof parsed.plan.ticket === "string" && parsed.plan.ticket.toLowerCase() === key.toLowerCase()) {
 					const nextPlan = { ...parsed.plan };
 					delete nextPlan.ticket;
-					await put(target.path, printPlan(nextPlan), true);
+					await put(target.path, printPlan(nextPlan, dBefore), true);
 					if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 					changed = true;
 				}
@@ -3597,7 +3597,7 @@ export async function renameTicket(file: DocFile): Promise<void> {
 				if (cand.kind === "plan") {
 					const parsed = parsePlan(text);
 					if (parsed.plan && typeof parsed.plan.ticket === "string" && parsed.plan.ticket.toLowerCase() === oldKey.toLowerCase()) {
-						next = printPlan({ ...parsed.plan, ticket: newKey });
+						next = printPlan({ ...parsed.plan, ticket: newKey }, text);
 					}
 				} else if (cand.kind === "registry") {
 					const updatedCsv = replaceTicketKeyInCsv(text, oldKey, newKey, cand.docPath);

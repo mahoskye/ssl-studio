@@ -25,6 +25,14 @@ function run(sessionID: string, text: string) {
 			sessions.get(sessionID).interruptWanted = true;
 			return;
 		}
+		if (process.env.FAKE_MODE === "away") {
+			// A gateway whose model server is not there: opencode tries again for minutes and says so (2.6.7, recorded 2026-12-28).
+			const error = { type: "provider.internal", message: "litellm.InternalServerError: InternalServerError: Hosted_vllmException - Cannot connect to host models.example.test:8006, key sk-1234567890abcdefghijklmnop" };
+			send("session.step.started", { sessionID, assistantMessageID: messageID, started: Date.now() });
+			for (const attempt of [1, 2]) send("session.retry.scheduled", { sessionID, assistantMessageID: messageID, attempt, at: Date.now() + 1000, error });
+			send("session.execution.failed", { sessionID, error });
+			return;
+		}
 		if (process.env.FAKE_MODE === "loop") {
 			// A model trying again and again to call something that cannot help.
 			for (let i = 0; i < 5; i++) send("session.tool.called", { sessionID, assistantMessageID: messageID, id: `call_${i}`, input: { code: "await tools.write()" } });
