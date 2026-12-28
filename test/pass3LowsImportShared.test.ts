@@ -127,7 +127,8 @@ const hostile: { name: string; files: () => Files; gives: string | RegExp }[] = 
 				data: `<w:numbering ${W}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="1"><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum>${Array.from({ length: 16000 }, (_, i) => `<w:num w:numId="${i + 1}"><w:abstractNumId w:val="0"/></w:num>`).join("")}</w:numbering>`,
 			},
 		],
-		gives: /^1\. item\n1\. item\n1\. item\n/,
+		// They share one description, and Word counts on through such lists.
+		gives: /^1\. item\n2\. item\n3\. item\n/,
 	},
 	{
 		name: "8,000 list levels under 8,000 lists",

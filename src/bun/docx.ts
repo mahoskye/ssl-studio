@@ -1406,8 +1406,8 @@ function renderMarkdownBlocks(lines: string[], ctx: DocxContext, opts: RenderBlo
 	const baseStyle = opts.baseStyle ?? {};
 	// The numbered list that the item written last belongs to: its `w:numId`, the depth of its first item, the number
 	// each depth it uses begins with, the number each depth has come to, and how many blocks there were when the item
-	// was written. Anything written after the item ends the list, as it does for the reader here, which counts from
-	// the start again.
+	// was written. Anything written after the item ends the list: what goes on after it is a list of its own, which
+	// begins with the number it has in the file.
 	let list: { numId: number; top: number; starts: Map<number, number>; counts: number[]; blocks: number } | null = null;
 	// The column that each open item of a list begins at, the outermost first. How many blanks a depth takes is the
 	// writer's choice, and under "10." it is four: what is set in further than an item, by two or more, is under it.
@@ -2831,7 +2831,15 @@ type ParsedStyleDef = {
 	outlineLvl?: number;
 	numId?: string;
 	ilvl?: number;
+	left?: number;
 };
+
+/** How far in a `w:ind` sets its paragraph, in twentieths of a point, or undefined where there is none that says it. */
+function leftOf(xml: string): number | undefined {
+	const tag = firstTag(xml, /<w:ind\b/i);
+	const said = tag ? xmlAttr(tag, "w:left") || xmlAttr(tag, "w:start") : "";
+	return said && Number.isFinite(Number(said)) ? Number(said) : undefined;
+}
 
 function parseStylesXml(stylesXml: string): Map<string, ParsedStyleDef> {
 	const map = new Map<string, ParsedStyleDef>();
@@ -2861,17 +2869,30 @@ function parseStylesXml(stylesXml: string): Map<string, ParsedStyleDef> {
 			outlineLvl,
 			numId: numId || undefined,
 			ilvl,
+			left: leftOf(pPr),
 		});
 	}
 	return map;
 }
 
-type NumberingLevelDef = { ordered: boolean; start: number };
+/**
+ * A level of a list: the number it begins with, how far in it stands, the level (from 1) whose items make it begin
+ * again where that is said, and whether the first item of this numbering begins it anew.
+ */
+type NumberingLevelDef = { ordered: boolean; start: number; left?: number; restart?: number; anew?: boolean };
+/**
+ * What a paragraph's `w:numId` names. `list` is what Word counts by: numberings that share one description
+ * (`w:abstractNum`) go on counting from one another, unless one says that it begins anew.
+ */
+type NumberingDef = { list: string; levels: Map<number, NumberingLevelDef> };
 
 const UNORDERED_NUM_FMTS = new Set(["bullet", "none"]);
 
 /** The deepest list level of a paragraph, from 0: a deeper one in a file is read as this. */
 const MAX_LIST_LEVEL = 8;
+
+/** How much further in a paragraph stands that is seen to stand further in: a tenth of an inch. Word's own steps are twice that and more. */
+const LEAST_STEP_IN = 144;
 
 /** What a paragraph is read for: runs, and the links and tracked changes that hold runs. */
 const INLINE_ELEMENTS: ReadonlySet<string> = new Set(["w:r", "w:hyperlink", "w:ins", "w:del", "w:commentRangeEnd"]);
@@ -2879,7 +2900,20 @@ const INLINE_ELEMENTS: ReadonlySet<string> = new Set(["w:r", "w:hyperlink", "w:i
 /** How deep links and tracked changes may stand in one another before a file is refused. */
 const MAX_INLINE_DEPTH = 100;
 
-function parseNumberingXml(numberingXml: string): Map<string, Map<number, NumberingLevelDef>> {
+/** The whole number that the first tag that starts as `opener` says holds, or undefined. */
+function wholeIn(xml: string, opener: RegExp): number | undefined {
+	const tag = firstTag(xml, opener);
+	const said = tag ? xmlAttr(tag, "w:val").trim() : "";
+	return /^\d+$/.test(said) ? Number(said) : undefined;
+}
+
+function parseLevel(lvl: string): NumberingLevelDef {
+	const fmtTag = firstTag(lvl, /<w:numFmt\b/i);
+	const fmt = fmtTag ? xmlAttr(fmtTag, "w:val").trim().toLowerCase() : "";
+	return { ordered: Boolean(fmt) && !UNORDERED_NUM_FMTS.has(fmt), start: wholeIn(lvl, /<w:start\b/i) ?? 1, left: leftOf(lvl), restart: wholeIn(lvl, /<w:lvlRestart\b/i) };
+}
+
+function parseNumberingXml(numberingXml: string): Map<string, NumberingDef> {
 	const abstractLevels = new Map<string, Map<number, NumberingLevelDef>>();
 	for (const abs of extractDirectElements(numberingXml, ["w:abstractNum"])) {
 		const absId = xmlAttr(abs.openTag, "w:abstractNumId");
@@ -2890,46 +2924,28 @@ function parseNumberingXml(numberingXml: string): Map<string, Map<number, Number
 			// A paragraph asks for levels 0 to 8 and no other. Every level a file named used to be kept, and copied
 			// for each list: twenty thousand of each in a file under a megabyte ran the backend out of memory.
 			if (!Number.isInteger(ilvl) || ilvl < 0 || ilvl > MAX_LIST_LEVEL) continue;
-			const fmtTag = firstTag(lvl.inner, /<w:numFmt\b/i);
-			const fmt = fmtTag ? xmlAttr(fmtTag, "w:val").trim().toLowerCase() : "";
-			const startTag = firstTag(lvl.inner, /<w:start\b/i);
-			const startRaw = startTag ? Number(xmlAttr(startTag, "w:val")) : 1;
-			const start = Number.isInteger(startRaw) && startRaw >= 0 ? startRaw : 1;
-			lvls.set(ilvl, { ordered: Boolean(fmt) && !UNORDERED_NUM_FMTS.has(fmt), start });
+			lvls.set(ilvl, parseLevel(lvl.inner));
 		}
 		abstractLevels.set(absId, lvls);
 	}
 
-	const numMap = new Map<string, Map<number, NumberingLevelDef>>();
+	const numMap = new Map<string, NumberingDef>();
 	for (const num of extractDirectElements(numberingXml, ["w:num"])) {
 		const numId = xmlAttr(num.openTag, "w:numId");
 		if (!numId) continue;
 		const absRefTag = firstTag(num.inner, /<w:abstractNumId\b/i);
 		const absId = absRefTag ? xmlAttr(absRefTag, "w:val") : "";
 		const base = absId ? abstractLevels.get(absId) : undefined;
-		const merged = new Map<number, NumberingLevelDef>();
-		if (base) {
-			for (const [k, v] of base) merged.set(k, { ...v });
-		}
+		const merged = new Map(base);
 		for (const ov of extractDirectElements(num.inner, ["w:lvlOverride"])) {
 			const ilvl = Number(xmlAttr(ov.openTag, "w:ilvl"));
 			if (!Number.isInteger(ilvl) || ilvl < 0 || ilvl > MAX_LIST_LEVEL) continue;
-			const startOvTag = firstTag(ov.inner, /<w:startOverride\b/i);
-			const startOvRaw = startOvTag ? Number(xmlAttr(startOvTag, "w:val")) : Number.NaN;
+			const start = wholeIn(ov.inner, /<w:startOverride\b/i);
 			const innerLvl = extractDirectElements(ov.inner, ["w:lvl"])[0];
-			if (innerLvl) {
-				const fmtTag = firstTag(innerLvl.inner, /<w:numFmt\b/i);
-				const fmt = fmtTag ? xmlAttr(fmtTag, "w:val").trim().toLowerCase() : "";
-				const startTag = firstTag(innerLvl.inner, /<w:start\b/i);
-				const startRaw = startTag ? Number(xmlAttr(startTag, "w:val")) : 1;
-				const start = Number.isInteger(startOvRaw) ? startOvRaw : Number.isInteger(startRaw) && startRaw >= 0 ? startRaw : 1;
-				merged.set(ilvl, { ordered: Boolean(fmt) && !UNORDERED_NUM_FMTS.has(fmt), start });
-			} else if (Number.isInteger(startOvRaw)) {
-				const prev = merged.get(ilvl) ?? { ordered: false, start: 1 };
-				merged.set(ilvl, { ...prev, start: startOvRaw });
-			}
+			const level = innerLvl ? parseLevel(innerLvl.inner) : (merged.get(ilvl) ?? { ordered: false, start: 1 });
+			merged.set(ilvl, start === undefined ? level : { ...level, start, anew: true });
 		}
-		numMap.set(numId, merged);
+		numMap.set(numId, { list: base ? absId : `${numId} alone`, levels: merged });
 	}
 	return numMap;
 }
@@ -3010,7 +3026,7 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 	const stylesMap = stylesEntry ? parseStylesXml(dec.decode(stylesEntry.data)) : new Map<string, ParsedStyleDef>();
 
 	const numberingEntry = byLower.get("word/numbering.xml");
-	const numberingMap = numberingEntry ? parseNumberingXml(dec.decode(numberingEntry.data)) : new Map<string, Map<number, NumberingLevelDef>>();
+	const numberingMap = numberingEntry ? parseNumberingXml(dec.decode(numberingEntry.data)) : new Map<string, NumberingDef>();
 
 	// What a style comes to through the styles it is based on is kept for every style on the way, once it is known.
 	// Each paragraph used to walk its style's whole chain again: a chain of a few thousand styles under as many
@@ -3043,29 +3059,27 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 		return 0;
 	};
 
-	const numPrByStyle = new Map<string, { numId?: string; ilvl?: number }>();
-	const resolveStyleNumPr = (styleVal: string): { numId?: string; ilvl?: number } => {
+	/** `overList`: the style sets its paragraphs in itself, whatever the level of the list says that comes with it. */
+	type StyleList = { numId?: string; ilvl?: number; left?: number; overList?: boolean };
+	const listByStyle = new Map<string, StyleList>();
+	const resolveStyleList = (styleVal: string): StyleList => {
 		if (!styleVal) return {};
+		const way: string[] = [];
 		const visited = new Set<string>();
-		let numPr: { numId?: string; ilvl?: number } = {};
 		let cur: string | undefined = styleVal.toLowerCase();
-		while (cur && !visited.has(cur)) {
-			const known = numPrByStyle.get(cur);
-			if (known) {
-				numPr = known;
-				break;
-			}
+		while (cur && !visited.has(cur) && !listByStyle.has(cur)) {
 			visited.add(cur);
-			const def = stylesMap.get(cur);
-			if (!def) break;
-			if (def.numId) {
-				numPr = { numId: def.numId, ilvl: def.ilvl };
-				break;
-			}
-			cur = def.basedOn ? def.basedOn.toLowerCase() : undefined;
+			way.push(cur);
+			cur = stylesMap.get(cur)?.basedOn.toLowerCase();
 		}
-		for (const id of visited) numPrByStyle.set(id, numPr);
-		return numPr;
+		let found = (cur && listByStyle.get(cur)) || {};
+		for (const id of way.reverse()) {
+			const def = stylesMap.get(id);
+			if (def && (def.numId || def.ilvl !== undefined)) found = { ...found, numId: def.numId ?? found.numId, ilvl: def.ilvl, overList: false };
+			if (def?.left !== undefined) found = { ...found, left: def.left, overList: true };
+			listByStyle.set(id, found);
+		}
+		return found;
 	};
 
 	const extractedImages = new Map<string, Uint8Array>();
@@ -3342,45 +3356,42 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 		}
 	}
 
-	// Track active ordered list counters by level and then by numId, so ordered lists emit `1. `, `2. `, ...
-	// By level, because the counters of the deeper levels are dropped at each list paragraph: as one map keyed by
-	// `${numId}:${ilvl}` every key was read for that each time, and a few thousand lists took seconds.
-	const orderedCounters = Array.from({ length: MAX_LIST_LEVEL + 1 }, () => new Map<string, number>());
-	const dropOrderedCounters = (fromLevel: number) => {
-		for (let lvl = fromLevel; lvl <= MAX_LIST_LEVEL; lvl++) orderedCounters[lvl]!.clear();
-	};
-	let lastListNumId: string | null = null;
-	const resetOrderedCounters = () => {
-		dropOrderedCounters(0);
-		lastListNumId = null;
+	// What each list has come to, level by level. Word goes on counting where a paragraph, a table or a heading stands
+	// between two items, and so "see step 3" has its step; what begins a level again is an item of a higher one, or a
+	// numbering that says so.
+	const listCounts = new Map<string, (number | undefined)[]>();
+	const begunAnew = new Set<string>();
+	/** The number Word gives the next item of a level. */
+	const countItem = (numId: string, { list, levels }: NumberingDef, ilvl: number): number => {
+		const counts = listCounts.get(list) ?? [];
+		listCounts.set(list, counts);
+		const { start = 1, anew } = levels.get(ilvl) ?? {};
+		const first = `${numId}:${ilvl}`;
+		const last = anew && !begunAnew.has(first) ? undefined : counts[ilvl];
+		if (anew) begunAnew.add(first);
+		const number = last === undefined ? start : last + 1;
+		counts[ilvl] = number;
+		for (let lvl = ilvl + 1; lvl <= MAX_LIST_LEVEL; lvl++) {
+			// The level that is named begins this one again, and so does one above that; 0 is none at all.
+			const restart = levels.get(lvl)?.restart ?? lvl;
+			if (ilvl < restart || restart > lvl) counts[lvl] = undefined;
+		}
+		return number;
 	};
 
-	// The items of a list that are open, the outermost first. An item is under the one above it when it is deeper: by
-	// its level where both are items of Word, otherwise by how far in they stand (a point that is written as a sign,
-	// as this app writes it, has no level). Where one of the two does not say how far in it is, it is not under the other.
-	type OpenItem = { level?: number; left: number; ordered: boolean; content: number };
-	const openItems: OpenItem[] = [];
-	const isUnder = (item: Omit<OpenItem, "content">, above: OpenItem) => (item.level !== undefined && above.level !== undefined ? item.level > above.level : item.left > above.left);
-	/** A line of a list, set in as far as the words of the item it is under: what stands further out is no part of that item in Markdown. */
-	const listItem = (pPr: string, level: number | undefined, marker: string, text: string): { text: string; isList: true; apart?: boolean } => {
-		const indTag = firstTag(pPr, /<w:ind\b/i);
-		const left = indTag ? xmlAttr(indTag, "w:left") || xmlAttr(indTag, "w:start") : "";
-		const ordered = marker !== "- ";
-		const item = { level, left: left ? Number(left) : Number.NaN, ordered };
-		let beside: OpenItem | undefined;
-		while (openItems.length && (openItems.length > MAX_LIST_LEVEL || !isUnder(item, openItems[openItems.length - 1]!))) beside = openItems.pop();
-		const indent = openItems[openItems.length - 1]?.content ?? 0;
-		openItems.push({ ...item, content: indent + marker.length });
-		// A list that begins with another number than one is read as words of the line above it, unless a line is left between.
-		return { text: `${" ".repeat(indent)}${marker}${text}`, isList: true, apart: ordered && marker !== "1. " && !beside?.ordered };
-	};
+	/** A line of a list: what counts it and its level there, neither for a point that is written as a sign (as this app writes it). */
+	type ListItem = { list?: string; level?: number; left?: number; marker: string; last?: number };
+
+	/** A paragraph or a table as it goes into the text, without the mark of its list. */
+	type Part = { text: string; item?: ListItem; heading?: boolean };
 
 	const parseParagraph = (
 		pInner: string,
 		inTableCell = false,
 		suppressBoldCell = false,
-	): { text: string; isList: boolean; apart?: boolean } => {
-		const pPr = extractDirectElements(pInner, ["w:pPr"])[0]?.inner ?? "";
+	): Part => {
+		// How the paragraph was set before a change that is not accepted yet stands in it too, and is not how it is set.
+		const pPr = stripDirectElement(extractDirectElements(pInner, ["w:pPr"])[0]?.inner ?? "", "w:pPrChange");
 		const directOutlineTag = firstTag(pPr, /<w:outlineLvl\b/i);
 		const directOutlineRaw = directOutlineTag ? xmlAttr(directOutlineTag, "w:val") : "";
 		const directOutlineNum = directOutlineRaw !== "" ? Number(directOutlineRaw) : Number.NaN;
@@ -3394,23 +3405,26 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 		}
 
 		const numPrEl = extractDirectElements(pPr, ["w:numPr"])[0];
-		const styleNum = !numPrEl && styleVal ? resolveStyleNumPr(styleVal) : {};
+		const ofStyle = resolveStyleList(styleVal);
 		const numIdTag = numPrEl ? firstTag(numPrEl.inner, /<w:numId\b/i) : "";
 		const ilvlTag = numPrEl ? firstTag(numPrEl.inner, /<w:ilvl\b/i) : "";
-		const numId = (numIdTag ? xmlAttr(numIdTag, "w:val") : undefined) ?? styleNum.numId;
-		const hasNumPr = Boolean((numPrEl && numId !== "0") || (styleNum.numId && styleNum.numId !== "0"));
-		const rawIlvl = ilvlTag ? Number(xmlAttr(ilvlTag, "w:val")) : styleNum.ilvl;
+		const ownNumId = numIdTag ? xmlAttr(numIdTag, "w:val") : undefined;
+		const numId = ownNumId ?? ofStyle.numId;
+		const hasNumPr = Boolean(numId) && numId !== "0";
+		const rawIlvl = ilvlTag ? Number(xmlAttr(ilvlTag, "w:val")) : ownNumId === undefined ? ofStyle.ilvl : 0;
 		const ilvl = rawIlvl !== undefined && Number.isFinite(rawIlvl) ? Math.min(MAX_LIST_LEVEL, Math.max(0, Math.floor(rawIlvl))) : 0;
+		const numbering = hasNumPr && numId ? numberingMap.get(numId) : undefined;
+		// Counted before anything else: a heading, an item in a table and one with no words are items of their list too.
+		const number = numId && numbering ? countItem(numId, numbering, ilvl) : 0;
 
 		const contentXml = stripDirectElement(pInner, "w:pPr");
 		const segments = parseInlineChildren(contentXml, docRels, headingLevel > 0 || suppressBoldCell);
 		const formatted = formatSegments(segments, headingLevel > 0 || suppressBoldCell).trim();
 		// In a table cell a line is not a line of the document: nothing in it starts a heading or a list.
 		const text = inTableCell ? formatted : escapeLineStarts(formatted, headingLevel > 0 ? 1 : 0);
-		if (!text) return { text: "", isList: false };
+		if (!text) return { text: "" };
 
 		if (headingLevel > 0 && !inTableCell) {
-			resetOrderedCounters();
 			// `#` at the end of a heading's line closes the heading and is not shown: one that the text ends with is text.
 			const lineEnd = text.includes("\n") ? text.indexOf("\n") : text.length;
 			let closing = lineEnd;
@@ -3419,38 +3433,21 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 			while (closing > 0 && text[closing - 1] === "#") closing--;
 			const closes = closing < hashesEnd && (closing === 0 || text[closing - 1] === " " || text[closing - 1] === "\t");
 			const title = closes ? `${text.slice(0, closing)}\\${text.slice(closing)}` : text;
-			return { text: `${"#".repeat(headingLevel)} ${title}`, isList: false };
+			return { text: `${"#".repeat(headingLevel)} ${title}`, heading: true };
 		}
-		if (hasNumPr && !inTableCell) {
-			const lvlDef = numId ? numberingMap.get(numId)?.get(ilvl) : undefined;
-			if (lvlDef?.ordered && numId) {
-				if (ilvl === 0 && lastListNumId !== numId) {
-					dropOrderedCounters(0);
-					lastListNumId = numId;
-				} else if (lastListNumId === null) {
-					lastListNumId = numId;
-				}
-				// Reset any deeper sub-level counters when returning to a shallower level.
-				dropOrderedCounters(ilvl + 1);
-				const counters = orderedCounters[ilvl]!;
-				const nextNum = counters.has(numId) ? counters.get(numId)! + 1 : lvlDef.start;
-				counters.set(numId, nextNum);
-				return listItem(pPr, ilvl, `${nextNum}. `, text);
-			}
-			if (ilvl === 0) {
-				resetOrderedCounters();
-			} else {
-				dropOrderedCounters(ilvl);
-			}
-			return listItem(pPr, ilvl, "- ", text);
+		if (inTableCell) return { text };
+		const own = leftOf(pPr);
+		if (hasNumPr) {
+			const level = numbering?.levels.get(ilvl);
+			// A list that the paragraph has itself sets it in, one that comes with its style where the style does not.
+			const left = own ?? (ownNumId === undefined && ofStyle.overList ? ofStyle.left : (level?.left ?? ofStyle.left));
+			return { text, item: { list: numbering?.list ?? `${numId} alone`, level: ilvl, left, marker: level?.ordered ? `${number}. ` : "- " } };
 		}
-		if (!inTableCell) {
-			resetOrderedCounters();
-			if (text.startsWith("• ")) return listItem(pPr, undefined, "- ", escapeLineStarts(text.slice(2)));
-			if (text.startsWith("☑ ")) return listItem(pPr, undefined, "- ", `[x] ${text.slice(2)}`);
-			if (text.startsWith("☐ ")) return listItem(pPr, undefined, "- ", `[ ] ${text.slice(2)}`);
-		}
-		return { text, isList: false };
+		const sign = { left: own ?? ofStyle.left, marker: "- " };
+		if (text.startsWith("• ")) return { text: escapeLineStarts(text.slice(2)), item: sign };
+		if (text.startsWith("☑ ")) return { text: `[x] ${text.slice(2)}`, item: sign };
+		if (text.startsWith("☐ ")) return { text: `[ ] ${text.slice(2)}`, item: sign };
+		return { text };
 	};
 
 	// A pipe ends the cell unless an odd number of backslashes stands before it. One backslash before it was taken for
@@ -3496,27 +3493,57 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 
 	const topBlocks = extractDirectElements(bodyXml, ["w:p", "w:tbl"]);
 
-	const mdLines: string[] = [];
-	let prevWasList = false;
-	for (const block of topBlocks) {
-		if (block.tag === "w:tbl") {
-			resetOrderedCounters();
-			const tblMd = parseTable(block.inner);
-			if (tblMd) {
-				openItems.length = 0;
-				if (mdLines.length) mdLines.push("");
-				mdLines.push(tblMd);
-				prevWasList = false;
-			}
-			continue;
-		}
-		const parsed = parseParagraph(block.inner, false);
-		if (!parsed.text) continue;
-		if (!parsed.isList) openItems.length = 0;
-		if (mdLines.length && (!(prevWasList && parsed.isList) || parsed.apart)) mdLines.push("");
-		mdLines.push(parsed.text);
-		prevWasList = parsed.isList;
+	const parts = topBlocks.map((block): Part => (block.tag === "w:tbl" ? { text: parseTable(block.inner) } : parseParagraph(block.inner))).filter((part) => part.text);
+	// Where the list of each item has its last one before the next heading.
+	const lastOf = new Map<string, number>();
+	for (let at = parts.length - 1; at >= 0; at--) {
+		const { item, heading } = parts[at]!;
+		if (heading) lastOf.clear();
+		if (item?.list === undefined) continue;
+		if (!lastOf.has(item.list)) lastOf.set(item.list, at);
+		item.last = lastOf.get(item.list);
 	}
+
+	// The items of a list that are open, the outermost first, and the column their words begin at. An item is under the
+	// one above it when it is deeper: by its level where one list counts both, otherwise by how far in they stand. Word's
+	// "List Bullet 2" is a list of its own, and all that puts it under a "List Number" is that it stands further in.
+	// What says nothing of it stands at the margin; where neither does, their levels say it, and a sign has none.
+	type OpenItem = ListItem & { content: number };
+	const openItems: OpenItem[] = [];
+	const isUnder = (item: ListItem, above: OpenItem) => {
+		if ((item.list === undefined || item.list !== above.list) && (item.left ?? above.left) !== undefined) return (item.left ?? 0) - (above.left ?? 0) >= LEAST_STEP_IN;
+		return item.level !== undefined && above.level !== undefined && item.level > above.level;
+	};
+	const mdLines: string[] = [];
+	// What stands after an item: more of that item, or of the one around it, where the list goes on under it, and else
+	// the end of the list.
+	let between: string[] = [];
+	const putBetween = (indent: number) => {
+		for (const text of between) mdLines.push(...(mdLines.length ? [""] : []), indent ? text.replace(/^(?=.)/gm, " ".repeat(indent)) : text);
+		between = [];
+	};
+	parts.forEach(({ text, item, heading }, at) => {
+		if (!item) {
+			between.push(text);
+			if (!heading) return;
+			putBetween(0);
+			openItems.length = 0;
+			return;
+		}
+		const follows = !between.length && openItems.length > 0;
+		if (between.length && !openItems.some((each) => each.last !== undefined && each.last >= at)) openItems.length = 0;
+		let beside: OpenItem | undefined;
+		while (openItems.length && (openItems.length > MAX_LIST_LEVEL || !isUnder(item, openItems[openItems.length - 1]!))) beside = openItems.pop();
+		// Set in as far as the words of the item it is under: what stands further out is no part of that item in Markdown.
+		const indent = openItems[openItems.length - 1]?.content ?? 0;
+		putBetween(indent);
+		// A list that begins with another number than one is read as words of the line above it, unless a line is left between.
+		const alone = item.marker !== "- " && item.marker !== "1. " && (beside?.marker ?? "- ") === "- ";
+		if (mdLines.length && (!follows || alone)) mdLines.push("");
+		mdLines.push(`${" ".repeat(indent)}${item.marker}${text}`);
+		openItems.push({ ...item, content: indent + item.marker.length });
+	});
+	putBetween(0);
 
 	// Append footnote definitions (from `word/footnotes.xml`) and QA review comment footnotes (from `word/comments.xml`).
 	for (const id of footnoteDefs.keys()) referencedFootnotes.add(id);

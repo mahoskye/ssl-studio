@@ -1321,7 +1321,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 	});
 
 	test("[REQ-09] of several exports the one that has just come is offered first, and of those of one checkout the later name", async () => {
-		const came: Record<string, number> = { "_inbox/jira-export.csv": 10, "_inbox/jira-export-0608.csv": 10, "_inbox/jira-export-0610.csv": 90, "notes/prices.csv": 99 };
+		const came: Record<string, number> = { "_inbox/~$jira-export.csv": 95, "_inbox/jira-export.csv": 10, "_inbox/jira-export-0608.csv": 10, "_inbox/jira-export-0610.csv": 90, "notes/prices.csv": 99 };
 		let offered: string[] = [];
 		quickPickHandler = (options: any) => ((offered = options.items.map((item: any) => item.label)), null);
 		await withMockBackend(

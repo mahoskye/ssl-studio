@@ -380,6 +380,39 @@ function wrong(html: string, codes: Record<string, Code[]>): string[] {
 	return found.length ? [...found, `page: ${JSON.stringify(html)}`, `markdown: ${JSON.stringify(md)}`] : [];
 }
 
+describe("a list has the items, the depths and the numbers that a page shows", () => {
+	/** What the Markdown is, and that a page shows it as the first page did. */
+	const both = (html: string, md: string, shown = html) => {
+		expect({ html, md: htmlToMarkdown(html) }).toEqual({ html, md });
+		// A list with a blank line in it has its words in paragraphs.
+		expect(render(md).replace(/<\/?p>/g, " ").replace(/ +/g, " ").replace(/ ?(<[^>]+>) ?/g, "$1")).toBe(shown.replace(/<\/?p>/g, " ").replace(/\n/g, "").replace(/ +/g, " ").replace(/ ?(<[^>]+>) ?/g, "$1"));
+	};
+
+	test("a list right inside a list, as Google Docs and Word write it, is of the item above it", () => {
+		both("<ol><li>Gauge</li><ul><li>Staff</li><li>Time</li></ul><li>Well</li></ol>", "1. Gauge\n   - Staff\n   - Time\n2. Well", "<ol><li>Gauge<ul><li>Staff</li><li>Time</li></ul></li><li>Well</li></ol>");
+		// Two depths at once, and a list of no item at all: it takes no number.
+		both("<ul>\n<li>Gauge</li>\n<ol><ol><li>Upper mark</li></ol></ol>\n<li>Well</li>\n</ul>", "- Gauge\n  1. Upper mark\n- Well", "<ul><li>Gauge<ol><li>Upper mark</li></ol></li><li>Well</li></ul>");
+		expect(htmlToMarkdown("<ol><ul><li>Before the first</li></ul><li>Gauge</li></ol>")).toBe("- Before the first\n1. Gauge");
+		// What nothing closes ends where the next begins, or with the list around it.
+		both("<ol><li>Gauge<li>Well<ul><li>Tape<li>Lamp</ul><li>Rain</ol>", "1. Gauge\n2. Well\n   - Tape\n   - Lamp\n3. Rain", "<ol><li>Gauge</li><li>Well<ul><li>Tape</li><li>Lamp</li></ul></li><li>Rain</li></ol>");
+	});
+
+	test("it begins with the number the page gives it, under an item too", () => {
+		both('<p>Then:</p><ol start="9"><li>Rain<ul><li>Empty it</li></ul></li><li>Snow<ul><li>Weigh it</li></ul></li></ol>', "Then:\n\n9. Rain\n   - Empty it\n10. Snow\n    - Weigh it");
+		both('<ul><li>Wells<ol start="3"><li>Lid</li><li>Lock</li></ol></li></ul>', "- Wells\n\n  3. Lid\n  4. Lock");
+		// No number that Markdown can write.
+		for (const start of ["-4", "x", "", "99999999999"]) expect(htmlToMarkdown(`<ol start="${start}"><li>Gauge</li></ol>`)).toBe("1. Gauge");
+	});
+
+	test("the paragraphs of an item are paragraphs of it, and those of a cell its lines", () => {
+		both("<ul><li><p>Gauge</p><p>Read it at the <b>rim</b>.</p></li><li><p>Well</p></li></ul>", "- Gauge\n\n  Read it at the **rim**.\n- Well", "<ul><li><p>Gauge</p><p>Read it at the <strong>rim</strong>.</p></li><li><p>Well</p></li></ul>");
+		expect(htmlToMarkdown("<ol><li><div>Gauge</div><div>1. of two</div><ul><li>Staff</li></ul>After it</li></ol>")).toBe("1. Gauge\n\n   1\\. of two\n\n   After it\n   - Staff");
+		// The box to tick stands with the words.
+		expect(htmlToMarkdown('<ul><li><label><input type="checkbox" checked></label><div><p>Gauge</p></div></li></ul>')).toBe("- [x] Gauge");
+		expect(htmlToMarkdown("<table><tr><th>Round</th></tr><tr><td><p>Gauge</p><p>Well</p></td></tr><tr><td><ul><li>Rain</li><li>Snow</li></ul></td></tr></table>")).toBe("| Round |\n| --- |\n| Gauge<br>Well |\n| Rain<br>Snow |");
+	});
+});
+
 describe("many hostile pages with code blocks everywhere", () => {
 	test("deep and broken pages: no NUL, every code block shown as code and nowhere as HTML, the end of the page still read", () => {
 		const r = seeded(4);

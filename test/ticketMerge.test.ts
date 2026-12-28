@@ -93,6 +93,7 @@ describe("what an export would change in a ticket that is here", () => {
 			expect(mergedTicket(was, bare)).toMatchObject({ text: was, changes: [] });
 			// Nor is a table that was set out in columns here.
 			expect(mergedTicket(file(now).replace("| Slate Bend | upper |", "| Slate Bend | upper   |"), now).changes).toEqual([]);
+			expect(mergedTicket(file(now).replace("| --- | --- |", "|------------|-------|").replace("| Slate Bend | upper |", "|Slate Bend  |upper  |"), now).changes).toEqual([]);
 		});
 
 		test("is one where a cell says something else, a blank in it included", () => {

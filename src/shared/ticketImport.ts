@@ -398,7 +398,7 @@ function commentTime(raw: string): string | undefined {
 
 /**
  * The day a ticket is due as "2026-12-21" where what the export says can only be that one; otherwise as it was written:
- * "03/04/2026" is a day in March or in April.
+ * "03/04/2026" is a day in March or in April, and "26-12-21" one in 2026 or in 2021.
  */
 function dueDay(raw: string): string | undefined {
 	const said = clean(raw).replace(/\s+/g, " ");
@@ -413,7 +413,7 @@ function dueDay(raw: string): string | undefined {
 		return found.getUTCDate() === Number(date) ? found.toISOString().slice(0, 10) : "";
 	};
 	const dayFirst = read(c, b, a);
-	const readings = /^\d{4}$/.test(a) ? [read(a, b, c)] : /^\D/.test(a) ? [read(c, a, b)] : /^\D/.test(b) || day.includes(".") ? [dayFirst] : [dayFirst, read(c, a, b)];
+	const readings = /^\d{4}$/.test(a) ? [read(a, b, c)] : /^\D/.test(a) ? [read(c, a, b)] : /^\D/.test(b) || day.includes(".") ? [dayFirst] : [dayFirst, read(c, a, b), ...(day.includes("-") && c.length === 2 ? [read(a, b, c)] : [])];
 	const days = [...new Set(readings.filter(Boolean))];
 	return (days.length === 1 && !more.length ? days[0] : said) || undefined;
 }

@@ -151,7 +151,8 @@ describe("B11-8. a page is read in time that grows with its length and not with 
 			["<script</script>a<style>b</style >c<svg>d", "acd"],
 			["<table><tr><td>a</td><td>b</td ></tr><tr><th>c</tr></table>", "| a |\n| --- |"],
 			["<h2>a</h2 ><h3>b</h2></h3>", "## a\n\n### b"],
-			["<ul><li>a<li>b</li></li><li/>c</ul>", "- ab\n- c"],
+			// Not what it gave: an item that nothing closes ends where the next begins, as on a page.
+			["<ul><li>a<li>b</li></li><li/>c</ul>", "- a\n- b\n- c"],
 			["<details><summary>s</summary >d</details ><hr/><hr x>", "<details>\n<summary>s</summary>\n\nd\n\n</details>\n\n---\n\n---"],
 			["<p>a</p ><div x>b</div><br/><br >c<br\n>d", "a\n\nb\n\nc\nd"],
 			["<body><p>in</p></body >out<body>", "in"],

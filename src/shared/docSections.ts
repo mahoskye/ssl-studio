@@ -189,8 +189,10 @@ export function typedDocument(typed: string): { folders: string[]; file: string;
 	return { folders: placed.parts.slice(0, -1), file: `${placed.parts.at(-1)}.md`, title };
 }
 
+/** What Office puts beside a document while it is open ("~$uge rounds.docx"): it has the document's ending, and only says who has it open. */
+export const isLockFile = (path: string) => /(?:^|[\\/])~\$[^\\/]*$/.test(path);
 /** A document that is no text here, or a page that is no Markdown yet: what an import makes Markdown of. */
-export const isImportable = (path: string) => /\.(docx|html?)$/i.test(path);
+export const isImportable = (path: string) => /\.(docx|html?)$/i.test(path) && !isLockFile(path);
 
 /**
  * The Word files and pages of the docs folder. What was exported (a folder "exports") is made of the Markdown, and what

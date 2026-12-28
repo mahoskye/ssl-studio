@@ -125,7 +125,7 @@ import {
 	type KnowledgeKind,
 	type SchemaKind,
 } from "../shared/projectDocs";
-import { folderParts, isImportable, typedParts } from "../shared/docSections";
+import { folderParts, isImportable, isLockFile, typedParts } from "../shared/docSections";
 import type { DocFile, LinkTo, NameIn, TicketGitCommit } from "../shared/protocol";
 import { backend, fileExists, inApp } from "./backend";
 import { ask, browsePath, browseWorkspaceFile, choose, quickPick, quickPickMany, type QuickPickOption } from "./dialogs";
@@ -660,7 +660,7 @@ export async function importTickets(given?: string) {
 	if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	const inProject = mayBe
 		.map(fromRoot)
-		.filter((path) => exported.test(path) && notProjectJson(wholePath(path)) && !canonical(wholePath(path)).startsWith(canonical(areaFolder("registries"))) && !/(^|\/)(registry|registries|schema)\//.test(path));
+		.filter((path) => exported.test(path) && !isLockFile(path) && notProjectJson(wholePath(path)) && !canonical(wholePath(path)).startsWith(canonical(areaFolder("registries"))) && !/(^|\/)(registry|registries|schema)\//.test(path));
 	const called = (path: string) => (path === inFolder ? 2 : /jira|export|ticket|issue|backlog/i.test(baseName(path)) ? 1 : 0);
 	const files = [...new Set([...(inFolder ? [inFolder] : []), ...inProject])];
 	if (given && isInside(startRoot, given)) typed = relativeTo(startRoot, given).split("\\").join("/");

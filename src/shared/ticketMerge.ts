@@ -22,9 +22,9 @@ export type TicketMerge = {
 
 const squeezed = (text: string) => text.replace(/\s+/g, " ").trim();
 /**
- * A text with no blanks beside the bars of a table's rows: "|a|b|" and "| a | b |" are the same row, and an import wrote
- * the first of them once, and no rule under a first row that is no heading. A rule has no words. A bar in code or behind a
- * backslash ends no cell, and the blanks within one are its words.
+ * A text with no blanks beside the bars of a table's rows: "|a|b|" and "| a | b |" are the same row, and a table may be
+ * set out in columns here. Its rule has no words, however long it is drawn. A bar in code or behind a backslash ends no
+ * cell, and the blanks within one are its words.
  */
 function withBareBars(text: string): string {
 	if (!/^[ \t>]*\|/m.test(text)) return text;
@@ -109,8 +109,9 @@ function newComments(text: string, comments: readonly TicketComment[]): TicketCo
 		const words = squeezed(lines.slice(when ? 1 : 0).join("\n"));
 		if (words) there.at(-1)!.parts.push(words);
 	}
-	const fresh = new Set(comments);
 	const words = (comment: TicketComment) => squeezed(withBareBars(comment.text));
+	// One that is nothing but dashes between bars has no words to be found by.
+	const fresh = new Set(comments.filter(words));
 	const take = (comment: TicketComment, at: number, lines = Infinity) => {
 		if (at < 0) return;
 		// What stands under its last word may be a comment that has no time: that one is looked for below.

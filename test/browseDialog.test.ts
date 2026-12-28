@@ -80,6 +80,8 @@ describe("what the disk holds", () => {
 		expect(top.entries.filter((entry) => entry.hidden).map((entry) => entry.name)).toEqual([".git", ".hidden"]);
 		expect(isHiddenName("System Volume Information", "win32")).toBe(true);
 		expect(isHiddenName("System Volume Information", "linux")).toBe(false);
+		// Office's own file beside a document that is open in it.
+		expect(["win32", "linux"].map((system) => isHiddenName("~$uge rounds.docx", system as NodeJS.Platform))).toEqual([true, true]);
 	});
 
 	test("a file is named with the folder it is in, and a folder that is not there is no error", async () => {

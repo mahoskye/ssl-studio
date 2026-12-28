@@ -44,6 +44,8 @@ describe("the links of a page that is made Markdown in another folder", () => {
 	test("What is told to a person to choose is a Word file or a page, not a Markdown file", () => {
 		expect(["a.docx", "A.DOCX", "b.html", "b.htm"].map(isImportable)).toEqual([true, true, true, true]);
 		expect(["a.md", "a.doc", "a.docx.bak", "docx"].map(isImportable)).toEqual([false, false, false, false]);
+		// Nor what Word keeps beside a file that is open in it; a "~$" elsewhere is a name like any other.
+		expect(["~$uge rounds.docx", "docs/~$uge rounds.docx", "C:\\docs\\~$uge rounds.docx", "docs/~$old/rounds.docx", "rounds~$.docx"].map(isImportable)).toEqual([false, false, false, true, true]);
 	});
 });
 
@@ -96,7 +98,7 @@ describe("in the view", () => {
 	});
 
 	test("The Word files and pages of the project are offered first, the one that came last on top, and what was exported is not", async () => {
-		const came: Record<string, number> = { "/ws/_inbox/rounds.docx": 90, "/ws/docs/interfaces/rider.docx": 10, "/ws/docs/interfaces/station.html": 50, "/ws/docs/exports/GN-1.docx": 99, "/ws/docs/rules.md": 99 };
+		const came: Record<string, number> = { "/ws/_inbox/~$unds.docx": 95, "/ws/_inbox/rounds.docx": 90, "/ws/docs/interfaces/rider.docx": 10, "/ws/docs/interfaces/station.html": 50, "/ws/docs/exports/GN-1.docx": 99, "/ws/docs/rules.md": 99 };
 		const { answers } = first;
 		first.answers = (method, args) => {
 			if (method === "files") return Object.keys(came);
@@ -122,6 +124,7 @@ describe("in the view", () => {
 		delete came["/ws/_inbox/rounds.docx"];
 		delete came["/ws/docs/interfaces/rider.docx"];
 		delete came["/ws/docs/interfaces/station.html"];
+		// (Word's own file beside an open one is still there, and is none.)
 		await importLegacyDoc();
 		expect(asked).toEqual([]);
 		expect(browsed).toEqual(["Import a document", "Import a document"]);

@@ -459,6 +459,94 @@ describe("Word import: what stands under a step is under it", () => {
 	});
 });
 
+describe("Word import: a list has the numbers that Word shows", () => {
+	/** A level of a list: its format, what it begins with, how far in it stands, and more that is said of it. */
+	const level = (at: number, format: string, { from = 1, left = 360 * (at + 1), more = "" } = {}) =>
+		`<w:lvl w:ilvl="${at}"><w:start w:val="${from}"/><w:numFmt w:val="${format}"/>${more}<w:pPr><w:ind w:left="${left}" w:hanging="360"/></w:pPr></w:lvl>`;
+	const list = (id: number, levels: string) => `<w:abstractNum w:abstractNumId="${id}">${levels}</w:abstractNum>`;
+	const num = (id: number, of: number, more = "") => `<w:num w:numId="${id}"><w:abstractNumId w:val="${of}"/>${more}</w:num>`;
+	const anew = (at: number, from = 1) => `<w:lvlOverride w:ilvl="${at}"><w:startOverride w:val="${from}"/></w:lvlOverride>`;
+	const item = (words: string, numId: number, at = 0, more = "") => para(words && run(words), `<w:numPr><w:ilvl w:val="${at}"/><w:numId w:val="${numId}"/></w:numPr>${more}`);
+	const styled = (words: string, style: string, more = "") => para(run(words), `<w:pStyle w:val="${style}"/>${more}`);
+	const table = (...rows: string[]) => `<w:tbl>${rows.map((row) => `<w:tr><w:tc>${row}</w:tc></w:tr>`).join("")}</w:tbl>`;
+	const word = (body: string, numbering: string, styles = "") =>
+		parseDocxToMarkdown(
+			zip([
+				{ name: "word/document.xml", data: documentXml(body) },
+				{ name: "word/numbering.xml", data: `<w:numbering ${W}>${numbering}</w:numbering>` },
+				{ name: "word/styles.xml", data: `<w:styles ${W}>${styles}</w:styles>` },
+			]),
+			"Rounds.docx",
+		).markdown;
+	const steps = list(0, level(0, "decimal") + level(1, "decimal") + level(2, "bullet"));
+
+	test("the steps go on after a paragraph, a table and a heading, and one with no words has its number too", () => {
+		const text = word(
+			item("Open the well", 1) + item("Lower the tape", 1) + para(run("Wait until it is still.")) + item("Read the tape", 1) + table(para(run("Tape")), para(run("30 m"))) + item("Close the well", 1) + para(run("Rain"), `<w:outlineLvl w:val="1"/>`) + item("", 1) + item("Empty the gauge", 1),
+			steps + num(1, 0),
+		);
+		expect(text).toBe("1. Open the well\n2. Lower the tape\n\nWait until it is still.\n\n3. Read the tape\n\n| Tape |\n| --- |\n| 30 m |\n\n4. Close the well\n\n## Rain\n\n6. Empty the gauge");
+		expect(onPage(text)).toBe("1 Open the well, 2 Lower the tape | 3 Read the tape | 4 Close the well | 6 Empty the gauge");
+	});
+
+	test("two numberings of one list count on from one another, and one that says it begins anew does, once", () => {
+		const text = word(
+			item("Gauge", 1) + item("Well", 2) + para(run("The next day.")) + item("Rain", 3) + item("Snow", 3) + para(run("At the office.")) + item("Note it", 3) + item("Send it", 1),
+			steps + num(1, 0) + num(2, 0) + num(3, 0, anew(0)),
+		);
+		// By what is written: a page counts a list on by itself, whatever number its second item has.
+		expect(text).toBe("1. Gauge\n2. Well\n\nThe next day.\n\n1. Rain\n2. Snow\n\nAt the office.\n\n3. Note it\n4. Send it");
+	});
+
+	test("a depth begins again under the next step, or goes on where the list says so", () => {
+		const under = (more: string) => onPage(word(item("Gauge", 1) + item("Staff", 1, 1) + item("Time", 1, 1) + item("Well", 1) + item("Tape", 1, 1), list(0, level(0, "decimal") + level(1, "decimal", { more })) + num(1, 0)));
+		expect(under("")).toBe("1 Gauge (1 Staff, 2 Time), 2 Well (1 Tape)");
+		expect(under(`<w:lvlRestart w:val="0"/>`)).toBe("1 Gauge (1 Staff, 2 Time), 2 Well (3 Tape)");
+	});
+
+	test("what a paragraph was before a tracked change is not what it is", () => {
+		const was = (more: string) => `<w:pPrChange w:id="9" w:author="A"><w:pPr>${more}</w:pPr></w:pPrChange>`;
+		const point = `<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>`;
+		const text = word(item("Gauge", 1) + para(run("Words now."), was(point)) + item("Well", 1, 0, was(`<w:ind w:left="2000"/>`)), steps + num(1, 0));
+		expect(text).toBe("1. Gauge\n\nWords now.\n\n2. Well");
+	});
+
+	test("a paragraph and a table between two points of a step are of that step, and one after its last point is not", () => {
+		const text = word(item("Open", 1) + item("The lid", 1, 1) + para(run("Mind the wind.")) + table(para(run("Tool"))) + item("The lock", 1, 1) + para(run("Both are heavy.")) + item("Read", 1), steps + num(1, 0));
+		expect(text).toBe("1. Open\n   1. The lid\n\n   Mind the wind.\n\n   | Tool |\n   | --- |\n\n   2. The lock\n\nBoth are heavy.\n\n2. Read");
+		expect(onPage(text)).toBe("1 Open (1 The lid | 2 The lock) | 2 Read");
+		// Points further in, after a list that has ended, are not of its last step, and nor is what stands before them.
+		const after = word(item("Open", 1) + item("Read", 1) + para(run("What to take along:")) + item("Tape", 2) + item("Lamp", 2), steps + list(1, level(0, "bullet", { left: 720 })) + num(1, 0) + num(2, 1));
+		expect(after).toBe("1. Open\n2. Read\n\nWhat to take along:\n\n- Tape\n- Lamp");
+	});
+
+	describe("a list of its own that stands further in is under the step above it", () => {
+		const style = (id: string, name: string, more: string) => `<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${name}"/><w:pPr>${more}</w:pPr></w:style>`;
+		const numPr = (id: number) => `<w:numPr><w:numId w:val="${id}"/></w:numPr>`;
+		const rounds = styled("Gauge", "ListNumber") + styled("Staff", "ListBullet2") + styled("Time", "ListBullet2") + styled("Well", "ListNumber") + styled("Tape", "ListNumber2");
+
+		test("as Word's own styles have it, by the indent of the list or of the style", () => {
+			const want = "1. Gauge\n   - Staff\n   - Time\n2. Well\n   1. Tape";
+			const own = [list(0, level(0, "decimal")), list(1, level(0, "bullet", { left: 643 })), list(2, level(0, "decimal", { left: 643 })), num(1, 0), num(2, 1), num(3, 2)].join("");
+			expect(word(rounds, own, style("ListNumber", "List Number", numPr(1)) + style("ListBullet2", "List Bullet 2", numPr(2)) + style("ListNumber2", "List Number 2", numPr(3)))).toBe(want);
+			// The style says it itself, and is heard before the list that comes with it.
+			const flat = [list(0, level(0, "decimal")), list(1, level(0, "bullet")), list(2, level(0, "decimal")), num(1, 0), num(2, 1), num(3, 2)].join("");
+			const further = `<w:ind w:left="720"/>`;
+			expect(word(rounds, flat, style("ListNumber", "List Number", numPr(1)) + style("ListBullet2", "List Bullet 2", numPr(2) + further) + style("ListNumber2", "List Number 2", numPr(3) + further))).toBe(want);
+			// A list that a paragraph has itself is heard before its style, and the paragraph's own indent before both.
+			const both = own + num(4, 1);
+			const wide = style("ListParagraph", "List Paragraph", `<w:ind w:left="1440"/>`);
+			const listed = (words: string, id: number, more = "") => styled(words, "ListParagraph", `<w:numPr><w:ilvl w:val="0"/><w:numId w:val="${id}"/></w:numPr>${more}`);
+			expect(word(listed("Gauge", 1) + listed("Staff", 4) + listed("Well", 1), both, wide)).toBe("1. Gauge\n   - Staff\n2. Well");
+			expect(word(listed("Gauge", 1) + listed("Staff", 4, `<w:ind w:left="360"/>`) + listed("Well", 1), both, wide)).toBe("1. Gauge\n- Staff\n\n2. Well");
+		});
+
+		test("and beside it where it stands as far in, or as good as", () => {
+			for (const left of [360, 380, 300]) expect({ left, text: word(item("Gauge", 1) + item("Staff", 2) + item("Well", 1), steps + list(1, level(0, "bullet", { left })) + num(1, 0) + num(2, 1)) }).toEqual({ left, text: "1. Gauge\n- Staff\n\n2. Well" });
+		});
+	});
+});
+
 describe("Word export: a list is as deep as it is written", () => {
 	const body = (markdown: string) => unzip(markdownToDocx({ title: "Rounds", markdown, headerFooter: false })).get("word/document.xml")!;
 	/** The depth of each item, by how far in its paragraph stands. */

@@ -239,6 +239,12 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `2026-12-27` | List under a step | A list of its own | Word files and pages keep it under the step, and the numbers go on (`REQ-22`). |
 | `2026-12-27` | Import a document | Browsed each time | The project's Word files and pages are offered first, the newest on top (`REQ-22`). |
 | `2026-12-27` | A ticket's due date | Not in the export | `due` stands in the head of the Word export and is offered as a property (`REQ-20`). |
+| `2026-12-27` | Steps in Word | From 1 after a text | They go on as Word counts them. A text or a table between two points belongs to its step. |
+| `2026-12-27` | List Bullet 2 | Flat | Under its step, also in a pasted page. A list there begins with its own number. |
+| `2026-12-27` | Break in a Jira cell | The table broke | It is one table, with `<br>` in the cell. A bar in code there is part of the cell, too. |
+| `2026-12-27` | Word's `~$` files | Offered, on top | Not offered, neither for documents nor for tickets. |
+| `2026-12-27` | Due “26-12-21” | 2021-12-26 | Left as it is written: it may be a day in 2026 or in 2021. |
+| `2026-12-27` | Paragraphs in a list | Words ran together | Each paragraph of a point is one, and in a cell a line of its own. |
 
 ## 6. Verification & Traceability
 
