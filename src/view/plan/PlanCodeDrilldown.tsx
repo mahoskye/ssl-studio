@@ -38,7 +38,7 @@ export function NodeImplementation(props: {
 	onOpenUnit: (unit: BuiltUnit) => void;
 	onOpenRef: (ref: string) => void;
 	onOpenScript: (script: string, line?: number) => void;
-	/** Picks the code behind the step; left out where the chart cannot be changed. */
+	/** Picks the code behind the step; left out for the start and the end, which have none, and where the chart cannot be changed. */
 	onLinkCode?: () => void;
 }) {
 	const details = createMemo(() => nodeCodeDetails(props.plan, props.node));
@@ -169,7 +169,7 @@ export function NodeImplementation(props: {
 						when={details().units.length > 0}
 						fallback={
 							<Show when={!details().primaryRef}>
-								<p class="plan-impl-empty">No code is linked to this step yet. Link what is there, or have it built from the Assistant tab.</p>
+								<p class="plan-impl-empty">No code is linked to this step yet.{props.onLinkCode ? " Link what is there, or have it built from the Assistant tab." : ""}</p>
 							</Show>
 						}
 					>

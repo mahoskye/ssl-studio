@@ -48,21 +48,35 @@ const kept = (all: readonly (QuickPickOption | null)[]) => all.filter((each): ea
  */
 export async function pickCode(title: string, current = ""): Promise<{ ref: string; text: string } | null> {
 	const procedures = new Set<string>();
+	/** Every name that is there, by what SSL compares: the name without regard to capitals. */
+	const names = new Map<string, string>();
+	const known = (item: QuickPickOption | null) => (item && names.set(item.value.toLowerCase(), item.value), item);
 	const named = (symbol: WorkspaceSymbol) => {
-		const item = ofSymbol(symbol);
+		const item = known(ofSymbol(symbol));
 		if (item) procedures.add(item.value);
 		return item;
 	};
+	/**
+	 * Whether what is typed is a name of its own, still to be written: no name that is there has it in it, or only one that
+	 * goes on with another word, as `Snow.Gauge.ReadAll` does behind `Snow.Gauge.Read`. What ends inside a word, `Snow.Gau`,
+	 * or is a category, `Rain.Days` of `Rain.Days.DaySum`, is on the way to a name that is there, and that one is meant.
+	 */
+	const isNew = (text: string) =>
+		text.includes(".") &&
+		[...names].every(([low, name]) => {
+			const at = low.indexOf(text.toLowerCase());
+			return at < 0 || (at === 0 && /^([a-z\d][A-Z]|[A-Za-z]\d|[^_]_)/.test(name.slice(text.length - 1)));
+		});
 	const [files, symbols] = await Promise.all([backend.files().catch(() => [] as string[]), session.workspaceSymbols("").catch(() => [] as WorkspaceSymbol[])]);
-	const here = kept([...(files ?? []).map(ofFile), ...symbols.map(named)]).sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: "base" }));
+	const here = kept([...(files ?? []).map((path) => known(ofFile(path))), ...symbols.map(named)]).sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: "base" }));
 	const picked = await quickPick({
 		title,
 		placeholder: "Name of a procedure, a script or a data source",
 		items: here.map((item) => (current && item.value.toLowerCase() === current.toLowerCase() ? { ...item, checked: true } : item)),
-		empty: "The project has no code yet. Type the name of what is to be written.",
+		empty: here.length ? "Nothing fits. A name such as Category.Script.Procedure is taken as it is." : "The project has no code yet. Type the name of what is to be written.",
 		// The server's list for nothing typed ends at a number of procedures; for a name it has all of that name.
 		find: async (text) => kept((await session.workspaceSymbols(text.split(".").at(-1)!.trim()).catch(() => [])).map(named)),
-		typed: (text) => (/^[\w.]+$/.test(text) ? { label: text, value: text, detail: "Take the name as it is typed", icon: "edit" } : null),
+		typed: (text) => (/^\w+(\.\w+)*$/.test(text) && !names.has(text.toLowerCase()) ? { label: text, value: text, detail: "Take the name as it is typed", icon: "edit", first: isNew(text) } : null),
 	});
 	const ref = picked?.trim();
 	return ref ? { ref, text: procedures.has(ref) ? shortProcedureName(ref) : ref } : null;

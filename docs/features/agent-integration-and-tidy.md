@@ -253,6 +253,8 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-27` | Command, no answer | Asked as words | “Ask again” runs the command once more, with its script (`REQ-04`). |
 | `2026-12-28` | Files of one name | README.md, twice | Each row of changed files has its folder, and its buttons say it (`REQ-21`). |
 | `2026-12-28` | File thrown away | Listed, read again | One the agent made that is gone is not listed; a stash that brings it back does (`REQ-21`). |
+| `2026-12-28` | Made by hand again | Listed as agent's | A file made by hand where the agent's was thrown away is not listed (`REQ-21`). |
+| `2026-12-28` | Rewritten, stashed | Dropped from it | A new file comes back into the list as it went, however much was rewritten (`REQ-21`). |
 
 ## 6. Verification & Traceability
 

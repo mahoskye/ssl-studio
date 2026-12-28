@@ -5575,7 +5575,7 @@ export async function exportDocAs(
 	if (whole === null) return notify("Could not read the document.", "error");
 	// The page that is printed or saved has its title at the top. What is copied goes into another page, and stays as it is.
 	const copied = format === "html-copy" || format === "jira-copy";
-	const { title, text } = copied ? { title: "", text: whole } : titledOnce(whole, baseName(path).replace(/\.(md|markdown)$/i, ""));
+	const { title, text, anchor }: ReturnType<typeof titledOnce> = copied ? { title: "", text: whole } : titledOnce(whole, baseName(path).replace(/\.(md|markdown)$/i, ""));
 	const fm = frontMatter(text);
 	const stem = baseName(path).replace(/\.(md|markdown)$/i, "");
 	const subtitle = state.project?.name ? `${state.project.name} · Exported ${today()}` : `Exported ${today()}`;
@@ -5612,7 +5612,7 @@ export async function exportDocAs(
 			`${stem}.html`,
 			async (destPath) => {
 				const bodyHtml = await renderCleanHtmlForExport(text, path, { exportDestPath: destPath });
-				return buildPrintableHtml(title, bodyHtml, subtitle, metaHtml);
+				return buildPrintableHtml(title, bodyHtml, subtitle, metaHtml, undefined, anchor);
 			},
 			"text/html;charset=utf-8",
 		);
@@ -5645,7 +5645,7 @@ export async function exportDocAs(
 		return;
 	}
 
-	const fullHtml = buildPrintableHtml(title, bodyHtml, subtitle, metaHtml);
+	const fullHtml = buildPrintableHtml(title, bodyHtml, subtitle, metaHtml, undefined, anchor);
 	printHtmlDocument(fullHtml);
 }
 
@@ -5935,7 +5935,9 @@ async function callsBetween(): Promise<ReleaseCall[] | null> {
 				const call = { from: label(scriptOf(edge.from)), to: name === undefined ? file : null, name: name ?? file };
 				if (!edge.sites.length) return [call];
 				const written = relationOf(edge.kind) !== "method";
-				return edge.sites.map(({ path, line, as }) => ({ ...call, ...(written && as ? { name: as } : {}), at: { path, line: line + 1 } }));
+				// Only what is run can be a procedure: what is included, read as data or made an object of is a script.
+				const whole = (kind = "") => /^(?:include|runds|inherit|create)/i.test(kind);
+				return edge.sites.map(({ path, line, as, kind }) => ({ ...call, ...(written && as ? { name: as, ...(whole(kind ?? edge.kind) ? { whole: true } : {}) } : {}), at: { path, line: line + 1 } }));
 			});
 	} finally {
 		clearTimeout(timer);
@@ -6080,7 +6082,7 @@ async function contentsOfRelease(allDocs: readonly DocFile[], tickets: readonly 
 		);
 	}
 	const calls = withCalls && found.scripts.length ? await (withCalls.calls ??= callsBetween().catch(() => null)) : null;
-	const outside = calls && calledOutside(found.scripts, calls);
+	const outside = calls && calledOutside(found.scripts, calls, files, folders.code);
 	if (outside?.missing.length)
 		contentNotes.push(
 			`> [!warning] ${outside.missing.length === 1 ? "One name that is called is" : `${outside.missing.length} names that are called are`} not in this folder\n> Make sure that the target has ${outside.missing.length === 1 ? "it" : "them"}: ${fewOf(outside.missing)}.`,

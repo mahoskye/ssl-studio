@@ -250,6 +250,11 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `2026-12-28` | Finished ticket | New words unsaid | Where the export asks for something else, the import says so by name (`REQ-09`). |
 | `2026-12-28` | Exported page | Two titles | The heading that a document opens with is the page's title; the file's name is not added (`REQ-20`). |
 | `2026-12-28` | Turnover, a dot | Script not here | Calls into a category with a dot in its name are found (`REQ-20`). |
+| `2026-12-28` | Called by name alone | Told as missing | A script of a category with a dot is found without a procedure in the call, too (`REQ-18`). |
+| `2026-12-28` | Old dotted category | Not told | An `:INCLUDE`, a class or a call with a category's old name is told, with the new one (`REQ-18`). |
+| `2026-12-28` | Vendor's category | Told as ours, gone | `Rain.Hours` beside an own `Rain` is not ours once a call shows it is a category (`REQ-18`). |
+| `2026-12-28` | Exported title | Marks of Markdown | Words only, and a link in the page that leads to the title still does (`REQ-20`). |
+| `2026-12-28` | Name still written | Told as not here | A name that ends in a dot is on its way, and is not told (`REQ-18`). |
 
 ## 6. Verification & Traceability
 

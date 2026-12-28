@@ -291,6 +291,8 @@ Append-only log of changes from the initial design.
 | `2026-12-28` | Locked folder | No fetch, no pull | Fetch works; pull and switch ask first, and only move it on (`REQ-12`, ADR 0117). |
 | `2026-12-28` | Several repositories | First, or in front | The one chosen in the panel stands first, and what is said begins with its name (`REQ-12`). |
 | `2026-12-28` | Stage and commit? | Names some files | The question also names the changed files that stay out (`REQ-08`). |
+| `2026-12-28` | Locked folder, graph | No Fetch, no switch | Fetch stands at its head, and an older commit's menu switches to it (`REQ-12`, ADR 0117). |
+| `2026-12-28` | Changes in the way | Commit or stash them | A locked folder says which files, and to unlock it first (`ERR-06`, ADR 0117). |
 
 ## 6. Verification & Traceability
 

@@ -296,7 +296,7 @@ async function calleesOf(unit: BuildUnit, plan: Plan, known: readonly BuildUnit[
 		const at = mine ? { call: scriptOf(mine, plan) === script ? `DoProc("${mine.name}", {...})` : callFrom(scriptOf(mine, plan), mine.name, "procedure", codeFolder), code: mine.code! } : await procedureCalled(ref).catch(() => null);
 		if (!at) continue;
 		const call = "file" in at && at.file === script ? `DoProc("${ref.trim().split(".").at(-1)}", {...})` : at.call;
-		const said = `${ref}, called here as ${call}:\n\`\`\`ssl\n${at.code}\n\`\`\``;
+		const said = `${ref}${call && `, called here as ${call}`}:\n\`\`\`ssl\n${at.code}\n\`\`\``;
 		if (said.length > left) continue;
 		left -= said.length;
 		parts.push(said);

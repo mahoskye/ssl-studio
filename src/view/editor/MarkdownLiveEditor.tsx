@@ -1641,6 +1641,16 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		},
 	});
 
+	// Somebody types where nothing can be written. On the window, after the app's own keys: those are not meant for the text.
+	onSettled(() => {
+		const typed = (e: KeyboardEvent) => {
+			if (e.isComposing || e.keyCode === 229 || modalOpen()) return;
+			if (isRead() && state.activeGroup === props.group && state.centerView === "editors" && typedInVain(e, hostEl)) sayWhyNotWritten(props.path);
+		};
+		window.addEventListener("keydown", typed);
+		return () => window.removeEventListener("keydown", typed);
+	});
+
 	// --- Lifecycle & Bidirectional Binding -----------------------------------
 	onSettled(() => {
 		if (!cmMountEl) return;
@@ -1977,7 +1987,6 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		const onKeyDownGlobal = (e: KeyboardEvent) => {
 			if (e.isComposing || e.keyCode === 229) return;
 			if (modalOpen()) return;
-			if (isRead() && state.activeGroup === props.group && state.centerView === "editors" && typedInVain(e, hostEl)) sayWhyNotWritten(props.path);
 			if (e.key === "Escape" && selBubble()) {
 				setSelBubble(null);
 			}
@@ -2191,7 +2200,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 
 	return (
 		<div
-			ref={hostEl}
+			ref={(el) => (hostEl = el)}
 			class={["cm-md-host", { "cm-md-read": isRead(), "cm-md-live": !isRead() }]}
 			tabindex={isRead() ? 0 : undefined}
 			aria-label={`${baseName(props.path)}, ${isRead() ? "rendered" : "live preview"}`}

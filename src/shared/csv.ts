@@ -861,7 +861,7 @@ export function csvDuplicateKeys(table: Table, colIdx = 0, lastCol = colIdx): { 
 	for (let r = 0; r < table.rows.length; r++) {
 		const parts = Array.from({ length: lastCol - colIdx + 1 }, (_, at) => (table.rows[r]?.[colIdx + at]?.text ?? "").trim());
 		if (!parts[0]) continue;
-		const raw = parts.join(", ");
+		const raw = parts.filter(Boolean).join(", ");
 		const k = parts.join("\0").toLowerCase();
 		const entry = byKey.get(k);
 		if (entry) entry.rows.push(r);
@@ -879,19 +879,41 @@ export function csvDuplicateKeys(table: Table, colIdx = 0, lastCol = colIdx): { 
  */
 export function csvKeyIsPair(table: Table): boolean {
 	const repeated = csvDuplicateKeys(table, 0);
-	if (table.header.length < 2 || repeated.length < 2 || repeated.some(({ rows }) => rows.at(-1)! - rows[0]! !== rows.length - 1)) return false;
+	if (table.header.length < 2 || repeated.length < 2 || !repeated.every(standTogether)) return false;
 	const count = (entries: readonly { rows: number[] }[]) => entries.reduce((sum, { rows }) => sum + rows.length, 0);
 	if (count(repeated) * 2 < table.rows.length) return false;
 	return count(csvDuplicateKeys(table, 0, 1)) * 2 < count(repeated);
 }
 
+/** What a column is called, in words: "SiteCode" and "site_code (if any)" are "Site Code" and "site code". */
+const spoken = (table: Table, col: number) => (table.header[col]?.text ?? "").replace(/\([^)]*\)/g, " ").replace(/(\p{Ll})(?=\p{Lu})/gu, "$1 ").replace(/[^\p{L}]+/gu, " ").trim();
+
 /** The first column says that it names a row by itself. */
 const namesByItself = (table: Table) => /(?:^|[ _.-])(?:id|key|code|nr|no|number)\.?$/i.test((table.header[0]?.text ?? "").trim());
+
+/** Rows of one name with no other between them. One that comes again further down is a slip. */
+const standTogether = ({ rows }: { rows: number[] }) => rows.at(-1)! - rows[0]! === rows.length - 1;
+
+/** What a first column is called whose names each stand over several settings. "Well", "Gauge" and "Station" name one thing, and so may any other word. */
+const HOLDS_SEVERAL = /^(?:.* )?(?:section|part|group|category|chapter|topic|subject|module|component|block)s?$/i;
+/**
+ * True where the first two columns say that a row is a setting: the part it belongs to, and its own name in there. A part
+ * that has a number, "P-12", is one of a pump, and what many of them share, as a kind or a model, is no name.
+ */
+function listsSettings(table: Table): boolean {
+	if (!HOLDS_SEVERAL.test(spoken(table, 0)) || csvDuplicateKeys(table, 0).some(({ key }) => /\d$/.test(key))) return false;
+	const text = (row: number, col: number) => (table.rows[row]?.[col]?.text ?? "").trim().toLowerCase();
+	const both = new Set(table.rows.map((_, row) => `${text(row, 0)}\0${text(row, 1)}`));
+	return new Set([...both].map((name) => name.slice(name.indexOf("\0")))).size * 4 >= both.size * 3;
+}
 
 /** What a column is called that says for whom, or where, its row holds: "Site", "LabCode", "Valid for". */
 const HOLDS_FOR = /^(?:.* )?(?:scope|areas?|regions?|districts?|divisions?|zones?|sites?|stations?|facilit(?:y|ies)|buildings?|locations?|places?|plants?|compan(?:y|ies)|branch|office|department|laborator(?:y|ies)|labs?|teams?|roles?|users?|clients?|customers?|tenants?|projects?|environment|env|platforms?|hosts?|servers?|instruments?|devices?|wellfields?|aquifers?|catchments?|basins?|countr(?:y|ies)|languages?|locale)(?: (?:code|id|name|key|nr|no))?$|^(?:(?:valid|applies|holds|only) )?for$|^(?:valid|applies|holds|only) (?:in|to|at)$/i;
 /** Words for what is told of a row, alone or beside one of those: "Changed by user", "Reason for change", "Location of file". */
 const TOLD_OF_IT = /\b(?:by|of|after|before|since|last|first|next|previous|old|new|see|used|waiting|asked|added|changed?|created|corrected|checked|replaced|replaces|superseded|successor|state|status|reason|remarks?|notes?|comments?|description|text|title|values?|default|units?|type|kind|dates?|day|time|version|tickets?|refs?|references?|source)\b/i;
+
+/** What a cell of such a column says of a row that holds everywhere, where it is not left empty. */
+const EVERYWHERE = /^(?:[*-]|all|any|every(?:where)?|general|default)$/i;
 
 /**
  * True where a row is named by the first two columns and a third that says where it holds: a setting for one area beside
@@ -902,13 +924,21 @@ const TOLD_OF_IT = /\b(?:by|of|after|before|since|last|first|next|previous|old|n
 function csvKeyIsTriple(table: Table): boolean {
 	const pairs = csvDuplicateKeys(table, 0, 1);
 	const count = (entries: readonly { rows: number[] }[]) => entries.reduce((sum, { rows }) => sum + rows.length, 0);
-	if (table.header.length < 4 || !pairs.length || namesByItself(table)) return false;
-	const called = (table.header[2]?.text ?? "").replace(/\([^)]*\)/g, " ").replace(/(\p{Ll})(?=\p{Lu})/gu, "$1 ").replace(/[^\p{L}]+/gu, " ").trim();
-	const third = (row: number) => (table.rows[row]?.[2]?.text ?? "").trim();
+	if (table.header.length < 4 || namesByItself(table)) return false;
+	const called = spoken(table, 2);
+	const third = (row: number) => (table.rows[row]?.[2]?.text ?? "").trim().replace(EVERYWHERE, "");
 	const says = !TOLD_OF_IT.test(called) && HOLDS_FOR.test(called);
 	// Five settings, one of them once for all and once for a district: too few to tell a section by how often it comes, but
 	// the column says what it is, and the two rows stand there as the general one and the special one.
 	if (says && pairs.some(({ rows }) => rows.some((row) => !third(row)) && rows.some(third))) return true;
+	// So they do where a setting has nothing but values for districts, or no district has one yet. There a well or a gauge that
+	// was entered twice looks the same, so the other two columns have to say that this is a list of settings.
+	if (says && listsSettings(table)) {
+		if (pairs.some(({ rows }) => new Set(rows.map((row) => third(row).toLowerCase())).size > 1)) return true;
+		const parts = csvDuplicateKeys(table, 0);
+		if (parts.every(standTogether) && count(parts) * 3 >= table.rows.length && count(pairs) < count(parts)) return true;
+	}
+	if (!pairs.length) return false;
 	if (count(csvDuplicateKeys(table, 0)) * 2 < table.rows.length) return false;
 	if (TOLD_OF_IT.test(called) || says) return says;
 	const special = table.rows.flatMap((_, row) => (third(row) ? [third(row)] : []));

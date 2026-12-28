@@ -25,7 +25,7 @@ import { addQuestions, answerQuestion, applySuggestion, formatSurvey, isAllowedC
 import { modelIsLocal, procedureSpans, procedureText, sameText, type BuildRun, type ProcedureSpan } from "./build";
 import { builtOf, revisionText, settledNodes } from "./built";
 import { resolvePlanScriptPath, workspaceResetTick } from "./drift";
-import { parsePlan, printPlan, type Plan } from "./model";
+import { codeOf, parsePlan, printPlan, type Plan } from "./model";
 
 export { isAllowedContextPath };
 
@@ -320,6 +320,15 @@ async function procedureIn(uri: string, name: string): Promise<string | null> {
 	return procedureText(text, spans, name);
 }
 
+/** How another script calls a whole script. A class is made an object of. "" where the server does not say which it is. */
+async function scriptCall(file: string, code: string): Promise<string> {
+	const name = scriptCallName(file, codeFolderNow());
+	return session.classStatement(code).then(
+		(isClass) => (isClass ? `CreateUdObject("${name}", {...})` : `ExecFunction("${name}", {...})`),
+		() => "",
+	);
+}
+
 /** A whole script or data source called by its own name: `DueDates.SaveDueDates`, `DueDates.Holidays`. */
 async function fileCalled(ref: string): Promise<{ file: string; call: string; code: string } | null> {
 	const ws = snapshot(state).workspace;
@@ -330,13 +339,17 @@ async function fileCalled(ref: string): Promise<{ file: string; call: string; co
 		if (!file || !`.${scriptCallName(file, codeFolderNow())}`.toLowerCase().endsWith(wanted)) continue;
 		const code = await readPlanDoc(path);
 		if (code === null) return null;
-		return { file, call: /\.ds(\.txt)?$/i.test(file) ? runDataSource(file, codeFolderNow()) : `ExecFunction("${scriptCallName(file, codeFolderNow())}", {...})`, code: code.trim() };
+		return { file, call: /\.ds(\.txt)?$/i.test(file) ? runDataSource(file, codeFolderNow()) : await scriptCall(file, code), code: code.trim() };
 	}
 	return null;
 }
 
-/** A procedure found by name in a file the agent may be told of, with how another script calls it. */
-export async function procedureCalled(ref: string): Promise<{ file: string; call: string; code: string } | null> {
+/**
+ * A procedure found by name in a file the agent may be told of, with how another script calls it, or "" where that is not
+ * known. `at` is left out for a whole script. One of the same name in another script will do where the agent asks, and not for `exact`: a chart may
+ * name what is still to be written.
+ */
+export async function procedureCalled(ref: string, exact = false): Promise<{ file: string; call: string; code: string; at?: { uri: string; name: string } } | null> {
 	const parts = ref.trim().split(".").filter(Boolean);
 	const name = parts.at(-1)?.toLowerCase();
 	if (!name) return null;
@@ -348,10 +361,13 @@ export async function procedureCalled(ref: string): Promise<{ file: string; call
 	// Two scripts may each have one of that name: the one the name says, where it says a script.
 	const script = parts.slice(0, -1).join(".").toLowerCase();
 	const says = (file: string) => `.${scriptCallName(file, codeFolderNow()).toLowerCase()}`.endsWith(`.${script}`);
-	const hit = script ? (found.find((f) => says(f.file)) ?? found[0]) : found[0];
-	if (!hit) return fileCalled(ref);
+	const named = script ? found.find((f) => says(f.file)) : found[0];
+	// A script may be called as a procedure of another one is.
+	const whole = named ? null : await fileCalled(ref);
+	const hit = named ?? found[0];
+	if (whole || !hit || (exact && !named)) return whole;
 	const code = await procedureIn(hit.symbol.location.uri, hit.symbol.name);
-	return code === null ? null : { file: hit.file, call: callFrom(hit.file, hit.symbol.name, hit.symbol.kind === METHOD ? "method" : "procedure", codeFolderNow()), code };
+	return code === null ? null : { file: hit.file, call: callFrom(hit.file, hit.symbol.name, hit.symbol.kind === METHOD ? "method" : "procedure", codeFolderNow()), code, at: { uri: hit.symbol.location.uri, name: hit.symbol.name } };
 }
 
 const MAX_SOURCE_CHARS = 1500;
@@ -433,23 +449,30 @@ export async function survey(plan: Plan, also = ""): Promise<string> {
 			}
 		}
 	}
-	for (const node of plan.nodes.filter((n) => n.kind === "call" && typeof n.ref === "string" && n.ref.trim())) {
+	for (const ref of new Set(plan.nodes.map(codeOf).filter(Boolean))) {
 		if (!stillHere()) return "";
-		const name = node.ref!.trim().split(".").filter(Boolean).at(-1);
-		if (!name) continue;
-		const symbol = (await session.workspaceSymbols(name).catch(() => [])).find((s) => s.name.toLowerCase() === name.toLowerCase());
+		const called = await procedureCalled(ref, true);
 		if (!stillHere()) return "";
-		if (!symbol || !allowedWorkspaceContextRel(fileOf(symbol.location.uri), snapshot(state).workspace)) continue;
-		const called = await procedureCalled(node.ref!);
-		if (!stillHere()) return "";
-		if (called && !found.calls.some((c) => c.ref === node.ref)) found.calls.push({ ref: node.ref!, call: called.call, code: cut(called.code, room(MAX_CALLED_CHARS, budgetNow())) });
-		if (session.supports("ssl/callGraph")) {
-			const graph: any = await session.request("ssl/callGraph", { textDocument: { uri: symbol.location.uri }, procedure: name, depth: 1 }).catch(() => null);
+		// A data source has its place below, with the others the chart names.
+		if (!called || /\.ds(\.txt)?$/i.test(called.file)) continue;
+		found.calls.push({ ref, call: called.call, code: called.code });
+		if (called.at && session.supports("ssl/callGraph")) {
+			const graph: any = await session.request("ssl/callGraph", { textDocument: { uri: called.at.uri }, procedure: called.at.name, depth: 1 }).catch(() => null);
 			if (!stillHere()) return "";
 			const names = new Map<string, string>((graph?.nodes ?? []).map((n: any) => [n.id, n.name]));
 			for (const e of graph?.edges ?? []) found.callGraph.push(`${names.get(e.from) ?? e.from} calls ${e.target}${e.resolved ? "" : " (unresolved)"}`);
 		}
 	}
+	// However many steps are linked, their code has one share of the survey: the tables and the data sources come after it.
+	// The shortest is given first, and what it leaves goes to the others.
+	let share = room(MAX_LINKED_CHARS, budgetNow());
+	[...found.calls]
+		.sort((a, b) => a.code.length - b.code.length)
+		.forEach((c, i, all) => {
+			const most = Math.min(Math.floor(share / (all.length - i)), room(MAX_CALLED_CHARS, budgetNow()));
+			share -= Math.min(c.code.length, most);
+			c.code = cut(c.code, most);
+		});
 	found.callGraph = [...new Set(found.callGraph)].slice(0, 20);
 	for (const target of planTargetsOf(plan)) {
 		if (!stillHere()) return "";
@@ -494,6 +517,8 @@ export async function survey(plan: Plan, also = ""): Promise<string> {
 
 const MAX_CONTEXT_CHARS = 8000;
 const MAX_CALLED_CHARS = 1200;
+/** The code of all steps that are linked, together. */
+const MAX_LINKED_CHARS = 1800;
 const MAX_MATCHED_CHARS = 1800;
 
 /** Answers an agent's `CONTEXT` block from the workspace and the server. */
@@ -525,7 +550,7 @@ export async function readContext(requests: ContextRequest[]): Promise<string> {
 		if (r.procedure) {
 			const called = await procedureCalled(r.procedure);
 			if (!stillHere()) return "";
-			parts.push(`PROCEDURE ${r.procedure}${called ? `, in ${called.file}, called from another script as ${called.call}` : ""}:`, called ? cut(called.code, room(MAX_CONTEXT_CHARS, budgetNow())) : "(no such procedure in the workspace)");
+			parts.push(`PROCEDURE ${r.procedure}${called ? `, in ${called.file}${called.call && `, called from another script as ${called.call}`}` : ""}:`, called ? cut(called.code, room(MAX_CONTEXT_CHARS, budgetNow())) : "(no such procedure in the workspace)");
 		}
 		if (r.element) {
 			const text = await describeElement(r.element, root).catch(() => "");

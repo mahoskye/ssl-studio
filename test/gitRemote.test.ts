@@ -302,7 +302,7 @@ describe("in words", () => {
 		// What is being merged has been pulled already.
 		expect(remoteDue({ ...status, ahead: 2, behind: 1, merging: "Merge" })).toBe("");
 		// To ask is offered with nothing due as well: a colleague may have pushed since.
-		expect([canFetch(status, false), canFetch(status, true), canFetch({ ...status, upstream: undefined }, false), canFetch(null, false)]).toEqual([true, false, false, false]);
+		expect([status, { ...status, behind: 2 }, { ...status, upstream: undefined }, null].map((one) => canFetch(one))).toEqual([true, true, false, false]);
 		expect(remoteDue({ ...status, upstream: undefined, remotes: 1 })).toBe("publish");
 		// The button has one way: with both due the branch has both, and otherwise it need not say what the button does.
 		const beside = (more: object) => branchBeside({ branch: "main", files: [], ...status, ...more } as any);

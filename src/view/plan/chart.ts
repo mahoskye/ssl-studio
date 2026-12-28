@@ -5,7 +5,7 @@
 // a node or an edge is called when it is announced. Nothing here reads SSL.
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import type { Measure, Point, Rect, Size } from "../graph/canvas";
-import type { NodeKind, Plan, PlanEdge, PlanGroup, PlanNode, PlanOffset, RouteOffsets } from "./model";
+import { codeOf, type NodeKind, type Plan, type PlanEdge, type PlanGroup, type PlanNode, type PlanOffset, type RouteOffsets } from "./model";
 
 // --- words in a shape ------------------------------------------------------------
 
@@ -1288,8 +1288,8 @@ export function statusWords(state: NodeState): string[] {
 
 /** A node's accessible name: its words, its kind, its state. */
 export function describeNode(node: Pick<PlanNode, "text" | "kind" | "ref">, state: NodeState = {}): string {
-	const ref = typeof node.ref === "string" ? node.ref.trim() : "";
-	const kind = node.kind === "call" && ref ? `call to ${ref}` : node.kind;
+	const code = codeOf(node);
+	const kind = !code ? node.kind : node.kind === "call" ? `call to ${code}` : `${node.kind} linked to ${code}`;
 	return [node.text.trim() || NO_WORDS, kind, ...statusWords(state)].join(", ");
 }
 

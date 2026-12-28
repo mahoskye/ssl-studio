@@ -6198,11 +6198,17 @@ export function TableView(props: { path: string; group?: number }) {
 	};
 
 	/**
+	 * The table is being pressed: the keyboard comes by that press, and not to where somebody left off. The browser gives the
+	 * focus in one go with `mousedown`, for a finger too, whose `pointerup` is over by then. So it is forgotten right after,
+	 * and does not wait for a button to be let go, which may happen outside the table.
+	 */
+	let pressedHere = false;
+
+	/**
 	 * Gives a key pressed while the table itself has the focus to the active cell, and says whether it did. The
 	 * table has the focus while the active cell's row is scrolled too far away to be drawn (see `focusHeld`). As in
 	 * Sheets, an arrow or typing then first brings the active cell back into view, and acts on it as it would have.
 	 */
-	let pressedHere = false;
 	const keyToActiveCell = (e: KeyboardEvent): boolean => {
 		const keyOs = currentKeyOs();
 		if (isImeComposing(e) || editing() || modalOpen() || !keyActsOnCell(e, keyOs)) return false;
@@ -6828,14 +6834,15 @@ export function TableView(props: { path: string; group?: number }) {
 			ref={rootEl}
 			tabindex={-1}
 			class="table-view"
-			onPointerDown={() => (pressedHere = true)}
+			onMouseDown={() => {
+				pressedHere = true;
+				setTimeout(() => (pressedHere = false));
+			}}
 			onFocus={(e) => {
-				const pressed = pressedHere;
-				pressedHere = false;
 				// Opened, or come back to: the first cell is the one at hand, as in a sheet. With none the first arrow only
 				// chose it, and what was pasted went nowhere. A press beside the cells chooses none, and one further down in
 				// the rows is not taken to their top.
-				if (e.target !== e.currentTarget || pressed || activeCell() || editing() || modalOpen() || scrollEl?.scrollTop) return;
+				if (e.target !== e.currentTarget || pressedHere || activeCell() || editing() || modalOpen() || scrollEl?.scrollTop) return;
 				const [row, column] = [displayRows()[0]?.index, visibleColumns()[0]];
 				if (row !== undefined && column !== undefined) focusCell(row, column);
 			}}
@@ -7489,7 +7496,7 @@ export function TableView(props: { path: string; group?: number }) {
 			</Show>
 
 			<div
-				ref={scrollEl}
+				ref={(el) => (scrollEl = el)}
 				class={[
 					"table-scroll",
 					{

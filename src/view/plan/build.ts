@@ -4,8 +4,8 @@
 // no code, comments in place of a step, calls to procedures that do not exist. Nothing
 // here parses SSL (ADR 0003): findings, symbols and calls all come from the server.
 import { bannerTemplate } from "../../shared/houseStyle";
-import { decisionsOf, hashText, planTargetsOf, readBlocks, type NodeMap, type SpecUnit } from "./assist";
-import { nodeDocsOf, type Plan } from "./model";
+import { decisionsOf, hashText, isCallTo, planTargetsOf, readBlocks, type NodeMap, type SpecUnit } from "./assist";
+import { codeOf, nodeDocsOf, type Plan } from "./model";
 import { isLocalModelRef } from "../../shared/agentModels";
 import { languageFor } from "../../shared/languages";
 import { documentHeadings } from "../../shared/markdownEdit";
@@ -390,15 +390,15 @@ export function judgeUnit(j: Judged): string[] {
 	const planned = new Set(j.planned.map((p) => lastPart(p)));
 	const mine = j.edges.filter((e) => e.from.toLowerCase() === name);
 	for (const e of mine) if (!e.resolved && !planned.has(lastPart(e.target))) problems.push(`It calls ${e.target}, which does not exist in the workspace.`);
-	for (const required of j.mustCall) if (!mine.some((e) => lastPart(e.target) === lastPart(required))) problems.push(`The plan doc says it calls ${required}, and it does not.`);
+	for (const required of j.mustCall) if (!mine.some((e) => lastPart(e.target) === lastPart(required) || isCallTo(e.target, required))) problems.push(`The plan doc says it calls ${required}, and it does not.`);
 	if (j.limits.bytes > 0 && j.size.bytes > j.limits.bytes) problems.push(`The script is now ${Math.round(j.size.bytes / 1024)} KB, over the ${Math.round(j.limits.bytes / 1024)} KB limit.`);
 	if (j.limits.codeLines > 0 && j.size.codeLines > j.limits.codeLines) problems.push(`The script is now ${j.size.codeLines} code lines, over the ${j.limits.codeLines} limit.`);
 	return problems;
 }
 
-/** What must show as a call: units and chart call nodes the unit is said to call, not built-ins. */
+/** What must show as a call: units and the code of the chart's steps that the unit is said to call, not built-ins. */
 export function requiredCalls(unit: SpecUnit, plan: Plan, units: SpecUnit[]): string[] {
-	const known = new Set([...units.map((u) => lastPart(u.name)), ...plan.nodes.filter((n) => n.kind === "call" && n.ref).map((n) => lastPart(n.ref!))]);
+	const known = new Set([...units.map((u) => lastPart(u.name)), ...plan.nodes.map(codeOf).filter(Boolean).map(lastPart)]);
 	return namesOf(unit.calls).filter((c) => known.has(lastPart(c)));
 }
 

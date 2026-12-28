@@ -5,7 +5,7 @@ import { backend, fileExists } from "../backend";
 import { gitRepos, repoForPath } from "../git";
 import { isShown } from "../panels/registry";
 import { canonical, documents, state, workspaceKey } from "../state";
-import { changes, followStoredChanges, keepChanges, restoreChanges, stillHas, textOf } from "./editorTools";
+import { changes, followStoredChanges, keepChanges, letGo, restoreChanges, stillHas, textOf } from "./editorTools";
 import { agent } from "./store";
 
 /** An answer has come while the panel was covered or closed. The panel's button says so until the panel is shown. */
@@ -14,10 +14,14 @@ export { answerUnseen };
 
 /**
  * The files the agent made that are not there: thrown away by hand, or put aside with a stash. They stay in the list that is
- * kept (ADR 0088), for a stash brings them back, and are not shown nor read for as long.
+ * kept (ADR 0088), for a stash brings them back, and are not shown nor read for as long. A stash brings a file back as it
+ * went, however much of it the person had rewritten. What stands there again with another text, and is not nearer to the
+ * agent's than to an empty file, is somebody's own file of that name.
  */
 const [goneNow, setGoneNow] = createSignal<ReadonlySet<string>>(new Set());
 export const isGone = (path: string) => goneNow().has(canonical(path));
+/** The text on the disk of each file that the agent made, as it was seen last, by path. Of one that was never seen nothing is told. */
+const lastSeen = new Map<string, string>();
 
 /** What git had of a file when the agent's change in it was first looked at, by path. Null for one that is new. */
 const firstInGit = new Map<string, { branch: string; text: string | null; out?: true }>();
@@ -37,12 +41,30 @@ async function keepWhatIsInGit(unstaged: ReadonlySet<string>) {
 	await Promise.resolve();
 	restoreChanges();
 	const listed = new Set(snapshot(changes).list.map((change) => canonical(change.path)));
-	for (const path of firstInGit.keys()) if (!listed.has(path)) firstInGit.delete(path);
+	for (const known of [firstInGit, lastSeen]) for (const path of known.keys()) if (!listed.has(path)) known.delete(path);
 	const absent = new Set<string>();
+	const others: string[] = [];
+	const seen = new Map<string, string>();
 	for (const change of snapshot(changes).list) {
-		if (change.before === null && !documents.has(canonical(change.path)) && !(await fileExists(change.path))) absent.add(canonical(change.path));
+		if (change.before !== null) continue;
+		const path = canonical(change.path);
+		const wasGone = goneNow().has(path);
+		if (!documents.has(path) && !(await fileExists(change.path))) {
+			absent.add(path);
+			continue;
+		}
+		const text = await textOf(change.path);
+		const last = lastSeen.get(path);
+		// Another program may hold it for a moment: until it can be read it is not told whose it is.
+		if (text === null) wasGone && absent.add(path);
+		else if (wasGone && last !== undefined && !sameLines(last, text) && !stillHas(change, text)) others.push(change.path);
+		// What is typed and not saved does not go with the file, and does not come back with it.
+		else if (!snapshot(state).dirty[path]) seen.set(path, text);
 	}
-	if (workspaceKey(snapshot(state).workspace) !== workspace) return;
+	// An agent that has begun meanwhile may be writing one of them: it is looked at again once it is done.
+	if (workspaceKey(snapshot(state).workspace) !== workspace || snapshot(agent).busy) return;
+	others.forEach(letGo);
+	for (const [path, text] of seen) lastSeen.set(path, text);
 	if ([...absent].join("\0") !== [...goneNow()].join("\0")) setGoneNow(absent);
 	for (const change of snapshot(changes).list) {
 		const path = canonical(change.path);

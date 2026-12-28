@@ -200,6 +200,13 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-28` | Dragged code | Its own name only | A procedure from Objects, or a file from the Explorer, is a step with its full name (`REQ-08`). |
 | `2026-12-28` | Category with a dot | Said to be missing | `Rain.Days.DaySum.Of` is found: a category is all before the script (`REQ-13`). |
 | `2026-12-28` | Older ticket | Warned of | A plan's ticket from before the first that is kept here is no warning. |
+| `2026-12-28` | Nothing fits | No code yet, it said | It says that nothing fits, and that a name like Category.Script.Procedure can be typed (`REQ-08`). |
+| `2026-12-28` | Name to be written | Last in the list | First in the list, but last while it is on the way to a name that is there (`REQ-08`). |
+| `2026-12-28` | Start and end | Asked for a link | The Palette offers a link only for a step that can have code, in a chart not locked (`REQ-08`). |
+| `2026-12-28` | Linked step | Compared if a call | Whatever its kind, its code is looked for, read aloud and told to the agent (`REQ-13`, `REQ-18`). |
+| `2026-12-28` | Same name elsewhere | Counted as the code | A script's call to its own `Of` is no call to the `Of` that a step is linked to (`REQ-13`). |
+| `2026-12-28` | Files with .txt | Link not recognised | A link to a `.ssl.txt`, `.srvscr.txt` or `.ds.txt` file is known and compared (`REQ-13`). |
+| `2026-12-28` | Code of other steps | Built again for it | A procedure that calls code another step is linked to is kept (`REQ-21`). |
 
 ## 6. Verification & Traceability
 

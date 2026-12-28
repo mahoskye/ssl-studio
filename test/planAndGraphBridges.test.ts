@@ -457,6 +457,14 @@ describe("Wave 1.5 — Plan docs, targets, refs, and lightweight drift validatio
 		expect(refMatchesWorkspace("DueDates.NoSuchDS", [], files, "/w")).toBe(false);
 	});
 
+	test("a file of code is known by its name also with .txt behind its ending, and a file that is no code is not", () => {
+		const there = (ref: string, file: string) => refMatchesWorkspace(ref, [], [`/w/${file}`], "/w");
+		for (const ending of [".ssl", ".srvscr", ".ds"])
+			for (const file of [`src/Rain.Days/DaySum${ending}`, `src/Rain.Days/DaySum${ending}.txt`]) expect([file, there("Rain.Days.DaySum", file), there(file, file), there("Rain.Days.Day", file)]).toEqual([file, true, true, false]);
+		expect(there("DaySum.ssl.txt", "src/Rain.Days/DaySum.ssl.txt")).toBe(true);
+		for (const file of ["src/Rain.Days/DaySum.txt", "src/Rain.Days/DaySum.sql.txt"]) expect([there("Rain.Days.DaySum", file), there(file, file)]).toEqual([false, false]);
+	});
+
 	test("stageRegionDrift and manualPlanDrift detect missing stage regions and unimplemented refs on manual plans", () => {
 		const plan: Plan = {
 			version: 1,
@@ -499,5 +507,30 @@ describe("Wave 1.5 — Plan docs, targets, refs, and lightweight drift validatio
 			["orphan", "n3"],
 			["missing-call", "n3"],
 		]);
+	});
+
+	test("on a chart drawn by hand the code behind a step is there when a procedure of that script, or that method, is called", () => {
+		const steps = [["s1", "Rain.Days.DaySum"], ["s2", "Rain.Days.Gauge.Read"], ["s3", "Rain.Levels.IsAbove"], ["s4", "src/Snow/Depth.ssl.txt"]];
+		const plan = { version: 1, title: "The melt of a day", targets: ["src/Snow/Melt.ssl"], groups: [], edges: [], nodes: steps.map(([id, ref]) => ({ id, kind: "step", text: `Step ${id}`, ref })) } as unknown as Plan;
+		const missed = (...targets: string[]) =>
+			manualPlanDrift(plan, new Map([["src/Snow/Melt.ssl", { name: "Snow.Melt", procedures: [{ name: "Report", line: 1 }], edges: targets.map((target) => ({ from: "Report", target, resolved: true })) }]]), undefined, ["src/Snow/Melt.ssl"]).map((d) => [d.kind, d.node]);
+		expect(missed("Rain.Days.DaySum.Of", "oGauge:Read", "Rain.Levels.IsAbove", "Snow.Depth.Mean")).toEqual([]);
+		// The name of another script that begins the same is another one.
+		expect(missed("Rain.Days.DaySums.Of", "oGauge:ReadAll", "Rain.Levels.IsAbove", "Snow.Depth")).toEqual([["missing-call", "s1"], ["missing-call", "s2"]]);
+	});
+
+	test("on a chart drawn by hand a step's code is in one of its scripts or called by it, and one of the same name elsewhere is not it", () => {
+		const targets = ["src/Snow/Melt.ssl", "src/Snow/Course.ssl.txt"];
+		const said = (ref: string, ...calls: string[]) => {
+			const plan = { version: 1, title: "The melt of a day", targets, groups: [], edges: [], nodes: [{ id: "s0", kind: "start", text: "A day", ref: "Nowhere.At.All" }, { id: "s1", kind: "decision", text: "Above the mark?", ref }] } as unknown as Plan;
+			const reading = (name: string, procedures: string[], edges: string[]): Reading => ({ name, procedures: procedures.map((each, i) => ({ name: each, line: 1 + 9 * i })), edges: edges.map((target) => ({ from: procedures[0]!, target, resolved: true })) });
+			return manualPlanDrift(plan, new Map([[targets[0]!, reading("Melt", ["Report", "Of"], [])], [targets[1]!, reading("Course", ["Depth"], calls)]]), undefined, targets).map((d) => d.message);
+		};
+		const missed = (ref: string) => [`The chart's "Above the mark?" references ${ref}, which is neither defined nor called in ${targets.join(", ")}.`];
+		for (const ref of ["Snow.Melt.Of", "of", "Snow.Course.Depth", "Snow.Melt", "Melt", "src/Snow/Course.ssl.txt", "src\\Snow\\Melt.ssl"]) expect([ref, said(ref)]).toEqual([ref, []]);
+		for (const ref of ["Rain.Days.DaySum.Of", "Snow.Course.Of", "Rain.Melt", "Rain/Melt.ssl", "Late"]) expect([ref, said(ref)]).toEqual([ref, missed(ref)]);
+		expect(said("Rain.Days.DaySum.Of", "Snow.Depth.Of", "Rain.Days.DaySum")).toEqual(missed("Rain.Days.DaySum.Of"));
+		expect(said("Rain.Days.DaySum.Depth", "Depth")).toEqual(missed("Rain.Days.DaySum.Depth"));
+		expect(said("Rain.Days.DaySum.Of", "Rain.Days.DaySum.Of")).toEqual([]);
 	});
 });

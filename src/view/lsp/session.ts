@@ -779,10 +779,17 @@ export class LspSession {
 		}
 	}
 
-	/** Where the statement stands that makes a script a class and names it. Null for any other script. */
+	/** Where the statement stands that makes a script a class and names it. Null for any other script. A region holds what stands in it. */
 	async classStatement(text: string): Promise<{ start: { line: number; character: number }; end: { line: number; character: number } } | null> {
-		const nodes = await this.scratchTree(text);
-		return nodes.find((node) => node.kind === "statement" && String(node.keyword).toUpperCase() === "CLASS")?.range ?? null;
+		const among = (nodes: readonly any[]): any => {
+			for (const node of nodes) {
+				if (node.kind === "statement" && String(node.keyword).toUpperCase() === "CLASS") return node.range;
+				const inside = among(node.children ?? []);
+				if (inside) return inside;
+			}
+			return null;
+		};
+		return among(await this.scratchTree(text));
 	}
 
 	/** Standard LSP document symbols for text not in any editor, without waiting for diagnostics. */

@@ -1,6 +1,6 @@
 // Fetch, pull and push, and the last commit while it is still only here (ADR 0022): what each can come to, and
 // what git's own words mean for whoever has to do something about them. No process: text in, words out.
-import { branchLabel, branchName, type GitStatus } from "./gitStatus";
+import { branchLabel, branchName, namesSaid, type GitStatus } from "./gitStatus";
 
 export type RemoteStep = "fetch" | "pull" | "push";
 
@@ -89,8 +89,31 @@ export function fetchSaid(waiting: number, { branches, goneOn, tags }: ReturnTyp
 /** An address without the name and password someone may have written into it. */
 export const withoutSecrets = (said: string) => said.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1");
 
+/**
+ * Where git stopped because it would write over what is here: which files those are, and what to do about them. "" where it
+ * stopped for something else. Git names them, each after a tab, under a line that says whether it knows them; before a
+ * rebase it names none. A locked folder takes no commit, no stash and no moving of files, so it is unlocked before (ADR 0117).
+ */
+function inTheWay(step: RemoteStep | "switch", said: string, locked: boolean): string {
+	if (!/would be overwritten by (merge|checkout)|cannot pull with rebase/i.test(said)) return "";
+	const [changed, unknown]: [string[], string[]] = [[], []];
+	let under = changed;
+	for (const line of said.split(/\r?\n/)) {
+		if (line.startsWith("\t")) under.push(line.slice(1));
+		else under = /untracked/i.test(line) ? unknown : changed;
+	}
+	const [has, is] = [changed.length === 1 ? "has" : "have", unknown.length === 1 ? "is" : "are"];
+	const facts = [...(changed.length ? [`${namesSaid(changed)} ${has} changes that are not committed`] : []), ...(unknown.length ? [`${namesSaid(unknown)} ${is} here already and not in git`] : [])];
+	const settle = !unknown.length ? "commit or stash them" : changed.length ? `commit or stash the changes, move ${namesSaid(unknown)} away` : `move ${unknown.length === 1 ? "it" : "them"} away`;
+	const todo = `${locked ? "unlock the folder first, " : ""}${settle}, then ${step} again.`;
+	return `Could not ${step}. ${facts.join(", and ") || "It would change files you have uncommitted changes in"}. ${todo[0]!.toUpperCase()}${todo.slice(1)}`;
+}
+
+/** Why a locked folder was not switched. Git's own words say to commit or to stash, and the lock refuses both. */
+export const lockedSwitchTrouble = (said: string): string => inTheWay("switch", said, true) || said;
+
 /** What to do about a step that failed, in plain words, with git's own where they are not known here. */
-export function remoteTrouble(step: RemoteStep, said: string): string {
+export function remoteTrouble(step: RemoteStep, said: string, locked = false): string {
 	const clean = withoutSecrets(said).trim();
 	const host = /(?:for|access) '?[a-z+]+:\/\/([^/'\s]+)/i.exec(clean)?.[1] ?? /(?:connect to host|resolve hostname|resolve host:?) ([^\s:]+)/i.exec(clean)?.[1];
 	const there = host ? ` ${host}` : " the remote";
@@ -101,9 +124,7 @@ export function remoteTrouble(step: RemoteStep, said: string): string {
 	if (/Could not resolve host|Could not resolve hostname|Failed to connect|Connection (refused|timed out|reset)|Network is unreachable|unable to access .*timed out/i.test(clean))
 		return `${lead}${there === " the remote" ? " The remote" : ` ${host}`} did not answer. Check the network or VPN, then try again.`;
 	if (/timed out after/i.test(clean)) return `${lead} Git gave no answer in time. It may be waiting for a sign-in: try git ${step} in the terminal.`;
-	if (/would be overwritten by (merge|checkout)|cannot pull with rebase|You have unstaged changes|index contains uncommitted changes/i.test(clean))
-		return `${lead} It would change files you have uncommitted changes in. Commit or stash them, then pull again.`;
-	return `${lead} Git said: ${clean || "nothing"}`;
+	return inTheWay(step, clean, locked) || `${lead} Git said: ${clean || "nothing"}`;
 }
 
 /** Why the last commit cannot be changed or undone from here; "" when it can. */
@@ -129,5 +150,5 @@ export function remoteDue(status: { initial: boolean; detached: boolean; upstrea
 /** The branch beside a button that says what is due does not say it again. With both ways due the button has one of them. */
 export const branchBeside = (status: GitStatus, locked = false): string => (remoteDue(status, locked) && !(status.ahead && status.behind) ? branchName(status) : branchLabel(status));
 
-/** Whether there is a colleague's work to ask for: also when nothing is due, which is when nobody knows of it. */
-export const canFetch = (status: { upstream?: string } | null | undefined, readOnly: boolean) => Boolean(status?.upstream) && !readOnly;
+/** Whether there is a colleague's work to ask for: also when nothing is due, which is when nobody knows of it. To ask changes no file, so a locked folder has it as well (ADR 0117). */
+export const canFetch = (status: { upstream?: string } | null | undefined) => Boolean(status?.upstream);

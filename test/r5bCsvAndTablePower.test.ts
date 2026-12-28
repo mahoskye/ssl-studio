@@ -248,6 +248,8 @@ describe("Round 5B: csvFormat case deduplication and manifest/schema statuses", 
 		expect(csvKeyColumns(read(...rows, ..."ABCDEFGHIJKLMNOPQRSTUVWX".split("").map((n) => `Z,${n},,1,W-4`)))).toBe(3);
 		// In a short list too: one setting of five has a value of its own for a district.
 		expect(csvKeyColumns(parseCsv("Part,Name,District,SetTo,Unit,Ticket\nDAY,MAX_GAP_H,,3,h,SN-1\nDAY,MAX_GAP_H,NOR,5,h,SN-2\nLOGGER,STEP,,10,min,SN-1\nMONTH,LEAST,,25,days,SN-1\nWARN,RAIN,,40,mm,SN-1\n"))).toBe(3);
+		// Also where the others hold in one district each.
+		expect(csvKeyColumns(parseCsv("Part,Name,District,SetTo\nDAY,MAX_GAP_H,,3\nDAY,MAX_GAP_H,NOR,5\nLOGGER,STEP,NOR,10\nMONTH,LEAST,SOU,25\nWARN,RAIN,NOR,40\n"))).toBe(3);
 		// The same area twice is a slip, and is said with all three.
 		const slip = read(...rows.slice(0, 4), "DIP,JUMP,OST,1.6,W-9", ...rows.slice(4));
 		expect([csvKeyColumns(slip), csvDuplicateKeys(slip, 0, 2)]).toEqual([3, [{ key: "DIP, JUMP, OST", rows: [3, 4] }]]);
@@ -278,6 +280,66 @@ describe("Round 5B: csvFormat case deduplication and manifest/schema statuses", 
 		expect(said("Section,Name,Limit,Unit\nDIP,JUMP,,m\nDIP,JUMP,2,m\nDIP,WARN,3,m\nDIP,LOW,4,m\nDIP,HIGH,5,m\nGAP,DAYS,6,d\nGAP,HOURS,,h\nGAP,HOURS,8,h\nGAP,LEAST,9,h\n")).toEqual(["DIP, JUMP", "GAP, HOURS"]);
 		const days = (...remarks: string[]) => said(`Well,Date,Remark,Level\n${["G-1", "G-2", "G-3"].flatMap((well, n) => ["01", "02", "03", "04"].map((day) => `${well},2026-01-${day},,3.4\n${day === "02" && remarks[n] ? `${well},2026-01-02,${remarks[n]},3.5\n` : ""}`)).join("")}`);
 		expect([days("", "read again"), days("again", "again"), days("read again", "after rain")]).toEqual([["G-2, 2026-01-02"], ["G-1, 2026-01-02", "G-2, 2026-01-02"], ["G-1, 2026-01-02", "G-2, 2026-01-02"]]);
+	});
+
+	test("a short list of settings is one before a district has a value beside the general one, and says a real duplicate", () => {
+		const keys = (rows: string[], columns = "Part,Name,District,SetTo") => {
+			const table = parseCsv([columns, ...rows].join("\r\n") + "\r\n");
+			const n = csvKeyColumns(table);
+			return [n, csvDuplicateKeys(table, 0, n - 1)];
+		};
+		const others = ["LOGGER,STEP,,10", "MONTH,LEAST,,25", "WARN,RAIN,,40"];
+		expect(keys(["DAY,MAX_GAP_H,,3", "DAY,LEAST_H,,20", ...others])).toEqual([3, []]);
+		// One setting has values for its districts and no general one.
+		expect(keys(["DAY,MAX_GAP_H,SOU,3", "DAY,MAX_GAP_H,NOR,5", ...others])).toEqual([3, []]);
+		// The others hold in one district each, with a general one among them or none, and one name is in two parts.
+		expect(keys(["DAY,MAX_GAP_H,SOU,3", "DAY,MAX_GAP_H,NOR,5", "LOGGER,STEP,SOU,10", "MONTH,LEAST,NOR,25", "WARN,STEP,SOU,40"])).toEqual([3, []]);
+		expect(keys(["DAY,MAX_GAP_H,SOU,3", "DAY,MAX_GAP_H,NOR,5", "LOGGER,STEP,,10", "MONTH,LEAST,NOR,25", "WARN,RAIN,SOU,40"], "SettingGroup,Name,Site,SetTo")).toEqual([3, []]);
+		expect(keys(["DAY,MAX_GAP_H,SOU,3", "DAY,max_gap_h,sou,5", "LOGGER,STEP,SOU,10", "MONTH,LEAST,NOR,25", "WARN,RAIN,SOU,40"])).toEqual([1, [{ key: "DAY", rows: [0, 1] }]]);
+		// Half of them hold everywhere.
+		expect(keys(["DAY,MAX_GAP_H,,3", "DAY,LEAST_H,SOU,20", "WARN,RAIN,,40", "WARN,SNOW,NOR,15"])).toEqual([3, []]);
+		// Everywhere may be written out.
+		for (const all of ["ALL", "*", "-", "any", "Every", "everywhere", "General", "default"])
+			expect([all, ...keys(["DAY,MAX_GAP_H,NOR,5", ...["DAY,MAX_GAP_H,,3", ...others].map((row) => row.replace(",,", `,${all},`))])]).toEqual([all, 3, []]);
+		// With a space after each comma, and a first column that says nothing.
+		for (const all of ["", "ALL"])
+			expect([all, ...keys([`DAY, MAX_GAP_H, ${all}, 3`, "DAY, MAX_GAP_H, NOR, 5", "LOGGER, STEP, , 10", "MONTH, LEAST, , 25", "WARN, RAIN, , 40"], "Program, Name, District, SetTo")]).toEqual([all, 3, []]);
+		// The same general one twice: it has no third name, and none is said.
+		expect(keys(["DAY,MAX_GAP_H,,3", "DAY,LEAST_H,,20", "DAY,max_gap_h,,4", ...others, "SNOW,STEP,,60"])).toEqual([3, [{ key: "DAY, MAX_GAP_H", rows: [0, 2] }]]);
+		expect(keys(["DAY,MAX_GAP_H,,3", "DAY,MAX_GAP_H,,4", ...others])).toEqual([1, [{ key: "DAY", rows: [0, 1] }]]);
+		// Where most stand in a district the first column is what a row is called.
+		expect(keys(["Ford,float,,1", "Mill,float,OST,2", "Mill,radar,VAN,3", "Weir,radar,,4", "Lock,radar,KEL,5"], "Gauge,Kind,Area,Level")).toEqual([1, [{ key: "Mill", rows: [1, 2] }]]);
+		// Nor is it a list of settings because one has nothing in a column that tells of the row.
+		expect(keys(["DAY,MAX_GAP_H,,3", "DAY,LEAST_H,,20", ...others], "Part,Name,Remark,SetTo")).toEqual([1, [{ key: "DAY", rows: [0, 1] }]]);
+	});
+
+	test("a well, a gauge or a part that is entered twice is said, though the third column names a place and is mostly empty", () => {
+		const said = (columns: string, rows: string[]) => {
+			const table = parseCsv([columns, ...rows].join("\r\n") + "\r\n");
+			const n = csvKeyColumns(table);
+			return [n, csvDuplicateKeys(table, 0, n - 1)];
+		};
+		const wells = Array.from({ length: 60 }, (_, at) => `W-${at + 1},${at % 2 ? "observation" : "production"},${at % 5 ? "" : "KEL"},${20 + at}`);
+		expect(said("Well,Kind,Wellfield,Depth", [...wells, "W-7,observation,,31"])).toEqual([1, [{ key: "W-7", rows: [6, 60] }]]);
+		expect(said("Gauge,Kind,Station,Level", ["Ford,float,,1", "Mill,float,,2", "Mill,radar,,3", "Weir,radar,KEL,4", "Lock,radar,KEL,5"])).toEqual([1, [{ key: "Mill", rows: [1, 2] }]]);
+		expect(said("Logger,Model,Location,Bought", ["L-1,CR300,,2020", "L-2,CR300,,2020", "L-3,CR1000,Mill,2021", "L-2,CR1000,,2022", "L-4,CR300,,2022"])).toEqual([1, [{ key: "L-2", rows: [1, 3] }]]);
+		expect(said("Course,Method,Basin,Since", ["Hut,tube,*,1961", "Pass,tube,*,1970", "Pass,pillow,*,1971", "Lake,tube,*,1980"])).toEqual([1, [{ key: "Pass", rows: [1, 2] }]]);
+		// Each with a name of its own, one below the other, and in two regions.
+		const stations = ["R-01,Ford,,1961", "R-02,Mill,,1970", "R-02,Lock,,1980", "R-05,Hut,OST,1981"];
+		expect(said("Station,Name,Region,Since", stations)).toEqual([1, [{ key: "R-02", rows: [1, 2] }]]);
+		expect(said("Station,Name,Region,Since", ["Ford,Old ford,,1961", "Mill,Mill bridge,,1970", "Mill,Mill weir,,1980", "Hut,Pass,OST,1981"])).toEqual([1, [{ key: "Mill", rows: [1, 2] }]]);
+		expect(said("Station,Name,Region,Since", ["R-01,Ford,,1961", "R-02,Mill,OST,1970", "R-02,Mill,VAN,1970", "R-04,Lock,,1980", "R-05,Hut,OST,1981"])).toEqual([1, [{ key: "R-02", rows: [1, 2] }]]);
+		// A part may be one of a pump. Then it has a number, or a kind that others have too, or its second row is far below.
+		expect(said("Part,Name,Location,Stock", ["P-1,Pump,,3", "P-2,Valve,,4", "P-2,Seal,,1", "P-3,Hose,HUT,9"])).toEqual([1, [{ key: "P-2", rows: [1, 2] }]]);
+		expect(said("Part,Kind,Location,Stock", ["pump,steel,,3", "valve,steel,,4", "valve,brass,,1", "seal,brass,,7", "hose,rubber,HUT,9"])).toEqual([1, [{ key: "valve", rows: [1, 2] }]]);
+		expect(said("Part,Name,Location,Stock", ["pump,big,,3", "valve,ball,,4", "seal,ring,,7", "valve,gate,,1", "hose,long,HUT,9"])).toEqual([1, [{ key: "valve", rows: [1, 3] }]]);
+		// Once among many is a slip whatever the column is called: from a third of the rows on it is how the list is made.
+		const settings = (n: number) => ["DAY,MAX_GAP_H,,3", "DAY,LEAST_H,,20", ...["LOGGER,STEP", "MONTH,LEAST", "WARN,RAIN", "SNOW,DEPTH", "ICE,THICK"].slice(0, n).map((row) => `${row},,1`)];
+		expect([4, 5].map((n) => said("Part,Name,District,SetTo", settings(n)))).toEqual([[3, []], [1, [{ key: "DAY", rows: [0, 1] }]]]);
+		// Without a column for the value it is no list of settings, and most rows with one name are none either way.
+		expect(said("Part,Name,District", ["DAY,MAX_GAP_H,", "DAY,LEAST_H,", "LOGGER,STEP,"])).toEqual([1, [{ key: "DAY", rows: [0, 1] }]]);
+		expect(said("Gauge,Kind,Station", ["Ford,float,", "Mill,float,", "Mill,float,KEL", "Weir,radar,KEL", "Lock,radar,"])).toEqual([1, [{ key: "Mill", rows: [1, 2] }]]);
+		expect(said("Gauge,Kind,Area,Level", ["Mill,float,OST,2", "Mill,radar,VAN,3", "Weir,radar,KEL,4", "Lock,radar,KEL,5"])).toEqual([1, [{ key: "Mill", rows: [0, 1] }]]);
 	});
 
 	test("a few names over many rows each are what the rows belong to, and no key of theirs", () => {

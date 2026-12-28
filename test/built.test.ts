@@ -144,6 +144,28 @@ describe("only what changed is rebuilt", () => {
 			expect(statuses(run).Mark).toBe("change");
 		}
 	});
+	test("a procedure that calls the code of another one's step is kept, and changed only for code it did not call", () => {
+		const [mean, weekly] = ["Rain.Days.Mean", "Rain.Weeks.Mean"];
+		const step = (id: string, text: string, ref?: string) => ({ id, kind: "step" as const, text, ...(ref ? { ref } : {}) });
+		const chart: Plan = { ...plan(), nodes: [step("s1", "Add up the rain"), step("s2", "Report the mean", mean)], edges: [{ from: "s1", to: "s2" }] };
+		const units = (sums: string[], reports: string[]): SpecUnit[] => [{ name: "SumUp", script: "src/Snow/Report.ssl", nodes: ["s1"], calls: sums }, { name: "Report", script: "src/Snow/Report.ssl", nodes: ["s2"], calls: reports }];
+		/** What becomes of both when a third procedure is asked for: `was` and `code` are from the build, `now` is what the new spec says the first one calls. */
+		const sorted = (was: string[], code: string[], now: string[]) => {
+			const first = units(was, [mean]);
+			const done = recordBuilt(chart, asUnits(first), first, undefined, code.map((target) => ({ from: "SumUp", target, resolved: true })));
+			const next: Plan = { ...done, nodes: [...done.nodes, step("s3", "Send the weekly mean", weekly)] };
+			const run = runOf(next, [...units(now, [mean]), { name: "Send", script: "src/Snow/Report.ssl", nodes: ["s3"], calls: [weekly] }]);
+			classifyUnits(run, next);
+			return [statuses(run), builtOf(done)!.units.map((u) => u.also)];
+		};
+		const kept = { SumUp: "kept", Report: "kept", Send: "pending" };
+		expect(sorted([mean, "Len"], [], [mean, "Len"])).toEqual([kept, [[mean], undefined]]);
+		// It is in the code though the spec did not say so, once as a procedure of the script that is meant.
+		expect(sorted([], [mean], [mean])).toEqual([kept, [[mean], undefined]]);
+		expect(sorted([mean], [`${mean}.Of`], [mean])).toEqual([kept, [[`${mean}.Of`], undefined]]);
+		expect(sorted([], [], [mean])[0]).toEqual({ ...kept, SumUp: "change" });
+		expect(sorted([mean], [mean], [mean, weekly])[0]).toEqual({ ...kept, SumUp: "change" });
+	});
 	test("a procedure moved by hand is edited where it is now", () => {
 		const p = setText(built(), "n4", "Mark it");
 		const run = runOf(p, [specUnits()[0]!]);
@@ -254,6 +276,55 @@ describe("drift", () => {
 		expect(found).toMatchObject([{ kind: "missing-call", node: "n2" }]);
 		const off = { ...built(), nodes: built().nodes.filter((n) => n.id !== "n2") };
 		expect(driftOf(off, readings(main))).toEqual([]);
+	});
+	test("the code that a step or a decision is linked to is missed where the code calls something else, and found by any name that means it", () => {
+		const unit = (name: string, nodes: string[], calls: string[] = []) => ({ name, script: "src/Snow/Melt.ssl", nodes, calls, hash: "x" });
+		const steps = [
+			{ id: "s1", kind: "step", text: "Add up the rain", ref: "Rain.Days.DaySum" },
+			{ id: "s2", kind: "decision", text: "Above the mark?", ref: "Rain.Levels.IsAbove" },
+			{ id: "s3", kind: "step", text: "Read the gauge", ref: "Rain.Days.Gauge.Read" },
+			// This one is linked to the procedure that carries it, which calls itself nowhere.
+			{ id: "s4", kind: "step", text: "Write the melt", ref: "Snow.Melt.Report" },
+			{ id: "s5", kind: "step", text: "Read the depth", ref: "Depth.Mean" },
+		];
+		const differs = (units: unknown[], ...targets: [string, string][]) => {
+			const p = { version: 1, title: "The melt of a day", groups: [], edges: [], nodes: [{ id: "s0", kind: "start", text: "A day" }, ...steps], built: { at: "", planHash: "", nodes: {}, units } } as unknown as Plan;
+			const reading: Reading = { name: "Snow.Melt", procedures: ["Report", "Sum"].map((name, i) => ({ name, line: 1 + 9 * i })), edges: targets.map(([from, target]) => ({ from, target, resolved: true })) };
+			return driftOf(p, new Map([["src/Snow/Melt.ssl", reading]])).map((d) => [d.kind, d.node, d.message]);
+		};
+		const all = unit("Report", ["s0", "s1", "s2", "s3", "s4"]);
+		const missed = (id: string, ref: string) => ["missing-call", id, `The chart says Report calls ${ref}; the code does not.`];
+		expect(differs([all])).toEqual([missed("s1", "Rain.Days.DaySum"), missed("s2", "Rain.Levels.IsAbove"), missed("s3", "Rain.Days.Gauge.Read")]);
+		// A procedure of the script that is linked, a name without its category, and a method on its object.
+		expect(differs([all], ["Report", "Rain.Days.DaySum.Of"], ["Report", "levels.isabove"], ["Report", "oGauge:Read"])).toEqual([]);
+		expect(differs([unit("Report", ["s5"])], ["Report", "Snow.Depth.Mean"])).toEqual([]);
+		// One of the same last part in another script is another one.
+		expect(differs([all], ["Report", "Rain.Days.DaySum.Of"], ["Report", "Snow.Levels.IsAbove"], ["Report", "oGauge:Read"])).toEqual([missed("s2", "Rain.Levels.IsAbove")]);
+		// Of two procedures that carry a step, one that calls its code is enough. What the plan doc says of the other stays as it was.
+		const two = [unit("Report", ["s0", "s1", "s4"], ["Sum"]), unit("Sum", ["s1"])];
+		expect(differs(two, ["Report", "Sum"], ["Sum", "Rain.Days.DaySum.Of"])).toEqual([]);
+		expect(differs(two, ["Sum", "Rain.Days.DaySum.Of"])).toEqual([["missing-call", "s0", "The chart says Report calls Sum; the code does not."]]);
+	});
+	test("a step's code is its own procedure or its script, also where that has moved, and not one of the same name elsewhere", () => {
+		/** What is said of a chart with one step, linked to `ref` and carried by Report, when Report calls these. */
+		const said = (ref: string, targets: string[], { calls = [], procedures = ["Report", "Of"], moved = {} }: { calls?: string[]; procedures?: string[]; moved?: Record<string, string> } = {}) => {
+			const p = { version: 1, title: "The melt of a day", groups: [], edges: [], nodes: [{ id: "s1", kind: "step", text: "Add up the melt", ref }], built: { nodes: {}, units: [{ name: "Report", script: "src/Snow/Melt.ssl", nodes: ["s1"], calls }] } } as unknown as Plan;
+			const reading: Reading = { name: "Melt", procedures: procedures.map((name, i) => ({ name, line: 1 + 9 * i })), edges: targets.map((target) => ({ from: "Report", target, resolved: true })) };
+			return driftOf(p, new Map([[moved.Report ?? "src/Snow/Melt.ssl", reading]]), moved).map((d) => d.message);
+		};
+		const missed = (ref: string) => `The chart says Report calls ${ref}; the code does not.`;
+		// The server gives `DoProc("Of")` by that name alone. It is the script's own, where the script has one.
+		for (const target of ["Of", "oF"]) expect(said("Rain.Days.DaySum.Of", [target])).toEqual([missed("Rain.Days.DaySum.Of")]);
+		expect(said("Snow.Melt.Of", ["oF"])).toEqual([]);
+		expect(said("Rain.Days.DaySum.Of", ["Of"], { procedures: ["Report"] })).toEqual([]);
+		// The script that Report stands in, under the name it had and the one it has.
+		expect([said("Snow.Melt", []), said("Snow.Melt.Report", []), said("Rain.Melt", [])]).toEqual([[], [], [missed("Rain.Melt")]]);
+		const moved = { Report: "src/Snow/Course.ssl" };
+		const gone = "Report is now in src/Snow/Course.ssl; the chart recorded src/Snow/Melt.ssl.";
+		expect([said("Snow.Melt.Report", [], { moved }), said("Snow.Course.Report", [], { moved }), said("Snow.Depth.Report", [], { moved })]).toEqual([[gone], [gone], [gone, missed("Snow.Depth.Report")]]);
+		// What the plan doc says is called: once, however it is written there, and also by a procedure of it or on an object.
+		expect(said("Rain.Days.DaySum.Of", [], { calls: ["DaySum.Of", "Mean"] })).toEqual([missed("Rain.Days.DaySum.Of"), missed("Mean")]);
+		expect(said("Snow.Melt", ["Rain.Days.DaySum.Of", "oGauge:Read"], { calls: ["Rain.Days.DaySum", "Read"] })).toEqual([]);
 	});
 	test("a call the chart does not show is a note, and only for what resolves", () => {
 		const main = reading({ edges: [...reading().edges, { from: "Release", target: "Audit", resolved: true }, { from: "Release", target: "Typo", resolved: false }] });

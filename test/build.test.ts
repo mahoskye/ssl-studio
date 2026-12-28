@@ -175,6 +175,16 @@ describe("what must show as a call", () => {
 		expect(requiredCalls({ name: "x", calls: [{ proc: "Mark" }] as any }, plan(), units())).toEqual([]);
 		expect(requiredCalls({ name: "x" }, plan(), units())).toEqual([]);
 	});
+
+	test("the code behind a step or a decision, and a call to a procedure of the script that is meant is one", () => {
+		const nodes = [{ id: "n1", kind: "start", text: "A day", ref: "Rain.Days.Start" }, { id: "n2", kind: "step", text: "Add up the rain", ref: "Rain.Days.DaySum" }, { id: "n3", kind: "decision", text: "Above the mark?", ref: "Rain.Levels.IsAbove" }];
+		const linked = { ...plan(), nodes } as Plan;
+		const mustCall = requiredCalls({ name: "Report", calls: ["Len", "Rain.Days.Start", "Rain.Days.DaySum", "Rain.Levels.IsAbove"] }, linked, []);
+		expect(mustCall).toEqual(["Rain.Days.DaySum", "Rain.Levels.IsAbove"]);
+		const calls = (...targets: string[]) => judgeUnit(judged({ mustCall, edges: targets.map((target) => ({ from: "Release", target, resolved: true })) }));
+		expect(calls("Rain.Days.DaySum.Of", "Rain.Levels.IsAbove")).toEqual([]);
+		expect(calls("Rain.Days.DayList", "Rain.Levels.IsAbove")).toEqual(["The plan doc says it calls Rain.Days.DaySum, and it does not."]);
+	});
 });
 
 describe("the script a run proposes", () => {

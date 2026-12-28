@@ -177,6 +177,7 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | 2026-12-27 | Old tickets | One older than the oldest in the project, or a word without a number, is not (`REQ-14`). |
 | 2026-12-28 | Opened table | The first cell is chosen, so a paste or an arrow has a place (`REQ-04`). |
 | 2026-12-28 | Short settings list | One value for a district beside the general one is no duplicate (`REQ-14`). |
+| 2026-12-28 | Beside the cells | A press there, or a tap, chooses no cell, and the table keeps the keyboard (`REQ-04`). |
 
 ---
 

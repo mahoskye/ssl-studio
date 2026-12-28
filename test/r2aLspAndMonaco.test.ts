@@ -1197,6 +1197,57 @@ describe("The code editor's everyday editing: completion ranges, format on save,
 		}
 	});
 
+	test("a rename asked for on a class's own name is one of its file, in a region too, and nowhere else on the page", async () => {
+		const { registerProviders, session: shared } = await import("../src/view/lsp/session");
+		const { monaco } = await import("../src/view/editor/monaco");
+		let provider: any;
+		const languages = monaco.languages as any;
+		const registered = languages.registerRenameProvider;
+		languages.registerRenameProvider = (_language: string, given: any) => ((provider = given), { dispose() {} });
+		registerProviders(() => {});
+		languages.registerRenameProvider = registered;
+		const { request, ensureModel, scratchTree, onClassRename } = shared;
+		const server = formatter(pinnedServer()!);
+		const asked: string[] = [];
+		shared.onClassRename = (path) => void asked.push(path);
+		shared.ensureModel = async () => null as any;
+		let count = 0;
+		shared.scratchTree = async (text) => {
+			const uri = `file:///ws/.ssl-studio/tree-${++count}.ssl`;
+			await server.open(uri, text);
+			return (await server.ask("ssl/syntaxTree", { textDocument: { uri } })).nodes;
+		};
+		/** The places on the page, a line and a column, where asking for a new name asks for the file's. */
+		const places = async (text: string) => {
+			const sheet = makeFakeModel(text, "file:///ws/PillowSheet.ssl");
+			(shared as any).request = (method: string, { position }: any) => server.at(method, text, position);
+			const found: string[] = [];
+			const lines = text.split("\n");
+			for (const [index, line] of lines.entries()) {
+				for (const column of new Set([1, 2, line.indexOf(" ") + 3, line.length, line.length + 1])) {
+					asked.length = 0;
+					const answer = await provider.resolveRenameLocation(sheet, { lineNumber: index + 1, column });
+					if (asked.length) found.push(`${index + 1}:${column}`);
+					expect(asked).toEqual(answer.rejectReason?.includes("by the name of its file") ? [sheet.uri.fsPath] : []);
+				}
+			}
+			sheet.dispose();
+			return found;
+		};
+		try {
+			expect(await places("/* A sheet;\n:CLASS PillowSheet;\n:DECLARE sName;\n")).toEqual(["2:1", "2:2", "2:9", "2:19"]);
+			expect(await places("/* region Head;\n/* A sheet;\n\t:CLASS PillowSheet;\n/* endregion;\n:DECLARE sName;\n")).toEqual(["3:2", "3:10", "3:20"]);
+			// In a region of a region, below one that has none.
+			expect(await places("/* region Head;\n/* A sheet;\n/* endregion;\n/* region A;\n/* region B;\n:CLASS PillowSheet;\n/* endregion;\n/* endregion;\n:DECLARE sName;\n")).toEqual(["6:1", "6:2", "6:9", "6:19"]);
+			// A region with none in it, and a script that is no class.
+			expect(await places("/* region Rows;\n:DECLARE nRows;\n/* endregion;\n:RETURN nRows;\n")).toEqual([]);
+		} finally {
+			(shared as any).request = request;
+			Object.assign(shared, { ensureModel, scratchTree, onClassRename });
+			server.stop();
+		}
+	});
+
 	test("a script not yet saved is the server's to read; a model that is no document of the user's is not", async () => {
 		const sess = new LspSession();
 		const sent: { method: string; params: any }[] = [];

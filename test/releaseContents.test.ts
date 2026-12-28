@@ -234,7 +234,7 @@ describe("[REQ-21] what a release calls and does not hold", () => {
 			call("src/A.ssl", "src/b.ssl"),
 			call("src/Other.ssl", "src/Far.ssl"),
 			call("src/A.ssl", null, "Reagents.Gone"),
-		]);
+		], ["src/A.ssl", "src/B.ssl", "src/Shared.ssl", "src/Other.ssl", "src/Far.ssl"], "src");
 		expect(found).toEqual({
 			unchanged: [{ name: "src/Shared.ssl", by: ["src/A.ssl", "src/B.ssl"] }],
 			missing: [{ name: "Reagents.Gone", by: ["src/A.ssl"] }],
@@ -244,8 +244,8 @@ describe("[REQ-21] what a release calls and does not hold", () => {
 	test("a script the release takes out does not count as held", () => {
 		const removed = releaseContents([ticket("RGT-1", [commit("M src/A.ssl", "D src/Old.ssl")])], ["src/A.ssl"], FOLDERS).scripts;
 		expect(removed.map((one) => one.ref)).toContain("src/Old.ssl");
-		expect(calledOutside(removed, [call("src/A.ssl", null, "Old")]).missing).toEqual([{ name: "Old", by: ["src/A.ssl"] }]);
-		expect(calledOutside(removed, [call("src/Old.ssl", "src/Far.ssl")]).unchanged).toEqual([]);
+		expect(calledOutside(removed, [call("src/A.ssl", null, "Old")], ["src/A.ssl"], "src").missing).toEqual([{ name: "Old", by: ["src/A.ssl"] }]);
+		expect(calledOutside(removed, [call("src/Old.ssl", "src/Far.ssl")], ["src/A.ssl"], "src").unchanged).toEqual([]);
 	});
 
 	test("a call to a script that is gone from a category that is here leads nowhere; of a category of which nothing is here nothing is said", () => {

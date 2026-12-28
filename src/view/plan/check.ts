@@ -4,6 +4,7 @@
 // check waits rather than reporting everything as missing. Once built, the drift
 // between chart and code is reported the same way, and re-read as scripts change.
 import { createEffect, createRoot, runWithOwner, untrack } from "solid-js";
+import { CODE_FILE } from "../../shared/callPath";
 import { jsonProblem } from "../../shared/jsonCheck";
 import { baseName } from "../../shared/paths";
 import { backend } from "../backend";
@@ -14,7 +15,7 @@ import { bumpPlanDocVersion, canonical, documents, planDocVersion, state, worksp
 import { checkPlanDocs, checkPlanRefs, planTargetsOf, refMatchesWorkspace, type PlanDocCheckOptions, type WorkspaceSymbolHit } from "./assist";
 import { builtOf, driftFindings } from "./built";
 import { clearDrift, driftFor, readDrift } from "./drift";
-import { checkPlan, findingLine, parsePlan, type Plan } from "./model";
+import { checkPlan, codeOf, findingLine, parsePlan, type Plan } from "./model";
 
 export { checkPlanDocs, checkPlanRefs, planTargetsOf, refMatchesWorkspace, type PlanDocCheckOptions, type WorkspaceSymbolHit };
 
@@ -37,21 +38,15 @@ async function knownRefs(
 	wsKey = workspaceKey(),
 	wsEpoch = workspaceResetEpoch(),
 ): Promise<Set<string> | null> {
-	const refs = [
-		...new Set(
-			plan.nodes
-				.filter((n) => (n.kind === "call" || n.kind === "step" || n.kind === "decision") && typeof n.ref === "string" && n.ref.trim())
-				.map((n) => n.ref!.trim()),
-		),
-	];
+	const refs = [...new Set(plan.nodes.map(codeOf).filter(Boolean))];
 	if (!refs.length) return new Set<string>();
 	const known = new Set<string>();
 	try {
 		for (const ref of refs) {
 			if (state.workspace?.root !== root || workspaceKey() !== wsKey || workspaceResetEpoch() !== wsEpoch) return null;
 			const queryName =
-				ref.includes("/") || ref.includes("\\") || /\.(ssl|srvscr|ds)$/i.test(ref)
-					? baseName(ref).replace(/\.(ssl|srvscr|ds)$/i, "")
+				ref.includes("/") || ref.includes("\\") || CODE_FILE.test(ref)
+					? baseName(ref).replace(CODE_FILE, "")
 					: (ref.split(".").filter(Boolean).at(-1) ?? "");
 			if (!queryName) continue;
 			const found = await session.workspaceSymbols(queryName);

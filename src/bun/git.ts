@@ -2148,9 +2148,9 @@ export class Git {
 		}
 	}
 
-	private failed(step: "fetch" | "pull" | "push", ran: Ran): GitRemoteResult {
+	private failed(step: "fetch" | "pull" | "push", ran: Ran, locked = false): GitRemoteResult {
 		const said = [text(ran.out), ran.err].map((part) => part.trim()).filter(Boolean).join("\n");
-		return { ok: false, message: remoteTrouble(step, ran.err.trim() || said), said: withoutSecrets(said) };
+		return { ok: false, message: remoteTrouble(step, ran.err.trim() || said, locked), said: withoutSecrets(said) };
 	}
 
 	/** What this machine has of the remotes' branches, and the tags. Null where git does not say. */
@@ -2220,7 +2220,7 @@ export class Git {
 				const here = await this.missing(upstream, "HEAD");
 				return { ok: false, stop: "diverged", message: `${from} has ${commits(waiting)} you don't have, and you have ${commits(here)} it doesn't have.`, said };
 			}
-			return this.failed("pull", ran);
+			return this.failed("pull", ran, options.locked);
 		});
 	}
 

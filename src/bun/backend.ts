@@ -8,6 +8,7 @@ import type { BackendApi, BackendEvents, GitActionResult, HistoryStats, Info, Ke
 import { linkFile, linkWritten, ownLinkEdits, withLinkFiles } from "../shared/docLinks";
 import { htmlToMarkdown, openTags } from "../shared/htmlToMarkdown";
 import { isWorkspaceFilePath, sameWorkspaceId } from "../shared/workspaceFile";
+import { lockedSwitchTrouble } from "../shared/gitRemote";
 import { hasControlChars, hasDotGitSegment, hasScratchSegment, isInside } from "../shared/paths";
 import { redactSecrets } from "../shared/redact";
 import { renameReplacing } from "./atomic";
@@ -643,7 +644,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		try {
 			const res = await step(git, () => (locked ? assertRepoOpenSync(ws, folder) : assertRepoMutableSync(ws, git, folder, what)));
 			if (res.ok || res.conflict) emitPeerGitChanged(ws, { repoRoot: folder.path, diskChanged: true });
-			return res;
+			return locked && !res.ok ? { ...res, message: lockedSwitchTrouble(res.message) } : res;
 		} catch (e: any) {
 			if (e instanceof GitMutationGuardError) return { ok: false, message: e.message } as GitActionResult & Partial<R>;
 			throw e;
