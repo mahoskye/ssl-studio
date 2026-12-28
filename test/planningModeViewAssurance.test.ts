@@ -1014,23 +1014,29 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 	});
 
 	test("[REQ-13] accepting a build records what its code calls, so that those calls are no difference", async () => {
-		const { scriptCalls, scratchCalls } = session as any;
+		const { scriptCalls, scratchCalls, scratchTree } = session as any;
 		const call = (target: string, script?: string, procedure?: string) => ({ from: "ValidateFields", target, resolved: Boolean(script), ...(script ? { to: { script: `/ws/${script}`, procedure } } : {}) });
 		const later = globalThis.setTimeout;
 		const inScript = [call("Lots.Lot.IsOpen", "src/Lots/Lot.ssl", "IsOpen"), call("Lots.Lot.Gone"), call("oGauge:Read", "src/Rain/Gauge.ssl", "Read"), call("Mean", "src/NewTarget.ssl", "Mean"), call("Days.Of", "Days.ssl", "Of")];
 		let edges = inScript;
-		const reading = () => ({ name: "NewTarget", procedures: [{ name: "ValidateFields", line: 1 }], edges });
-		/** What the server says of the script: it knows it once it is written. */
-		let answer: () => Promise<unknown> | unknown = reading;
+		const isWritten = () => diskFiles.has("/ws/src/NewTarget.ssl");
+		/** What the server says of a text that is meant for the script. Without one it does not say where the calls go. */
+		const plain = () => [{ from: "ValidateFields", target: "Lots.Lot.IsOpen", resolved: true }];
+		let answer: (text: string) => Promise<unknown> | unknown = () => edges;
+		/** Each text that was asked about, and whether the script had been written by then. */
+		let asked: { text: string; written: boolean }[] = [];
 		Object.assign(session, {
-			scriptCalls: async (uri: string) => (uri === "file:///ws/src/NewTarget.ssl" && diskFiles.has("/ws/src/NewTarget.ssl") ? answer() : null),
-			// Text in no file: of its calls the server does not say where they go.
-			scratchCalls: async () => [{ from: "ValidateFields", target: "Lots.Lot.IsOpen", resolved: true }],
+			scriptCalls: async (uri: string) => (uri === "file:///ws/src/NewTarget.ssl" && isWritten() ? { name: "NewTarget", procedures: [{ name: "ValidateFields", line: 1 }], edges } : null),
+			scratchCalls: async (text: string, file?: string) => {
+				asked.push({ text, written: isWritten() });
+				return file === "/ws/src/NewTarget.ssl" ? answer(text) : plain();
+			},
 		});
 		/** What is recorded for the procedure when its build is accepted, and the plan with it. */
-		const accept = async () => {
+		const accept = async (edited = (text: string) => text) => {
 			const { planPath, planObj } = setupPlanWorkspace({ readOnly: false, built: true });
 			diskFiles.delete("/ws/src/NewTarget.ssl");
+			asked = [];
 			updateAssist(planPath, {
 				run: {
 					planHash: planHash(planObj), prints: nodePrints(planObj), model: "ollama/qwen3", started: "2026-12-05T00:00:00Z", status: "done", tokens: 1, cost: 0, budget: { tokens: 400000 },
@@ -1041,8 +1047,10 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 			flush();
 			await reviewBuild(planPath);
 			flush();
-			await review()!.onAccept(review()!.proposed);
+			await review()!.onAccept(edited(review()!.proposed));
 			flush();
+			// While it is accepted no other file can be opened: once the script is there, nothing is waited for.
+			expect(asked.filter((each) => each.written)).toEqual([]);
 			const plan = JSON.parse(documents.get(planPath)!.model.getValue());
 			return { also: plan.built.units.find((u: any) => u.name === "ValidateFields").also, told: async () => (await readDrift(monaco.Uri.file(planPath).toString(), plan)).filter((d: any) => d.unit === "ValidateFields").map((d: any) => d.message) };
 		};
@@ -1053,33 +1061,44 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 			expect(await told()).toEqual([]);
 			edges = [...inScript, call("oPillow:Read", "src/Snow/Pillow.ssl", "Read")];
 			expect(await told()).toEqual(["ValidateFields also calls oPillow:Read, which the chart does not show."]);
-			// The last call was taken out in the review, where the proposed text has it still.
-			edges = [];
-			expect((await accept()).also).toBeUndefined();
-			// A server that does not know the script yet, or has not read it, leaves the calls of the proposed text.
-			for (const said of [null, { ...reading(), procedures: [] }]) {
-				answer = () => said;
-				expect((await accept()).also).toEqual(["Lots.Lot.IsOpen"]);
-			}
-			// So does one that never answers. Its four seconds are short ones here.
-			answer = () => new Promise(() => {});
-			globalThis.setTimeout = ((run: () => void, ms = 0, ...more: unknown[]) => later(run, ms / 100, ...more)) as typeof setTimeout;
-			expect((await accept()).also).toEqual(["Lots.Lot.IsOpen"]);
-			globalThis.setTimeout = later;
-			// Where another project is opened meanwhile, nothing is recorded, and that one is told nothing.
 			edges = inScript;
-			answer = () => {
+			// Its own procedure by the whole name: the server looks for a file, which is not there yet.
+			(session as any).scratchTree = async () => ["ValidateFields", "Mean"].map((name, i) => ({ kind: "procedure", name, range: { start: { line: i * 4 }, end: { line: i * 4 + 2 } } }));
+			answer = () => [call("SRC.newtarget.mean")];
+			expect((await accept()).also).toEqual(["src.NewTarget.Mean"]);
+			// Another script's `Mean`, and the script itself, are not.
+			answer = () => [call("Other.NewTarget.Mean"), call("src.NewTarget")];
+			expect((await accept()).also).toBeUndefined();
+			(session as any).scratchTree = scratchTree;
+			// The last call was taken out in the review, where the proposed text has it still.
+			const taken = (text: string) => `${text}/* Checked by hand;\n`;
+			answer = (text) => (text.includes("by hand") ? [] : edges);
+			expect((await accept(taken)).also).toBeUndefined();
+			expect((await accept()).also).toHaveLength(4);
+			// A server that fails, or never answers, leaves the calls of the proposed text. Its four seconds are short ones here.
+			globalThis.setTimeout = ((run: () => void, ms = 0, ...more: unknown[]) => later(run, ms / 100, ...more)) as typeof setTimeout;
+			const silent = () => new Promise(() => {});
+			for (const fails of [silent, () => Promise.reject(new Error("gone"))]) {
+				answer = fails;
+				expect((await accept()).also).toEqual(["Lots.Lot.IsOpen"]);
+				answer = (text) => (text.includes("by hand") ? fails() : edges);
+				expect((await accept(taken)).also).toHaveLength(4);
+			}
+			globalThis.setTimeout = later;
+			// Where another project is opened meanwhile, nothing is written or recorded, and that one is told nothing.
+			answer = (text) => {
+				if (!text.includes("by hand")) return edges;
 				setState((s) => {
 					s.workspace = { root: "/other", name: "Other", folders: [{ path: "/other", name: "Other", primary: true, readOnly: false }] };
 					s.messages = [];
 				});
 				flush();
-				return reading();
+				return edges;
 			};
-			expect([(await accept()).also, snapshot(state).messages]).toEqual([undefined, []]);
+			expect([(await accept(taken)).also, isWritten(), snapshot(state).messages]).toEqual([undefined, false, []]);
 		} finally {
 			globalThis.setTimeout = later;
-			Object.assign(session, { scriptCalls, scratchCalls });
+			Object.assign(session, { scriptCalls, scratchCalls, scratchTree });
 			closeReview();
 			flush();
 		}

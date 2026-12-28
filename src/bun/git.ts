@@ -1774,7 +1774,7 @@ export class Git {
 		const ran = await this.run(["merge", ...(how && onward ? [how === "commit" ? "--no-ff" : "--ff"] : []), "--no-edit", "-m", words, taken ? ref : clean], { guard, timeoutMs: this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs });
 		if (ran.code === 0) {
 			const moved = onward && (await this.run(["rev-parse", "HEAD"])).out.toString() === (await this.run(["rev-parse", ref])).out.toString();
-			const met = this.putBackSaid(ran);
+			const met = await this.putBackSaid();
 			if (met) return { ok: false, conflict: true, message: `Merged ${clean} into ${here}. ${met}` };
 			return { ok: true, message: moved ? `${here} was moved on to ${clean}: ${commits(waiting)}, and no merge commit.` : `Merged ${clean} into ${here}${waiting ? `: ${commits(waiting)}` : ""}.` };
 		}
@@ -2192,9 +2192,12 @@ export class Git {
 		}
 	}
 
-	/** Of changes that git put aside before a step and back after it (its autostash): that they met others. "" where they did not. */
-	private putBackSaid(ran: Ran): string {
-		return /^Applying autostash resulted in conflicts/im.test(`${text(ran.out)}\n${ran.err}`) ? "What was not committed here met other changes: settle those. All of it is kept as a stash, too." : "";
+	/**
+	 * Of changes that git put aside before a step and back after it (its autostash): that they met others. "" where they did
+	 * not. Told by the files in conflict, as the step itself is done: each git has other words for it.
+	 */
+	private async putBackSaid(): Promise<string> {
+		return (await this.pathsSaid(["diff", "--name-only", "--diff-filter=U", "-z"])).length ? "What was not committed here met other changes: settle those. All of it is kept as a stash, too." : "";
 	}
 
 	private failed(step: "fetch" | "pull" | "push", ran: Ran, locked = false, fresh = false): GitRemoteResult {
@@ -2263,7 +2266,7 @@ export class Git {
 			const [rebase, merge] = [this.rebasing(), this.merging()];
 			const ran = await this.run(["pull", "--no-edit", ...(options.locked ? ["--ff-only"] : options.merge ? ["--no-rebase"] : []), ".", upstream], { guard, timeoutMs: this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs });
 			const said = withoutSecrets(`${text(ran.out)}\n${ran.err}`.trim());
-			const met = this.putBackSaid(ran);
+			const met = ran.code === 0 && (await this.putBackSaid());
 			if (ran.code === 0) return met ? { ok: false, stop: "conflict", message: `Pulled ${commits(waiting)} from ${from}. ${met}`, said } : { ok: true, message: `Pulled ${commits(waiting)} from ${from}.`, said: text(ran.out).trim() };
 			if (/^CONFLICT /m.test(said)) {
 				const next = /rebase --continue/.test(said) ? "stage them, then run git rebase --continue in the terminal" : "stage them and commit";

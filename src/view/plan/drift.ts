@@ -12,6 +12,7 @@ import { baseName, hasControlChars, hasDotGitSegment, isInside, relativeTo, reso
 import { manualPlanDrift, planTargetsOf, stageRegionDrift } from "./assist";
 import { lastPart, procedureBodySpan, scriptEntrySpan } from "./build";
 import { builtOf, driftOf, type BuiltUnit, type Drift, type Reading } from "./built";
+import type { Edge } from "./build";
 import type { Plan } from "./model";
 
 export { manualPlanDrift, stageRegionDrift };
@@ -132,9 +133,11 @@ export async function readingOf(script: string, root = untrack(() => state.works
 	const uri = scriptUri(script, root);
 	if (!uri) return null;
 	const calls = await session.scriptCalls(uri).catch(() => null);
-	// By their paths in the project: the plan keeps the names that are made of them, and the folder is another one elsewhere.
-	return calls && { ...calls, edges: calls.edges.map((e) => (e.to ? { ...e, to: { ...e.to, script: relativeTo(root, e.to.script) } } : e)) };
+	return calls && { ...calls, edges: placedIn(root, calls.edges) };
 }
+
+/** Where calls go, by the paths in the project: the plan keeps the names that are made of them, and the folder is another one elsewhere. */
+export const placedIn = (root: string, edges: Edge[]): Edge[] => edges.map((e) => (e.to ? { ...e, to: { ...e.to, script: relativeTo(root, e.to.script) } } : e));
 
 /** A script, also as it is handed out: `DaySum.ssl.txt`. */
 const SSL_FILE = /\.(ssl|srvscr)(\.txt)?$/i;

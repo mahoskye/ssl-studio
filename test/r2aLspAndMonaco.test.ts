@@ -1671,7 +1671,10 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 		}
 	});
 
-	/** What `scriptCalls` says of the first of these files, by the real server over a project that has them all. */
+	/**
+	 * What `scriptCalls` says of the first of these files, by the real server over a project that has them all. `meant`: what
+	 * `scratchCalls` says of the same text for that file, and `absent` for one that is not there.
+	 */
 	const callsOfFirst = async (texts: Record<string, string>) => {
 		const { session: shared } = await import("../src/view/lsp/session");
 		const root = mkdtempSync(join(tmpdir(), "ssl-calls-"));
@@ -1680,24 +1683,26 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 			writeFileSync(join(root, name), text);
 		}
 		const own = formatter(pinned!, {}, pathToFileURL(root).href);
-		const { ready, client } = shared as any;
+		const { ready, client, scratchFolder } = shared as any;
 		try {
 			while ((await own.ask("ssl/callGraph", {})).indexing) await Bun.sleep(10);
-			Object.assign(shared, { ready: async () => {}, client: { request: own.ask } });
+			Object.assign(shared, { ready: async () => {}, client: { request: own.ask, notify: own.tell }, scratchFolder: () => root });
 			const [first, text] = Object.entries(texts)[0]!;
 			const uri = pathToFileURL(join(root, first)).href;
 			await own.open(uri, text);
 			const { procedures, edges } = (await shared.scriptCalls(uri))!;
-			return { procedures, edges, places: edges.map((e) => [`${e.from}: ${e.target}`, [e.resolved, ...(e.to ? [e.to.script.split("/").slice(-2).join("/"), ...("procedure" in e.to ? [e.to.procedure] : [])] : [])]] as const) };
+			const callsFor = async (file: string) => (await shared.scratchCalls(text, join(root, file))).map(({ line, ...edge }) => edge);
+			const [meant, absent] = [await callsFor(first), await callsFor("Later/Melt.ssl")];
+			return { procedures, edges, meant, absent, places: edges.map((e) => [`${e.from}: ${e.target}`, [e.resolved, ...(e.to ? [e.to.script.split("/").slice(-2).join("/"), ...("procedure" in e.to ? [e.to.procedure] : [])] : [])]] as const) };
 		} finally {
-			Object.assign(shared, { ready, client });
+			Object.assign(shared, { ready, client, scratchFolder });
 			own.stop();
 			rmSync(root, { recursive: true, force: true });
 		}
 	};
 	const readIt = ":PROCEDURE Read;\n	:RETURN 1;\n:ENDPROC;\n";
 	test("each call of a script has the file that it goes to, and the procedure there, whatever the code writes", async () => {
-		const { procedures, places } = await callsOfFirst({
+		const { procedures, places, edges, meant, absent } = await callsOfFirst({
 			"Snow/Melt.ssl": [
 				":PROCEDURE Report;",
 				"	:DECLARE oGauge, nSum;",
@@ -1729,6 +1734,9 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 			"Report: Höhe.Pillow.Late": [false],
 			"Of: Snow.DayList": [true, "Snow/DayList.ds"],
 		});
+		// A text that is in no file yet has the same calls, by the same places: also where a call stays in the script itself.
+		expect(meant).toEqual(edges);
+		expect(absent).toEqual(edges.map((e) => (e.to?.script.endsWith("Snow/Melt.ssl") ? { ...e, to: { ...e.to, script: e.to.script.replace("Snow/Melt.ssl", "Later/Melt.ssl") } } : e)));
 	});
 	test("of a data source and a class that two categories have, a call names the one that the code writes", async () => {
 		const { callsIn } = await import("../src/view/plan/assist");
