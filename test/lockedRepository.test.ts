@@ -449,3 +449,69 @@ test("[REQ-21] what git answers is said, and what it brought is shown, also when
 		expect([res.ok ? mentioned : messages.at(-1)?.text, textOf(path), repoStatusFor("/ours")?.behind]).toEqual([res.message, ":RETURN 2;\n", 0]);
 	}
 });
+
+// So were a commit, a stash and a tag that was sent: the commit was there, its words still stood in the box, the files
+// still in the list, and nobody was told.
+const cameMeanwhile = () => {
+	setState((s) => void (s.workspace = { ...s.workspace!, folders: [...s.workspace!.folders!, { path: "/more", name: "more", primary: false, readOnly: false }] } as any));
+	flush();
+};
+/** Git takes a while over `slow`, and says `res` once `over()` is called. */
+const slowly = (slow: string, res: () => unknown) => {
+	const inner = first.answers;
+	let answer: (() => void) | undefined;
+	first.answers = (method, args) => (method === slow && args[0] !== "list" ? new Promise((then) => (answer = () => then(new Promise((done) => done(res()))))) : inner(method, args));
+	return { asked: () => until(() => Boolean(answer)), over: () => answer!() };
+};
+const lastSaid = () => (({ messages, mentioned }) => ({ notice: messages.at(-1)?.text, mentioned }))(snapshot(state));
+
+test("[REQ-21] a commit that is under way when a folder comes to the project is told of, its files leave the list, and its words the box", async () => {
+	const staged = { path: "/ours/Depth.ssl", staged: "modified", unstaged: null };
+	// One repository has the panel to itself; of two, each has a box of its own.
+	for (const beside of [[], [repo("wells", false)]]) {
+		await open(repo("ours", false, { files: [staged] }), ...beside);
+		dispose();
+		createRoot((end) => ((dispose = end), GitPanel()));
+		const panel = gitPanelStateForTest();
+		panel.seedForTest({ "/ours": "WL-7 Second gauge" }, [], null);
+		flush();
+		const git = slowly("gitCommit", () => "WL-7 Second gauge (bbbbbbb)");
+		if (beside.length) drawn(GitPanel, (page) => all(all(page, isA("section", "ours repository")), isA("textarea")), ([box]) => box.props.onKeyDown({ key: "Enter", ctrlKey: true, preventDefault() {} }));
+		else void panel.mounted()!.make();
+		await git.asked();
+		cameMeanwhile();
+		repos = [repo("ours", false, { ahead: 1 }), ...beside];
+		git.over();
+		await until(() => !repoStatusFor("/ours")!.files.length);
+		await allAnswered();
+		flush();
+		expect([lastSaid().mentioned, panel.drafts()["/ours"] ?? ""]).toEqual(["Committed: WL-7 Second gauge (bbbbbbb)", ""]);
+	}
+});
+
+test("[REQ-21] a commit that git refuses says why, a stash and a tag what became of them, also when a folder came meanwhile", async () => {
+	const path = "/ours/Depth.ssl";
+	const changed = { path, staged: null, unstaged: "modified" };
+	const { commit: commitNow } = await import("../src/view/git");
+	const begin = async () => {
+		files.disk.set(path, { text: ":RETURN 1;\n", mtime: 1 });
+		await open(repo("ours", false, { files: [changed] }));
+	};
+	const inner = first.answers;
+	const during = async (slow: string, res: () => unknown, step: () => Promise<unknown>) => {
+		first.answers = inner;
+		await begin();
+		const git = slowly(slow, res);
+		const over = step();
+		await git.asked();
+		cameMeanwhile();
+		git.over();
+		await over;
+		flush();
+		return lastSaid();
+	};
+	expect((await during("gitCommit", () => Promise.reject(new Error("the hook wants a ticket")), () => commitNow("Second gauge", "/ours"))).notice).toBe("Not committed. git said: the hook wants a ticket");
+	dialogs.ask = () => "Second gauge";
+	expect((await during("gitStash", () => ({ ok: true, message: "Stashed “Second gauge”." }), () => gitStashFiles([path], "/ours"))).mentioned).toBe("Stashed “Second gauge”.");
+	expect((await during("gitPushTag", () => ({ ok: true, message: "wells-4.2.0 is on origin now." }), () => gitPushTagForRepo("/ours", "wells-4.2.0"))).notice).toBe("wells-4.2.0 is on origin now.");
+});

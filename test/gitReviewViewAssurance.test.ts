@@ -2219,6 +2219,11 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 			folders: [{ path: "/wsOther", name: "Other", primary: true }],
 		};
 		let releaseSizes: (() => void) | null = null;
+		/** Another project is opened in the place of this one, as from another browser tab: what the app does of it at once. */
+		const opensInstead = (ws: Workspace) => {
+			void handleRemoteWorkspaceChange(structuredClone(ws), "reset");
+			flush();
+		};
 
 		await withMockBackendWs(
 			async (method, args) => {
@@ -2244,6 +2249,9 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				}
 				if (method === "gitCommitFile") return { before: "a\n", after: "b\n" };
 				if (method === "read") return { text: "v1\n", encoding: "utf8", binary: false, size: 3, mtime: 100 };
+				// What a project that is opened asks for first.
+				if (method === "settings") return { settings: structuredClone(origStateSettings), effective: structuredClone(origStateSettings) };
+				if (/^(?:project|lspState|unsavedKept|recentFolders|docs|files)$/.test(method)) return method === "project" || method === "lspState" ? null : [];
 				if (method === "sizes") {
 					if (releaseSizes) {
 						await new Promise<void>((r) => {
@@ -2267,10 +2275,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				await refreshGit();
 				calls.length = 0;
 				quickPickHandler = async () => {
-					setState((s) => {
-						s.workspace = structuredClone(wsOther);
-					});
-					flush();
+					opensInstead(wsOther);
 					return "feat";
 				};
 				await gitSwitchBranchForRepo("/wsA");
@@ -2309,10 +2314,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				calls.length = 0;
 				quickPickHandler = async () => "push";
 				askHandler = async () => {
-					setState((s) => {
-						s.workspace = structuredClone(wsAC);
-					});
-					flush();
+					opensInstead(wsAC);
 					return "my wip";
 				};
 				await gitStashForRepo("/wsA");
@@ -2351,10 +2353,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				await openFile("/wsA/calc.ssl");
 				calls.length = 0;
 				quickPickHandler = async () => {
-					setState((s) => {
-						s.workspace = structuredClone(wsOther);
-					});
-					flush();
+					opensInstead(wsOther);
 					return "diff";
 				};
 				runCommand("git-blame-line");
@@ -2371,10 +2370,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				await refreshGit();
 				calls.length = 0;
 				chooseHandler = async (_p, opts) => {
-					setState((s) => {
-						s.workspace = structuredClone(wsAC);
-					});
-					flush();
+					opensInstead(wsAC);
 					return opts?.[0] ?? null;
 				};
 				await discard({ path: "/wsB/item.ssl", staged: null, unstaged: "modified" });
@@ -2405,7 +2401,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				]);
 				expect(calls.some((c) => c.startsWith("gitDiscard:"))).toBe(false);
 
-				// 7. reconcileOpenTabsForRepo: workspace switches during backend.sizes() -> does NOT remove open tabs!
+				// 7. reconcileOpenTabsForRepo: the project is opened anew during backend.sizes() -> does NOT remove its open tabs!
 				setState((s) => {
 					s.workspace = structuredClone(wsAB);
 				});
@@ -2416,12 +2412,11 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				releaseSizes = () => {};
 				const recPromise = reconcileOpenTabsForRepo("/wsA");
 				await rest(15);
-				setState((s) => {
-					s.workspace = structuredClone(wsOther);
-				});
-				flush();
 				const finish = releaseSizes;
 				releaseSizes = null;
+				// Opened anew, with the file open again: what was asked before is about files of then.
+				opensInstead(wsAB);
+				await openFile("/wsA/keep.ssl");
 				finish?.();
 				await recPromise;
 				expect(documents.has("/wsA/keep.ssl")).toBe(true);

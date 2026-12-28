@@ -2789,9 +2789,8 @@ async function gitBlameLineCommand() {
 	const root = state.workspace?.root;
 	const p = activePath();
 	if (!root || !p || !isInsideWorkspace(p)) return notify("Open a workspace file first.");
-	const { gitStatus, gitWorkspaceIdentity, repoForPath } = await import("./git");
-	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const { gitStatus, projectLeft, repoForPath } = await import("./git");
+	const isStale = projectLeft();
 	const line = activeLiveEditor()?.getPosition().lineNumber ?? activeEditor()?.getPosition()?.lineNumber ?? state.cursor.line ?? 1;
 	const isDirty = Boolean(state.dirty[canonical(p)]);
 	const blame = await backend.gitBlameLine(p, line).catch(() => null);
@@ -2924,9 +2923,9 @@ async function resolveGitCommandRepo(
 		notify("Open a folder first.");
 		return null;
 	}
-	const { gitRepos, gitWorkspaceIdentity, refreshGit, repoForPath } = await import("./git");
+	const { gitRepos, projectLeft, refreshGit, repoForPath } = await import("./git");
 	const { branchLabel } = await import("../shared/gitStatus");
-	const startId = gitWorkspaceIdentity();
+	const isStale = projectLeft();
 	let allRepos = gitRepos() ?? [];
 	const locked = (r: (typeof allRepos)[number]) => Boolean(r.readOnly || isPathReadOnly(r.root) || r.folderRoots?.some((fr) => isPathReadOnly(fr)));
 	const all = () => allRepos.filter((r) => r.status !== null);
@@ -2936,7 +2935,7 @@ async function resolveGitCommandRepo(
 	if (concern && !explicitRepoRoot && open().length && !meant().length) {
 		// Something may have been staged or put aside in a terminal a moment ago.
 		await refreshGit();
-		if (gitWorkspaceIdentity() !== startId) return null;
+		if (isStale()) return null;
 		allRepos = gitRepos() ?? [];
 		if (!meant().length) {
 			if (meant(all()).length) notify(`Cannot ${actionLabel.toLowerCase()} in a read-only workspace folder.`, "error");
@@ -2983,7 +2982,7 @@ async function resolveGitCommandRepo(
 				detail: locked(r) ? "Read-only folder" : r.root,
 			})),
 		});
-		if (!chosen || gitWorkspaceIdentity() !== startId) return null;
+		if (!chosen || isStale()) return null;
 		const hit = ordered.find((r) => canonical(r.root) === canonical(chosen));
 		return { root: chosen, name: hit?.name, readOnly: Boolean(hit && locked(hit)) };
 	}
@@ -3010,10 +3009,9 @@ async function resolveGitCommandRepo(
  * Returns false if the user cancels, if the workspace switches mid-dialog, or if saving a dirty file fails. What is
  * in a locked folder cannot be saved, so that is not offered: it stays in the editor as it is typed.
  */
-async function confirmDirtyFilesForGitAction(actionDescription: string, repoRoot?: string, expectedWsId?: string, only?: readonly string[]): Promise<boolean> {
-	const { gitWorkspaceIdentity, repoRootsFor } = await import("./git");
-	const startId = expectedWsId ?? gitWorkspaceIdentity();
-	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+async function confirmDirtyFilesForGitAction(actionDescription: string, repoRoot?: string, isStale?: () => boolean, only?: readonly string[]): Promise<boolean> {
+	const { projectLeft, repoRootsFor } = await import("./git");
+	isStale ??= projectLeft();
 	if (isStale()) return false;
 	const roots = repoRootsFor(repoRoot);
 	if (!roots.length) return true;
@@ -3094,9 +3092,8 @@ const otherBranches = (info: GitBranchesResult, icon: "git-branch" | "git-merge"
 
 /** Shows in Source control all that a branch brings, against the main one: how a colleague's work is read before it is merged. */
 export async function gitReviewBranchForRepo(explicitRepoRoot?: string) {
-	const { gitWorkspaceIdentity } = await import("./git");
-	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const { projectLeft } = await import("./git");
+	const isStale = projectLeft();
 	const target = await resolveGitCommandRepo("Review Branch", explicitRepoRoot, true);
 	if (!target || isStale()) return;
 	const root = target.root ?? state.workspace?.root;
@@ -3129,11 +3126,10 @@ async function gitPanelCommand(step: "commit" | "stage-all" | "unstage-all") {
 
 /** What the git commands below have in common: which repository, and whether it is still the one that is open. */
 async function gitCommandAt(label: string, explicitRepoRoot?: string, concern?: GitConcern, allowReadOnly = false) {
-	const { gitWorkspaceIdentity } = await import("./git");
-	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const { projectLeft } = await import("./git");
+	const isStale = projectLeft();
 	const target = await resolveGitCommandRepo(label, explicitRepoRoot, allowReadOnly, concern);
-	return !target || isStale() ? null : { root: target.root, name: target.name, title: (text: string) => `${target.name ? `${target.name} — ` : ""}${text}`, startId, isStale };
+	return !target || isStale() ? null : { root: target.root, name: target.name, title: (text: string) => `${target.name ? `${target.name} — ` : ""}${text}`, isStale };
 }
 
 /** With several repositories open it is said of which: "Nothing to pull" for one was read as said of another. */
@@ -3236,7 +3232,7 @@ export async function gitCherryPickForRepo(explicitRepoRoot?: string) {
 		items: commits.map((commit) => ({ label: commit.subject, value: commit.sha, icon: "git-commit" as const, description: `${commit.shortSha} · ${localDay(new Date(commit.time))} · ${commit.author}${commit.brought ? " · brought over before" : ""}` })),
 	});
 	if (!sha || git.isStale()) return;
-	if (!(await confirmDirtyFilesForGitAction("bringing a commit over", git.root, git.startId)) || git.isStale()) return;
+	if (!(await confirmDirtyFilesForGitAction("bringing a commit over", git.root, git.isStale)) || git.isStale()) return;
 	const res: GitMergeResult = await backend.gitCherryPick(sha, git.root).catch((e: any) => ({ ...gitFailed(e), conflict: false }));
 	if (git.isStale()) return;
 	if (res.ok || res.conflict || res.staged) await afterGitChanged(git.root, git.isStale);
@@ -3265,7 +3261,7 @@ export async function gitRevertForRepo(explicitRepoRoot?: string, commit?: strin
 		if (!picked || git.isStale()) return;
 		sha = picked;
 	}
-	if (!(await confirmDirtyFilesForGitAction("reverting a commit", git.root, git.startId)) || git.isStale()) return;
+	if (!(await confirmDirtyFilesForGitAction("reverting a commit", git.root, git.isStale)) || git.isStale()) return;
 	const res = await backend.gitRevert(sha, git.root).catch((e: any) => ({ ...gitFailed(e), conflict: false }));
 	if (git.isStale()) return;
 	if (res.ok || res.conflict) await afterGitChanged(git.root, git.isStale);
@@ -3309,7 +3305,7 @@ export async function gitCheckoutAtForRepo(explicitRepoRoot?: string, place?: Gi
 	if (!at || git.isStale()) return;
 	const may = await mayChangeLocked(git, `Switch it to ${at.name}`, "Switch");
 	if (!may || git.isStale() || !(await leavesCommitsAlone(git.root, undefined, may === "locked")) || git.isStale()) return;
-	if (!(await confirmDirtyFilesForGitAction(`switching to ${at.name}`, git.root, git.startId)) || git.isStale()) return;
+	if (!(await confirmDirtyFilesForGitAction(`switching to ${at.name}`, git.root, git.isStale)) || git.isStale()) return;
 	const res = await backend.gitCheckoutAt(at.ref, git.root, may === "locked").catch(gitFailed);
 	if (git.isStale()) return;
 	if (res.ok) await afterGitChanged(git.root, git.isStale);
@@ -3321,9 +3317,8 @@ export async function gitCheckoutAtForRepo(explicitRepoRoot?: string, place?: Gi
  * committed comes along, as with git itself. True when it is there.
  */
 export async function gitCreateBranchForRepo(explicitRepoRoot?: string, at?: GitPlace): Promise<boolean> {
-	const { gitWorkspaceIdentity } = await import("./git");
-	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const { projectLeft } = await import("./git");
+	const isStale = projectLeft();
 	const target = await resolveGitCommandRepo("Create Branch", explicitRepoRoot, false);
 	if (!target || isStale()) return false;
 	// Where the folder stands, a new branch takes along what is on none, and no file changes.
@@ -3333,7 +3328,7 @@ export async function gitCreateBranchForRepo(explicitRepoRoot?: string, at?: Git
 	const typed = await ask(from ? `Name of the new branch, from ${from.name}` : "Name of the new branch", ticketAtHand() && !from ? `${ticketAtHand()}-` : "");
 	if (!typed?.trim() || isStale()) return false;
 	// The files change with it, as with a switch.
-	if (from && (!(await confirmDirtyFilesForGitAction(`switching to "${asRefName(typed)}"`, target.root, startId)) || isStale())) return false;
+	if (from && (!(await confirmDirtyFilesForGitAction(`switching to "${asRefName(typed)}"`, target.root, isStale)) || isStale())) return false;
 	const res = await backend.gitCreateBranch(asRefName(typed), target.root, from?.ref).catch(gitFailed);
 	if (isStale()) return false;
 	if (res.ok) await afterGitChanged(target.root, isStale);
@@ -3343,9 +3338,8 @@ export async function gitCreateBranchForRepo(explicitRepoRoot?: string, at?: Git
 
 /** Merges a branch that is chosen into the one that is checked out. Files both sides changed are left to settle, and the first of them opens. */
 export async function gitMergeBranchForRepo(explicitRepoRoot?: string) {
-	const { gitWorkspaceIdentity, openFirstConflict } = await import("./git");
-	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const { openFirstConflict, projectLeft } = await import("./git");
+	const isStale = projectLeft();
 	const target = await resolveGitCommandRepo("Merge Branch", explicitRepoRoot, false);
 	if (!target || isStale()) return;
 	const info = await backend.gitBranches(target.root).catch(() => null);
@@ -3360,7 +3354,7 @@ export async function gitMergeBranchForRepo(explicitRepoRoot?: string) {
 	});
 	if (!place || isStale()) return;
 	const picked = place.name;
-	if (!(await confirmDirtyFilesForGitAction(`merging "${picked}"`, target.root, startId)) || isStale()) return;
+	if (!(await confirmDirtyFilesForGitAction(`merging "${picked}"`, target.root, isStale)) || isStale()) return;
 	const merge = (how?: GitMergeHow): Promise<GitMergeResult> => backend.gitMerge(place.ref, target.root, how).catch((e: any) => ({ ok: false, message: String(e?.message ?? e), conflict: false }));
 	let res = await merge();
 	if (isStale()) return;
@@ -3389,9 +3383,8 @@ export async function gitMergeBranchForRepo(explicitRepoRoot?: string) {
  * is saved where the user says (ADR 0087).
  */
 export async function gitFilesSinceCommand(explicitRepoRoot?: string, place?: GitPlace) {
-	const [{ gitWorkspaceIdentity, repoForPath }, { filesCsv, filesWithTickets, ticketsNamed }, { createFileWithText, docs }] = await Promise.all([import("./git"), import("../shared/filesSince"), import("./project")]);
-	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const [{ projectLeft, repoForPath }, { filesCsv, filesWithTickets, ticketsNamed }, { createFileWithText, docs }] = await Promise.all([import("./git"), import("../shared/filesSince"), import("./project")]);
+	const isStale = projectLeft();
 	const target = await resolveGitCommandRepo("List the Files Changed", explicitRepoRoot, true);
 	if (!target || isStale()) return;
 	// The last commit itself has nothing after it.
@@ -3453,9 +3446,8 @@ export async function gitFilesSinceCommand(explicitRepoRoot?: string, place?: Gi
 }
 
 export async function gitAbortMergeForRepo(explicitRepoRoot?: string) {
-	const { gitWorkspaceIdentity } = await import("./git");
-	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const { projectLeft } = await import("./git");
+	const isStale = projectLeft();
 	const target = await resolveGitCommandRepo("Abort Merge", explicitRepoRoot, false);
 	if (!target || isStale()) return;
 	const { repoStatusFor } = await import("./git");
@@ -3520,13 +3512,12 @@ async function acceptAllCommand(side: Side) {
 
 /** Stashes chosen files, those git does not follow yet among them. */
 export async function gitStashFiles(paths: string[], repoRoot?: string) {
-	const { gitWorkspaceIdentity } = await import("./git");
-	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const { projectLeft } = await import("./git");
+	const isStale = projectLeft();
 	const said = paths.length === 1 ? baseName(paths[0]!) : `${paths.length} files`;
 	const msg = await ask(`Stash ${said}. What is it? (optional)`, ticketAtHand() ? `${ticketAtHand()}: ` : "");
 	if (msg === null || isStale()) return;
-	if (!(await confirmDirtyFilesForGitAction("stashing", repoRoot, startId, paths)) || isStale()) return;
+	if (!(await confirmDirtyFilesForGitAction("stashing", repoRoot, isStale, paths)) || isStale()) return;
 	const res = await backend.gitStash("push", stashMessage(msg), repoRoot, { paths, untracked: true }).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
 	if (isStale()) return;
 	if (res.ok) await afterGitChanged(repoRoot, isStale);
@@ -3537,9 +3528,8 @@ export async function gitStashFiles(paths: string[], repoRoot?: string) {
 const stashMessage = (said: string) => said.trim().replace(/:$/, "") || undefined;
 
 export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
-	const { bumpTreeWithoutDoubleGitPoll, gitWorkspaceIdentity, reconcileOpenTabsForRepo, refreshGit } = await import("./git");
-	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const { bumpTreeWithoutDoubleGitPoll, projectLeft, reconcileOpenTabsForRepo, refreshGit } = await import("./git");
+	const isStale = projectLeft();
 	const target = await resolveGitCommandRepo("Switch Branch", explicitRepoRoot, true);
 	if (!target || isStale()) return;
 	const lockedNow = await isGitRepoReadOnlyNow(target.root);
@@ -3586,7 +3576,7 @@ export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
 	// Before anything is saved for it: who does not want the locked folder switched has nothing to save either.
 	const may = isStale() ? null : await mayChangeLocked(target, `Switch it to ${picked}`, "Switch");
 	if (!may || isStale() || !(await leavesCommitsAlone(target.root, info, may === "locked")) || isStale()) return;
-	if (!(await confirmDirtyFilesForGitAction(`switching to branch "${picked}"`, target.root, startId))) return;
+	if (!(await confirmDirtyFilesForGitAction(`switching to branch "${picked}"`, target.root, isStale))) return;
 	if (isStale()) return;
 	const res = await backend.gitCheckout(picked, target.root, there?.remote, may === "locked").catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
 	if (isStale()) return;
@@ -3606,9 +3596,8 @@ async function gitSwitchBranchCommand() {
  * branch and to which remote, whether to merge two sides that both went on, whether to pull before pushing.
  */
 export async function gitRemoteForRepo(step: RemoteStep, explicitRepoRoot?: string, options: RemoteOptions = {}): Promise<void> {
-	const { gitWorkspaceIdentity, remoteStep } = await import("./git");
-	const startId = gitWorkspaceIdentity();
-	let isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const { projectLeft, remoteStep } = await import("./git");
+	const isStale = projectLeft();
 	const label = { fetch: "Fetch", pull: "Pull", push: "Push" }[step];
 	const target = await resolveGitCommandRepo(label, explicitRepoRoot, step !== "push");
 	if (!target || isStale()) return;
@@ -3617,14 +3606,11 @@ export async function gitRemoteForRepo(step: RemoteStep, explicitRepoRoot?: stri
 		if (!may || isStale()) return;
 		if (may === "locked") options = { ...options, locked: true };
 	}
-	if (step === "pull" && !(await confirmDirtyFilesForGitAction("pulling", target.root, startId))) return;
+	if (step === "pull" && !(await confirmDirtyFilesForGitAction("pulling", target.root, isStale))) return;
 	if (isStale()) return;
 	if (step === "push" && (await isGitRepoReadOnlyNow(target.root))) return notify("Cannot push in a read-only workspace folder.", "error");
 	const of = await saidOf(target);
 	if (isStale()) return;
-	// From here on it is said what git answered, also when a folder comes to the project meanwhile (see remoteStep).
-	const epoch = workspaceResetEpoch();
-	isStale = () => workspaceResetEpoch() !== epoch;
 	for (;;) {
 		const res = await remoteStep(step, target.root, options);
 		if (!res || isStale()) return;
@@ -3662,9 +3648,8 @@ async function gitLastCommitCommand(step: "amend" | "undo") {
 }
 
 export async function gitStashForRepo(explicitRepoRoot?: string) {
-	const { bumpTreeWithoutDoubleGitPoll, gitWorkspaceIdentity, reconcileOpenTabsForRepo, refreshGit } = await import("./git");
-	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const { bumpTreeWithoutDoubleGitPoll, projectLeft, reconcileOpenTabsForRepo, refreshGit } = await import("./git");
+	const isStale = projectLeft();
 	const target = await resolveGitCommandRepo("Git Stash", explicitRepoRoot, true, STASHES_OR_CHANGES);
 	if (!target || isStale()) return;
 	const targetReadOnly = Boolean(target.readOnly || (await isGitRepoReadOnlyNow(target.root)));
@@ -3723,7 +3708,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 		if (msg === null || isStale()) return;
 		if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot stash changes in a read-only workspace folder.", "error");
 		if (isStale()) return;
-		if (!(await confirmDirtyFilesForGitAction("stashing changes", target.root, startId))) return;
+		if (!(await confirmDirtyFilesForGitAction("stashing changes", target.root, isStale))) return;
 		if (isStale()) return;
 		if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot stash changes in a read-only workspace folder.", "error");
 		const res = await backend.gitStash("push", stashMessage(msg), target.root, { untracked: action === "push-all" }).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
@@ -3761,8 +3746,8 @@ type StashEntry = NonNullable<GitStashResult["entries"]>[number];
 
 /** Asks what to do with one stash, and does it: from the list of them, and from its row in Source control, there in a menu at the row. */
 export async function gitStashChoose(entry: StashEntry, repoRoot: string | undefined, readOnly: boolean, { prefix = "", at }: { prefix?: string; at?: { x: number; y: number } } = {}): Promise<void> {
-	const { gitWorkspaceIdentity } = await import("./git");
-	const startId = gitWorkspaceIdentity();
+	const { projectLeft } = await import("./git");
+	const isStale = projectLeft();
 	const { ref } = entry;
 	const summary = `${ref}: ${entry.message}`;
 	const inMenu = () => [...(readOnly ? [] : [{ label: "Apply", value: "apply" }, { label: "Pop", value: "pop" }, { label: "Drop…", value: "drop" }, "separator" as const]), { label: "Copy stash summary", value: "copy" }];
@@ -3800,16 +3785,15 @@ export async function gitStashChoose(entry: StashEntry, repoRoot: string | undef
 			},
 		],
 	});
-	if (!step || !startId || gitWorkspaceIdentity() !== startId) return;
+	if (!step || isStale()) return;
 	if (step === "copy") return void (await copyText(summary, `Copied ${ref}.`));
 	await gitStashStep(step, entry, repoRoot);
 }
 
 /** Puts one stash back in the files, or throws it away after a question. */
 async function gitStashStep(step: "apply" | "pop" | "drop", { ref, message, id }: StashEntry, repoRoot: string | undefined): Promise<void> {
-	const { gitWorkspaceIdentity, refreshGit } = await import("./git");
-	const startId = gitWorkspaceIdentity();
-	const isStale = () => !startId || gitWorkspaceIdentity() !== startId;
+	const { projectLeft, refreshGit } = await import("./git");
+	const isStale = projectLeft();
 	// By its commit as well as its place: the list moves on when something is stashed in a terminal meanwhile.
 	const change = (what: "apply" | "pop" | "drop" | "store", said: string) => backend.gitStash(what, said, repoRoot, { id }).catch(gitFailed);
 	if (step === "drop") {
@@ -3826,7 +3810,7 @@ async function gitStashStep(step: "apply" | "pop" | "drop", { ref, message, id }
 	const READ_ONLY = "Cannot modify the Git stash in a read-only workspace folder.";
 	if (await isGitRepoReadOnlyNow(repoRoot)) return notify(READ_ONLY, "error");
 	if (isStale()) return;
-	if (!(await confirmDirtyFilesForGitAction(`${step === "apply" ? "applying" : "popping"} ${ref}`, repoRoot, startId))) return;
+	if (!(await confirmDirtyFilesForGitAction(`${step === "apply" ? "applying" : "popping"} ${ref}`, repoRoot, isStale))) return;
 	if (isStale()) return;
 	if (await isGitRepoReadOnlyNow(repoRoot)) return notify(READ_ONLY, "error");
 	const res = await change(step, ref);
