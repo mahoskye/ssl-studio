@@ -1677,6 +1677,7 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 	 */
 	const callsOfFirst = async (texts: Record<string, string>) => {
 		const { session: shared } = await import("../src/view/lsp/session");
+		const { monaco } = await import("../src/view/editor/monaco");
 		const root = mkdtempSync(join(tmpdir(), "ssl-calls-"));
 		for (const [name, text] of Object.entries(texts)) {
 			mkdirSync(join(root, dirname(name)), { recursive: true });
@@ -1691,7 +1692,9 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 			const uri = pathToFileURL(join(root, first)).href;
 			await own.open(uri, text);
 			const { procedures, edges } = (await shared.scriptCalls(uri))!;
-			const callsFor = async (file: string) => (await shared.scratchCalls(text, join(root, file))).map(({ line, ...edge }) => edge);
+			// The path in the editor's own form, as it is in the server's places too: on Windows the system has another one.
+			const placeFor = (file: string) => monaco.Uri.parse(pathToFileURL(join(root, file)).href).fsPath;
+			const callsFor = async (file: string) => (await shared.scratchCalls(text, placeFor(file))).map(({ line, ...edge }) => edge);
 			const [meant, absent] = [await callsFor(first), await callsFor("Later/Melt.ssl")];
 			return { procedures, edges, meant, absent, places: edges.map((e) => [`${e.from}: ${e.target}`, [e.resolved, ...(e.to ? [e.to.script.split("/").slice(-2).join("/"), ...("procedure" in e.to ? [e.to.procedure] : [])] : [])]] as const) };
 		} finally {
