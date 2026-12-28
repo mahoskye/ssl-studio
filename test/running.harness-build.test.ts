@@ -174,5 +174,7 @@ test("the four parts of the breaks have every break once, and as many of the run
 		}
 	});
 	const listed = (...more: string[]) => Bun.spawnSync([process.execPath, "scripts/breaks.ts", "--list", ...more], { cwd: ROOT }).stdout.toString().split("\n").filter(Boolean);
-	expect([1, 2, 3, 4].flatMap((part) => listed("--part", `${part}/4`)).sort()).toEqual(listed().sort());
+	const parts = [1, 2, 3, 4].map((part) => listed("--part", `${part}/4`));
+	expect(parts.flat().sort()).toEqual(listed().sort());
+	expect(parts.every((part) => part.some((line) => line.includes("(test/running.")))).toBe(true);
 });
