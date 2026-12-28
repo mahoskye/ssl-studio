@@ -17151,7 +17151,7 @@ export const breaks: readonly Break[] = [
 		find: "\t[\"changed\", /^(?:error: )?cannot (?:pull with )?rebase: /i],\n",
 		replace: "",
 		test: "test/gitReviewAssurance.test.ts",
-		name: "[REQ-12][ERR-06] each file in the way of a pull or a switch is named, one that is not in git yet as that",
+		name: "[REQ-12][ERR-06] a pull that git refuses for any change, without a name, says that there are changes",
 	},
 	{
 		task: "commit",

@@ -684,13 +684,14 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 		}
 	}, 30_000);
 
+	/** Files as they are in a folder, without a commit. */
+	const have = (at: { root: string }, more: Record<string, string>) => {
+		for (const [name, text] of Object.entries(more)) mkdirSync(dirname(join(at.root, name)), { recursive: true }), writeFileSync(join(at.root, name), text);
+	};
+
 	test("[REQ-12][ERR-06] each file in the way of a pull or a switch is named, one that is not in git yet as that", async () => {
 		const { theirs, ours, put, backend, lock } = await followed("lock-named");
 		const { api } = backend;
-		/** Files as they are here, without a commit. */
-		const have = (at: typeof ours, more: Record<string, string>) => {
-			for (const [name, text] of Object.entries(more)) mkdirSync(dirname(join(at.root, name)), { recursive: true }), writeFileSync(join(at.root, name), text);
-		};
 		// The next version has two more scripts, one of them in a folder, and the one after it another two.
 		have(theirs, { "Rain.ssl": "one\n", "Wells/Depth.ssl": "one\n" });
 		put("three\n", "LIB-3: third");
@@ -715,29 +716,51 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 			await lock(false);
 			have(ours, { "Ice.ssl": "mine\n" });
 			expect(await pulled(false)).toBe("Could not pull. Ice.ssl and Snow Depth.ssl are here already and not in git. Move them away, then pull again.");
+			have(ours, first);
+			expect(["Rain.ssl", "Snow Depth.ssl", "Lib.ssl"].map((name) => readFileSync(join(ours.root, name), "utf8"))).toEqual(["mine\n", "mine\n", "three\n"]);
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	test("[REQ-12][ERR-06] a pull that git refuses for any change, without a name, says that there are changes", async () => {
+		const { theirs, ours, put, backend, lock } = await followed("any-change");
+		const pulled = async () => (await backend.api.gitRemote("pull", {}, ours.root)).message;
+		const refused = "Could not pull. There are changes here that are not committed. Commit or stash them, then pull again.";
+		await lock(false);
+		have(theirs, { "Rain.ssl": "two\n" });
+		put("three\n", "LIB-3: third");
+		// In git here, and not what the pull brings.
+		have(ours, { "Depth.ssl": "one\n" });
+		ours.runGit("add", "-A");
+		ours.runGit("commit", "-q", "-m", "LIB-4: ours");
+		try {
 			// Set to put its own commits after theirs, git refuses for any change, and names none.
 			ours.runGit("config", "pull.rebase", "true");
-			have(ours, first);
-			expect(await pulled(false)).toBe("Could not pull. There are changes here that are not committed. Commit or stash them, then pull again.");
-			ours.runGit("add", "Rain.ssl");
-			expect(await pulled(false)).toBe("Could not pull. There are changes here that are not committed. Commit or stash them, then pull again.");
+			have(ours, { "Depth.ssl": "mine\n" });
+			expect(await pulled()).toBe(refused);
+			ours.runGit("add", "Depth.ssl");
+			expect(await pulled()).toBe(refused);
 			// A pull that would make a merge commit stops at anything that is staged.
 			ours.runGit("config", "pull.rebase", "false");
-			rmSync(join(ours.root, "Snow Depth.ssl"));
-			rmSync(join(ours.root, "Ice.ssl"));
-			ours.runGit("commit", "-q", "--allow-empty", "--only", "-m", "LIB-5: ours");
-			expect(await pulled(false)).toBe("Could not pull. There are changes here that are not committed. Commit or stash them, then pull again.");
-			ours.runGit("reset", "-q");
-			ours.runGit("checkout", "-q", "--", ".");
-			// More than git has room to name, here with a real one: it is not said how many.
-			const pages = Object.fromEntries(Array.from({ length: 150 }, (_, n) => [`Pages/A page of the handbook ${n + 100}.md`, "theirs\n"]));
-			have(theirs, pages);
-			put("five\n", "LIB-6: pages");
-			have(ours, pages);
-			expect(await pulled(false)).toBe("Could not pull. Pages/A page of the handbook 100.md, Pages/A page of the handbook 101.md and many more files are here already and not in git. Move them away, then pull again.");
-			rmSync(join(ours.root, "Pages"), { recursive: true });
-			have(ours, { ...first, "Snow Depth.ssl": "mine\n" });
-			expect(["Rain.ssl", "Snow Depth.ssl", "Lib.ssl"].map((name) => readFileSync(join(ours.root, name), "utf8"))).toEqual(["mine\n", "mine\n", "three\n"]);
+			expect(await pulled()).toBe(refused);
+			expect([readFileSync(join(ours.root, "Depth.ssl"), "utf8"), existsSync(join(ours.root, "Rain.ssl"))]).toEqual(["mine\n", false]);
+			ours.runGit("commit", "-q", "-m", "LIB-5: ours");
+			expect(await pulled()).toBe("Pulled 1 commit from origin/main.");
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	test("[REQ-12][ERR-06] of more files in the way of a pull than git has room to name, it is not said how many", async () => {
+		const { theirs, ours, put, backend, lock } = await followed("many-named");
+		await lock(false);
+		const pages = Object.fromEntries(Array.from({ length: 150 }, (_, n) => [`Pages/A page of the handbook ${n + 100}.md`, "theirs\n"]));
+		have(theirs, pages);
+		put("three\n", "LIB-3: pages");
+		have(ours, pages);
+		try {
+			expect((await backend.api.gitRemote("pull", {}, ours.root)).message).toBe("Could not pull. Pages/A page of the handbook 100.md, Pages/A page of the handbook 101.md and many more files are here already and not in git. Move them away, then pull again.");
 		} finally {
 			backend.dispose();
 		}
