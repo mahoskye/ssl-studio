@@ -28,7 +28,7 @@ import {
 import { isSqlLanguage } from "../../shared/format";
 import { isDataSourceName } from "../../shared/lexicalTokens";
 import { byName } from "../../shared/nameOrder";
-import { baseName, isInside, resolvePath } from "../../shared/paths";
+import { baseName, dirName, isInside, resolvePath } from "../../shared/paths";
 import type { Workspace } from "../../shared/protocol";
 import { backend, on } from "../backend";
 import { ask, choose } from "../dialogs";
@@ -528,6 +528,13 @@ export async function discoverLiveWorkspaceFixtures(ws: Workspace | null | undef
 	}
 	return [...found.values()].sort(byFixtureName);
 }
+
+/**
+ * The files of these that a run may be given: a local run all of them, a debug adapter those that lie in a folder
+ * `database`, as its protocol promises (ADR 0113). The panel lists these, and no others are sent.
+ */
+export const fixturesFor = (backend: DebugBackendKind, files: readonly string[]): string[] =>
+	backend === "dap-stdio" ? files.filter((file) => baseName(dirName(file)).toLowerCase() === "database") : [...files];
 
 /** Filters an explicit fixture selection against live `.sql` files across all open roots, ordered DDL-before-seed. */
 export async function resolveLiveWorkspaceFixtures(selectedFixtures: readonly string[]): Promise<string[]> {
@@ -1951,7 +1958,7 @@ export async function launchDebug(opts: {
 			if (opts.fixtures !== undefined) {
 				fixtures = [...opts.fixtures];
 			} else if (preSnap.selectedFixtures !== null) {
-				fixtures = await resolveLiveWorkspaceFixtures(preSnap.selectedFixtures);
+				fixtures = fixturesFor(chosenBackend, await resolveLiveWorkspaceFixtures(preSnap.selectedFixtures));
 				if (myLaunchSeq !== launchSeq) return false;
 			}
 		}

@@ -43,7 +43,7 @@ invariants:
 | Wave | Feature | Held | Scope & ADRs |
 | --- | --- | --- | --- |
 | `W1` | [Multi-Root](multi-root-workspaces.md) | 6 of 61 | Multi-root workspaces, RO locks, multi-window (0056) |
-| `W1` | [Debugger & SQL](debugger-and-datasource-runner.md) | 4 of 77 | Pluggable DAP, breakpoints, local SQL runner (0038, 0055) |
+| `W1` | [Debugger & SQL](debugger-and-datasource-runner.md) | 5 of 77 | Pluggable DAP, breakpoints, local SQL runner (0038, 0055) |
 | `W1` | [Settings & Themes](settings-themes-and-customizations.md) | 2 of 68 | Layered settings, Style Profile, themes, starter pack (0053, 0058) |
 | `W1` | [Shell & Menus](shell-chrome-menus-and-navigation.md) | 17 of 61 | Layout docking, cascading menus, QuickPick, keys (0032, 0044) |
 | `W2` | [Editor & LSP](code-editor-lsp-and-formatting.md) | 15 of 77 | Monaco, LSP silence recovery, opt-in formatting, tabs (0054) |

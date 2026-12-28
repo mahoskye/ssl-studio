@@ -26,6 +26,7 @@ import {
 	discoverLiveWorkspaceFixtures,
 	dismissDebugError,
 	effectiveDebugBackend,
+	fixturesFor,
 	getCachedDebugSymbols,
 	hasSessionAuthSecret,
 	isDebugActiveReactive,
@@ -510,7 +511,7 @@ function VariableTreeNodes(props: {
 }
 
 export function DebugPanel() {
-	const [availableFixtures, setAvailableFixtures] = createSignal<string[]>([]);
+	const [allFixtures, setAllFixtures] = createSignal<string[]>([]);
 	const [fixturesLoaded, setFixturesLoaded] = createSignal(false);
 	const [pinnedSymbols, setPinnedSymbols] = createSignal<monaco.languages.DocumentSymbol[]>([]);
 	const [pinnedSymbolsReadyPath, setPinnedSymbolsReadyPath] = createSignal<string | null>(null);
@@ -839,13 +840,14 @@ export function DebugPanel() {
 		},
 	);
 
-	// Discover workspace SQL fixture files from `<schema>/database/*.sql` across all open workspace roots (C2-D4).
+	// The .sql files of the schema folders of all open folders (C2-D4), and those of them this backend may be given.
+	const availableFixtures = createMemo(() => fixturesFor(backendKind(), allFixtures()));
 	const fixtureFolderSig = createMemo(() => workspaceFolders().map((f) => canonical(f.path)).join("\n"));
 	createEffect(
 		() => [root(), debug.workspaceResetVersion, fixtureFolderSig(), state.treeVersion, state.project?.schema] as const,
 		([r, _rv, _fs, _tv, projSchema]) => {
 			if (!r) {
-				setAvailableFixtures([]);
+				setAllFixtures([]);
 				setFixturesLoaded(true);
 				return;
 			}
@@ -856,12 +858,12 @@ export function DebugPanel() {
 			void discoverLiveWorkspaceFixtures(ws, schemaDir).then(
 				(sqls) => {
 					if (stale) return;
-					setAvailableFixtures(sqls);
+					setAllFixtures(sqls);
 					setFixturesLoaded(true);
 				},
 				() => {
 					if (!stale) {
-						setAvailableFixtures([]);
+						setAllFixtures([]);
 						setFixturesLoaded(true);
 					}
 				},
@@ -891,32 +893,20 @@ export function DebugPanel() {
 
 	const pickTargetFile = () => void pickDebugTargetFile();
 
-	// Resolve effective checked SQL fixtures: intersect stored explicit selection with live workspace files (canonicalized).
-	const activeFixtures = createMemo<string[]>(() => {
-		const avail = availableFixtures();
-		const stored = debug.selectedFixtures;
-		if (stored === null) return avail;
-		const storedCanon = new Set(stored.map((f) => canonical(f)));
-		return avail.filter((f) => storedCanon.has(canonical(f)));
-	});
-
-	const isFixtureChecked = (fixturePath: string) => {
-		const stored = debug.selectedFixtures;
-		if (stored === null) return true;
-		const target = canonical(fixturePath);
-		return stored.some((f) => canonical(f) === target);
-	};
+	/** The files ticked by hand, or null while nobody has: then all are. */
+	const tickedByHand = createMemo(() => debug.selectedFixtures && new Set(debug.selectedFixtures.map((f) => canonical(f))));
+	const isFixtureChecked = (fixturePath: string) => tickedByHand()?.has(canonical(fixturePath)) ?? true;
+	// The ticked files that are listed and still there: what a run is given.
+	const activeFixtures = createMemo<string[]>(() => availableFixtures().filter(isFixtureChecked));
 
 	const toggleFixture = (fixturePath: string) => {
-		const avail = availableFixtures();
+		// The choice is of all files, also of those not listed for a debug adapter: they stay as they are.
+		const all = allFixtures();
 		const target = canonical(fixturePath);
-		const curSet = new Set(activeFixtures().map((f) => canonical(f)));
-		if (curSet.has(target)) curSet.delete(target);
-		else curSet.add(target);
-		// Keep fixtures ordered DDL-before-seed (`avail` order) so dap-stdio always seeds after schema creation.
-		const next = avail.filter((f) => curSet.has(canonical(f)));
+		// Keep fixtures ordered DDL-before-seed (`all` order) so dap-stdio always seeds after schema creation.
+		const next = all.filter((f) => isFixtureChecked(f) !== (canonical(f) === target));
 		// Preserve explicit empty `[]` when user unchecks all fixtures; normalize back to `null` only if all are re-checked.
-		setSelectedFixtures(next.length === avail.length ? null : next);
+		setSelectedFixtures(next.length === all.length ? null : next);
 	};
 
 	const handleLaunch = async () => {
@@ -1327,13 +1317,22 @@ export function DebugPanel() {
 							<div class="debug-sec-body">
 								<Show
 									when={availableFixtures().length > 0}
-									fallback={<p class="debug-empty">Put .sql files with tables and rows into the schema folder: a local run takes its tables from them.</p>}
+									fallback={
+										<p class="debug-empty">
+											{backendKind() === "dap-stdio"
+												? "Put .sql files with tables and rows into a folder named database in the schema folder: a debug adapter is given those."
+												: "Put .sql files with tables and rows into the schema folder: a local run takes its tables from them."}
+										</p>
+									}
 								>
 									<For each={availableFixtures()}>
 										{(f) => {
 											const owner = () => folderForPath(f);
+											// Two of one name in one folder are told apart by where they lie.
 											const label = () =>
-												isMultiRootWorkspace() && owner() ? `${owner()!.name}/${baseName(f)}` : baseName(f);
+												availableFixtures().some((other) => other !== f && baseName(other) === baseName(f) && folderForPath(other)?.path === owner()?.path) ? relLabel(f)
+												: isMultiRootWorkspace() && owner() ? `${owner()!.name}/${baseName(f)}`
+												: baseName(f);
 											return (
 												<label class="debug-fixture-row">
 													<input type="checkbox" checked={isFixtureChecked(f)} onChange={() => toggleFixture(f)} />

@@ -357,113 +357,193 @@ function skipQuotedSqlToken(sql: string, start: number): number {
 	return len;
 }
 
-/**
- * Splits a SQL script into individual statements on `;` outside SQL string literals, quoted/bracketed
- * identifiers, comments, and `CREATE TRIGGER ... BEGIN ... END` bodies.
- */
-export function splitSqlStatements(sql: string): string[] {
-	const out: string[] = [];
-	let start = 0;
-	let i = 0;
-	const len = sql.length;
-	let inTrigger = false;
-	let triggerBeginDepth = 0;
-	let triggerCaseDepth = 0;
-	let seenCreate = false;
+/** Blank and comments, as they may stand between two words. */
+const GAP = String.raw`(?:\s|--[^\n]*(?:\n|$)|/\*[^*]*(?:\*(?!/)[^*]*)*\*/)+`;
+const ONE_NAME = String.raw`(?:"[^"]+"|\[[^\]]+\]|` + "`[^`]+`" + String.raw`|[\p{L}_@#][\p{L}\p{N}_$#@]*)`;
+/** What a statement starts with. Each blank of the pattern stands for any blank and comments, <name> for a name, also with its owner's before it. */
+const startsWith = (pattern: string) =>
+	new RegExp(`^(?:${pattern.replaceAll(" ", GAP).replaceAll("<name>", () => `(${ONE_NAME}(?:\\s*\\.\\s*${ONE_NAME})*)`)})`, "iu");
 
-	const resetStmtState = () => {
-		inTrigger = false;
-		triggerBeginDepth = 0;
-		triggerCaseDepth = 0;
-		seenCreate = false;
+/** Opens, closes or undoes a transaction. It is a statement of its own also without a `;` after it. */
+const TRANSACTION = new RegExp(
+	startsWith(
+		"(?:BEGIN(?: DISTRIBUTED)?(?: (?:TRAN|TRANSACTION|DEFERRED|IMMEDIATE|EXCLUSIVE)\\b)+|(?:COMMIT|ROLLBACK|END)\\b(?: (?:TRAN|TRANSACTION|WORK)\\b)?(?: TO\\b(?: SAVEPOINT\\b)? <name>)?|SAVE (?:TRAN|TRANSACTION)\\b|SAVEPOINT <name>|RELEASE(?: SAVEPOINT\\b)? <name>)",
+	).source + String.raw`(?:[ \t]+[\w@]+(?=[ \t]*(?:;|--|\r?\n|$)))?`,
+	"iu",
+);
+/** Has a body with statements of its own. */
+const ROUTINE = startsWith("(?:(?:CREATE|ALTER)(?: OR (?:REPLACE|ALTER))?(?: (?:TEMP|TEMPORARY|EDITIONABLE|NONEDITIONABLE))? )?(?:PROC|PROCEDURE|FUNCTION|PACKAGE|TRIGGER|TYPE BODY)\\b");
+/** The body of these is made of routines: it ends at an END that belongs to none of them. */
+const OF_ROUTINES = startsWith("\\w+(?: OR (?:REPLACE|ALTER))?(?: (?:EDITIONABLE|NONEDITIONABLE))? (?:PACKAGE|TYPE)\\b");
+/** A trigger as SQLite and Oracle have it, with what sets it off before the table: its body is one block. */
+const EVENT_TRIGGER = startsWith("(?:CREATE|ALTER)(?: OR REPLACE)?(?: (?:TEMP|TEMPORARY|EDITIONABLE|NONEDITIONABLE))? TRIGGER(?: IF NOT EXISTS)? <name> (?:BEFORE|AFTER|INSTEAD|FOR|INSERT|UPDATE|DELETE)\\b");
+const DECLARES = startsWith("DECLARE (?![\\s@/-])");
+/** BEGIN with a statement after it: no column of that name. */
+const OPENS_BLOCK = startsWith(
+	"BEGIN (?:TRY|CATCH|ALTER|CREATE|DECLARE|DELETE|DROP|EXEC|EXECUTE|FETCH|IF|INSERT|MERGE|PRINT|RAISERROR|RETURN|SELECT|SET|TRUNCATE|UPDATE|WAITFOR|WHILE)\\b",
+);
+const AFTER_END = startsWith("END(?: (?:TRY|CATCH)\\b)?(?: <name>(?=\\s*;))?");
+const ELSE_NEXT = startsWith("END(?: (?:TRY|CATCH))? ELSE\\b");
+
+/** What the end of a statement can hang on: quotes, comments, `;`, the words of a block, and a line with only GO or `/`. */
+const MARKS =
+	/--|\/\*|['"[`;]|(?<![\w@#$.:])(?:BEGIN\s+(?:DISTRIBUTED\s+)?TRAN(?:SACTION)?|END\s+(?:IF|LOOP|CASE)(?=\s*\w*\s*;)|BEGIN|CASE|END|AS|IS)(?![\w@#$])|^[ \t]*(?:GO(?:[ \t]+\d+)?|\/)[ \t]*;?[ \t]*\r?$/gim;
+type Mark = { what: string; at: number; end: number };
+
+function marksOf(sql: string): Mark[] {
+	const marks: Mark[] = [];
+	MARKS.lastIndex = 0;
+	for (let m = MARKS.exec(sql); m; m = MARKS.exec(sql)) {
+		const word = m[0].trim().toUpperCase();
+		const goOnAt = (at: number, after: number) => void (MARKS.lastIndex = at < 0 ? sql.length : at + after);
+		if (word === "--") goOnAt(sql.indexOf("\n", m.index), 0);
+		else if (word === "/*") goOnAt(sql.indexOf("*/", m.index + 2), 2);
+		else if (/^['"[`]/.test(word)) MARKS.lastIndex = skipQuotedSqlToken(sql, m.index);
+		// END IF and END LOOP close no BEGIN, and BEGIN TRANSACTION opens none.
+		else if (!/^(?:END\s+(?:IF|LOOP)|BEGIN\s)/.test(word)) {
+			const what = word.startsWith("GO") ? "GO" : /^[A-Z]+|./.exec(word)![0];
+			marks.push({ what, at: m.index + m[0].search(/\S/), end: m.index + m[0].length });
+		}
+	}
+	return marks;
+}
+
+/** For each BEGIN and CASE the END that closes it, by their places in `marks`. None goes on after GO. */
+function closingEnds(marks: readonly Mark[]): Map<number, number> {
+	const closes = new Map<number, number>();
+	let open: number[] = [];
+	for (const [i, { what }] of marks.entries()) {
+		if (what === "BEGIN" || what === "CASE") open.push(i);
+		else if (what === "END" && open.length) closes.set(open.pop()!, i);
+		else if (what === "GO") open = [];
+	}
+	return closes;
+}
+
+/**
+ * One statement of a script. `text` is all of it, `code` the same without the comments before it. A `block` has
+ * statements of its own that are not SQLite's: a procedure, or what stands between BEGIN and END.
+ */
+type SqlStatement = { text: string; code: string; kind?: "transaction" | "block" };
+
+/**
+ * The statements of a script. One ends at its `;` or at a line with only GO. The body of a procedure, function,
+ * package or trigger belongs to the statement it is in, and so does a block: it ends at GO, at a line with only `/`,
+ * at its own END, or with the script.
+ */
+function readSqlStatements(sql: string): SqlStatement[] {
+	const marks = marksOf(sql);
+	const closes = closingEnds(marks);
+	const out: SqlStatement[] = [];
+	/** The next mark of a kind from `from` on. Asked in the order of the script, so that it is gone through once. */
+	const nextOf = (what: string) => {
+		let i = 0;
+		return (from: number) => {
+			while (i < marks.length && (i < from || marks[i]!.what !== what)) i++;
+			return i;
+		};
+	};
+	const nextGo = nextOf("GO");
+	const nextSlash = nextOf("/");
+	const nextSemicolon = nextOf(";");
+	const nextBegin = nextOf("BEGIN");
+	const nextAs = nextOf("AS");
+	const nextIs = nextOf("IS");
+	let at = 0;
+	let m = 0;
+
+	const endOf = (first: number): { end: number; kind?: SqlStatement["kind"] } => {
+		const code = sql.slice(first);
+		const transaction = TRANSACTION.exec(code);
+		if (transaction) return { end: first + transaction[0].length, kind: "transaction" };
+		const [go, semicolon, begin] = [nextGo(m), nextSemicolon(m), nextBegin(m)];
+		const as = Math.min(nextAs(m), nextIs(m));
+		const plainEnd = Math.min(go, semicolon);
+		const atMark = (i: number) => marks[i]?.at ?? sql.length;
+		const afterEnd = (i: number) => atMark(i) + AFTER_END.exec(sql.slice(atMark(i)))![0].length;
+		/** Nothing but blank and comments between two marks. */
+		const next = (i: number, j: number) => marks[i] !== undefined && !stripLeadingSqlNoise(sql.slice(marks[i]!.end, atMark(j)));
+
+		const event = EVENT_TRIGGER.test(code);
+		const compound = event && /\bCOMPOUND\s+TRIGGER\b/i.test(sql.slice(first, atMark(begin)));
+		if (event && !compound) {
+			const close = begin < plainEnd || /\bDECLARE\b/i.test(sql.slice(first, atMark(plainEnd))) ? closes.get(begin) : undefined;
+			if (close !== undefined) return { end: afterEnd(close) };
+		}
+		// ALTER TRIGGER … DISABLE has no body.
+		if (compound || (ROUTINE.test(code) && Math.min(as, begin) < plainEnd)) {
+			const slash = nextSlash(m);
+			const last = go < marks.length ? go : slash;
+			if (last < marks.length) return { end: atMark(last), kind: "block" };
+			let close: number | undefined;
+			if (compound || OF_ROUTINES.test(code)) {
+				close = m;
+				while (close < marks.length && marks[close]!.what !== "END") close = /^(?:BEGIN|CASE)$/.test(marks[close]!.what) ? (closes.get(close) ?? marks.length) + 1 : close + 1;
+			} else {
+				// Its own BEGIN stands right after AS, or after what it declares. One after IF or WHILE is a part of the body.
+				const own = as > begin || (/^(?:AS|IS|;)$/.test(marks[begin - 1]!.what) && next(begin - 1, begin));
+				if (own && !/^BEGIN\s+(?:TRY|CATCH)\b/i.test(sql.slice(atMark(begin)))) close = closes.get(begin);
+			}
+			return { end: marks[close ?? -1] ? afterEnd(close!) : sql.length, kind: "block" };
+		}
+		if (DECLARES.test(code)) {
+			const close = closes.get(begin);
+			if (close !== undefined) return { end: afterEnd(close), kind: "block" };
+		}
+		if (atMark(begin) === first) {
+			const close = marks[begin + 1]?.what === ";" && next(begin, begin + 1) ? undefined : closes.get(begin);
+			return close === undefined ? { end: marks[begin]!.end, kind: "transaction" } : { end: afterEnd(close), kind: "block" };
+		}
+		let kind: SqlStatement["kind"];
+		for (let i = m; i < marks.length; i++) {
+			const { what } = marks[i]!;
+			if (what === ";" || what === "GO") return { end: atMark(i), kind };
+			// IF … BEGIN … END, and what else a server's own language puts a block into.
+			const close = what === "BEGIN" && OPENS_BLOCK.test(sql.slice(atMark(i))) ? closes.get(i) : undefined;
+			if (close === undefined) continue;
+			kind = "block";
+			if (!ELSE_NEXT.test(sql.slice(atMark(close)))) return { end: afterEnd(close), kind };
+			i = close;
+		}
+		return { end: sql.length, kind };
 	};
 
-	while (i < len) {
-		const ch = sql[i]!;
-		const next = i + 1 < len ? sql[i + 1]! : "";
-		if (ch === "-" && next === "-") {
-			const nl = sql.indexOf("\n", i + 2);
-			i = nl < 0 ? len : nl + 1;
+	for (;;) {
+		const first = skipSqlNoise(sql, at);
+		if (first >= sql.length) return out;
+		while (m < marks.length && marks[m]!.at < first) m++;
+		const mark = marks[m];
+		// A `;`, or a line with only GO or `/`, with nothing before it.
+		if (mark?.at === first && /^(?:;|GO|\/)$/.test(mark.what)) {
+			at = mark.end;
 			continue;
 		}
-		if (ch === "/" && next === "*") {
-			const end = sql.indexOf("*/", i + 2);
-			i = end < 0 ? len : end + 2;
-			continue;
-		}
-		if (ch === "'" || ch === '"' || ch === "[" || ch === "`") {
-			i = skipQuotedSqlToken(sql, i);
-			continue;
-		}
-		// Track keywords for `CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ... END;`
-		// Only transition after `CREATE [TEMP|TEMPORARY]`; any other keyword (e.g. `TABLE`) clears `seenCreate`
-		// so columns named `trigger`/`begin` inside `CREATE TABLE` never swallow subsequent statements.
-		if (/[A-Za-z_]/.test(ch)) {
-			const wordStart = i;
-			i++;
-			while (i < len && /[A-Za-z0-9_]/.test(sql[i]!)) i++;
-			const word = sql.slice(wordStart, i).toUpperCase();
-			if (!inTrigger) {
-				if (word === "CREATE") {
-					seenCreate = true;
-				} else if (seenCreate && (word === "TEMP" || word === "TEMPORARY")) {
-					// Stay in CREATE [TEMP|TEMPORARY] state.
-				} else if (seenCreate && word === "TRIGGER") {
-					inTrigger = true;
-					seenCreate = false;
-				} else {
-					seenCreate = false;
-				}
-			} else {
-				if (word === "BEGIN") {
-					triggerBeginDepth++;
-				} else if (word === "CASE") {
-					triggerCaseDepth++;
-				} else if (word === "END") {
-					if (triggerCaseDepth > 0) triggerCaseDepth--;
-					else if (triggerBeginDepth > 0) triggerBeginDepth--;
-				}
-			}
-			continue;
-		}
-		if (ch === ";" && (!inTrigger || triggerBeginDepth === 0)) {
-			const stmt = sql.slice(start, i).trim();
-			if (stmt && hasExecutableSqlContent(stmt)) out.push(stmt);
-			start = i + 1;
-			resetStmtState();
-		}
-		i++;
+		const { end, kind } = endOf(first);
+		out.push({ text: sql.slice(at, end).trim(), code: sql.slice(first, end).trimEnd(), kind });
+		at = end;
 	}
-	const tail = sql.slice(start).trim();
-	if (tail && hasExecutableSqlContent(tail)) out.push(tail);
-	return out;
 }
 
-function hasExecutableSqlContent(sql: string): boolean {
-	const stripped = stripLeadingSqlNoise(sql);
-	return stripped.length > 0;
-}
+/** Splits a SQL script into its statements, each with the comments before it (see `readSqlStatements`). */
+export const splitSqlStatements = (sql: string): string[] => readSqlStatements(sql).map((statement) => statement.text);
 
-function stripLeadingSqlNoise(sql: string): string {
-	let i = 0;
+/** The first place from `i` on that is neither blank nor in a comment. */
+function skipSqlNoise(sql: string, i: number): number {
 	const len = sql.length;
 	while (i < len) {
 		while (i < len && /\s/.test(sql[i]!)) i++;
-		if (i >= len) break;
 		if (sql[i] === "-" && sql[i + 1] === "-") {
 			const nl = sql.indexOf("\n", i + 2);
 			i = nl < 0 ? len : nl + 1;
-			continue;
-		}
-		if (sql[i] === "/" && sql[i + 1] === "*") {
+		} else if (sql[i] === "/" && sql[i + 1] === "*") {
 			const end = sql.indexOf("*/", i + 2);
 			i = end < 0 ? len : end + 2;
-			continue;
-		}
-		break;
+		} else break;
 	}
-	return sql.slice(i);
+	return i;
 }
+
+const stripLeadingSqlNoise = (sql: string): string => sql.slice(skipSqlNoise(sql, 0));
 
 function leadingSqlKeyword(sql: string): string {
 	let rest = stripLeadingSqlNoise(sql);
@@ -860,16 +940,111 @@ function assertOnlyMainDatabase(db: Database): void {
 	}
 }
 
-type SqlFile = { path: string; name: string; statements: string[] };
-/** The files a database was made from, and those that were not run, or not in full. */
-type Seeded = { files: string[]; notRun: { name: string; why: string; names: (table: string) => boolean }[] };
+/** What a statement does to a table or a view, so far as the choice and the order of the files hang on it. */
+type Deed = {
+	does: "make" | "view" | "fill" | "delete" | "drop" | "rename" | "change";
+	table: string;
+	/** The name as it is written. */
+	name: string;
+	/** CREATE TABLE IF NOT EXISTS: it makes the table only where nobody else has. */
+	gives?: boolean;
+	/** The column that goes away, or the name that the table is given. */
+	column?: string;
+	to?: string;
+};
 
-/** Words that open, close or undo a transaction. A file is run in one of the runner's own. */
-const TRANSACTION_WORDS = new Set(["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"]);
-const TAKES_AWAY_RE = /\b(?:DROP|DELETE|RENAME)\b/i;
-/** The table that a statement writes rows to, as SQLite names it in "table … already exists". */
-const ROWS_OF_RE = /^(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+("[^"]+"|\[[^\]]+\]|`[^`]+`|[\w$#]+)/i;
-const plainName = (name: string) => name.replace(/^["'`[]|["'`\]]$/g, "").toLowerCase();
+const DEEDS: [Deed["does"], RegExp][] = [
+	["fill", startsWith("(?:INSERT|REPLACE)(?: OR \\w+)?(?: INTO)? <name>")],
+	["change", startsWith("UPDATE(?: OR \\w+)? <name>")],
+	["delete", startsWith("DELETE(?: FROM)? <name>")],
+	["drop", startsWith("DROP (?:TABLE|VIEW)(?: IF EXISTS)? <name>")],
+	["view", startsWith("CREATE VIEW(?: IF NOT EXISTS)? <name>")],
+	["change", startsWith("CREATE(?: (?:UNIQUE|TEMP|TEMPORARY))? (?:INDEX|TRIGGER) [\\s\\S]*? ON <name>")],
+];
+const MAKES = startsWith("CREATE(?: VIRTUAL)? TABLE( IF NOT EXISTS)? <name>");
+const ALTERS = startsWith("ALTER TABLE <name>(?: (?:DROP|RENAME)\\b(?! CONSTRAINT\\b)(?: COLUMN\\b)?( TO\\b)? <name>)?");
+
+/** A name as it is written, without its owner's before it and without quotes. */
+const lastName = (name: string) => new RegExp(`${ONE_NAME}$`, "u").exec(name)![0].replace(/^["`[]|["`\]]$/g, "");
+
+function deedOf(code: string): Deed | undefined {
+	const deed = (does: Deed["does"], name: string, more: Partial<Deed> = {}): Deed => ({ does, name: lastName(name), table: lastName(name).toLowerCase(), ...more });
+	const made = MAKES.exec(code);
+	if (made) return deed("make", made[2]!, { gives: Boolean(made[1]) });
+	const altered = ALTERS.exec(code);
+	if (altered) {
+		const [, table, to, name] = altered;
+		return deed(to ? "rename" : "change", table!, name ? (to ? { to: lastName(name) } : { column: lastName(name) }) : {});
+	}
+	for (const [does, starts] of DEEDS) {
+		const name = starts.exec(code)?.[1];
+		if (name) return deed(does, name);
+	}
+	// WITH … INSERT INTO: what it does comes after what it names.
+	if (/^WITH\b/i.test(code)) for (const { index } of code.matchAll(/\b(?:INSERT|REPLACE|UPDATE|DELETE)\s/gi)) return deedOf(code.slice(index));
+	return undefined;
+}
+
+type SqlFile = {
+	path: string;
+	name: string;
+	statements: (SqlStatement & { deed?: Deed })[];
+	/** It lies in the `database` folder. */
+	forRuns: boolean;
+	/** The tables it makes. `own`: whether another file has made one or not. */
+	makes: Map<string, { code: string; name: string; own: boolean }>;
+	fills: Set<string>;
+	touches: Set<string>;
+	/** The tables and views that are there once it has run, so far as it can be read. */
+	brings: Set<string>;
+	/** The tables it has to leave alone, and why. `reads`: also those of its statements that only name the table. */
+	leaves: Map<string, { why: string; reads?: boolean }>;
+	/** The tables it has made itself so far. */
+	made: Set<string>;
+	/** The tables it goes on without. */
+	without: Set<string>;
+	/** The statement to go on with. */
+	at: number;
+	why?: string;
+	done?: boolean;
+};
+
+function readSqlFile(path: string, name: string, sql: string): SqlFile {
+	const statements = readSqlStatements(sql).map((statement) => ({ ...statement, deed: statement.kind ? undefined : deedOf(statement.code) }));
+	const file: SqlFile = {
+		...{ path, name, statements, forRuns: isMadeForRuns(path), at: 0 },
+		...{ makes: new Map(), leaves: new Map(), fills: new Set(), touches: new Set(), brings: new Set(), made: new Set(), without: new Set() },
+	};
+	const dropped = new Set<string>();
+	for (const { code, deed } of statements) {
+		if (!deed) continue;
+		const { does, table } = deed;
+		if (does === "make") {
+			// One that is changed or filled first is another file's.
+			const first = !file.touches.has(table) || dropped.has(table);
+			if (!file.makes.has(table)) file.makes.set(table, { code, name: deed.name, own: first && (!deed.gives || dropped.has(table)) });
+		} else if (does === "drop") {
+			// Made and dropped again: a table to work with, not one of the project's.
+			file.makes.delete(table);
+			if (!file.touches.has(table)) dropped.add(table);
+		} else if (does === "fill") file.fills.add(table);
+		file.touches.add(table);
+		if (does === "make" || does === "view") file.brings.add(table);
+		if (deed.to) file.brings.add(deed.to.toLowerCase());
+	}
+	return file;
+}
+
+/** The files a database was made from, and those that were not run, or not in full. */
+type Seeded = { files: string[]; notRun: { name: string; why: string; unread?: boolean; names: (table: string) => boolean }[] };
+
+function addTo(map: Map<string, SqlFile[]>, table: string, file: SqlFile) {
+	const files = map.get(table);
+	if (files) files.push(file);
+	else map.set(table, [file]);
+}
+
+const isOnlyOne = (files: readonly SqlFile[] | undefined, file: SqlFile) => files?.length === 1 && files[0] === file;
 
 /** Some names and how many more there are: "a.sql, b.sql and 4 more". */
 function someOf(names: readonly string[], most: number): string {
@@ -877,91 +1052,219 @@ function someOf(names: readonly string[], most: number): string {
 	return shown.length < 2 ? shown.join("") : `${shown.slice(0, -1).join(", ")} and ${shown.at(-1)}`;
 }
 
-/** What the database holds: its tables and views, with their columns and how many rows there are. */
-function contentsOf(db: Database): Map<string, { columns: string[]; rows: number }> {
-	const all = db.query("SELECT name, type FROM main.sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'").all() as { name: string; type: string }[];
-	return new Map(
-		all.map(({ name, type }) => {
-			if (type === "view") return [name, { columns: [], rows: 0 }];
-			const columns = (db.query(`PRAGMA main.table_xinfo(${quoteSqliteIdent(name)})`).all() as { name: string }[]).map((c) => c.name);
-			const { c: rows } = db.query(`SELECT COUNT(*) AS c FROM main.${quoteSqliteIdent(name)}`).get() as { c: number };
-			return [name, { columns, rows: Number(rows) }];
-		}),
-	);
+/**
+ * Where several files have the same table, chooses the one it comes from. What the others have for it is left alone.
+ * What the files in `database` make and fill comes from there alone. Else one file makes the table: rather one that
+ * leaves it not empty, then one in `database`, then the first. CREATE TABLE IF NOT EXISTS gives way, and its rows
+ * are added. Gives the file that makes each such table.
+ */
+function chooseMakers(files: readonly SqlFile[], canBeMade: (code: string) => boolean): Map<string, SqlFile> {
+	const tables = new Map<string, SqlFile[]>();
+	for (const file of files) for (const table of file.touches) addTo(tables, table, file);
+	const chosen = new Map<string, SqlFile>();
+	for (const [table, touching] of tables) {
+		const makers = touching.filter((file) => file.makes.has(table));
+		if (touching.length < 2 || !makers.length) continue;
+		const able = new Set(makers.filter((file) => canBeMade(file.makes.get(table)!.code)));
+		const leave = (file: SqlFile, to: SqlFile) => file.leaves.set(table, { why: `${to.makes.get(table)!.name} comes from ${to.name}` });
+		const fillers = touching.filter((file) => file.fills.has(table));
+		const forRuns = makers.filter((file) => file.forRuns && able.has(file));
+		const own = makers.filter((file) => file.makes.get(table)!.own);
+		if (forRuns.length && fillers.some((file) => file.forRuns)) {
+			const first = forRuns.find((file) => own.includes(file)) ?? forRuns[0]!;
+			chosen.set(table, first);
+			for (const file of touching) if (!file.forRuns) leave(file, first);
+			continue;
+		}
+		const isOwn = new Set(own);
+		const filledByOthers = fillers.some((file) => !isOwn.has(file));
+		const rank = (file: SqlFile) => 2 * Number(filledByOthers || file.fills.has(table)) + Number(file.forRuns);
+		const first = own.filter((file) => able.has(file)).reduce<SqlFile | undefined>((best, file) => (best && rank(best) >= rank(file) ? best : file), undefined);
+		if (!first) continue;
+		chosen.set(table, first);
+		for (const file of own) {
+			// Those in `database` may take from each other. And the only rows there are are taken, whoever makes the table.
+			if (file !== first && !(file.forRuns && first.forRuns) && !isOnlyOne(fillers, file)) leave(file, first);
+		}
+	}
+	return chosen;
 }
 
-/** The first thing that was there before and is not any more. */
-function takenAway(before: ReturnType<typeof contentsOf>, after: ReturnType<typeof contentsOf>): string | undefined {
-	for (const [name, was] of before) {
-		const is = after.get(name);
-		if (!is) return name;
-		const column = was.columns.find((c) => !is.columns.includes(c));
-		if (column) return `${name}.${column}`;
-		if (is.rows < was.rows) return `rows of ${name}`;
+/** The words of a statement without comments, and written one way: the same in two files is the same thing twice. */
+const sameWords = (code: string) =>
+	(code.match(/--[^\n]*|\/\*[^*]*(?:\*(?!\/)[^*]*)*\*\/|'[^']*(?:''[^']*)*'|"[^"]*"|[\p{L}\p{N}_$#@.]+|\S/gu) ?? [])
+		.filter((word) => !/^(?:--|\/\*)/.test(word))
+		.map((word) => (/^['"]/.test(word) ? word : word.toLowerCase()))
+		.join(" ");
+
+/** The names in a statement, not what stands in its texts and comments. */
+const namesIn = (code: string) => new Set((code.match(/--[^\n]*|\/\*[^*]*(?:\*(?!\/)[^*]*)*\*\/|'[^']*(?:''[^']*)*'|[\p{L}\p{N}_$#]+/gu) ?? []).map((word) => word.toLowerCase()));
+
+/** What a run's database is made with: the tables that are there, with the file that made each, and the rows already put in. */
+type Seeding = {
+	db: Database;
+	there: Map<string, { name: string; by: SqlFile }>;
+	chosen: Map<string, SqlFile>;
+	/** The files still to be run that may bring a table. */
+	toCome: Map<string, number>;
+	/** The files that fill a table, without those that leave it alone. */
+	fillers: Map<string, SqlFile[]>;
+	/** The words of each INSERT, and the file it was run from. Only for tables that several files fill. */
+	filled: Map<string, Map<string, SqlFile>>;
+};
+
+type TableContents = { columns: string[]; rows: number };
+const columnsOf = (db: Database, name: string) => (db.query(`PRAGMA main.table_xinfo(${quoteSqliteIdent(name)})`).all() as { name: string }[]).map((c) => c.name);
+
+function contentsOf({ db, there }: Seeding, table: string): TableContents | undefined {
+	const name = there.get(table)?.name;
+	if (name === undefined) return undefined;
+	const { c: rows } = db.query(`SELECT COUNT(*) AS c FROM main.${quoteSqliteIdent(name)}`).get() as { c: number };
+	return { columns: columnsOf(db, name), rows: Number(rows) };
+}
+
+/** What was there before and is not any more. */
+function takenAway(name: string, was: TableContents, is: TableContents | undefined): string | undefined {
+	if (!is) return name;
+	const column = was.columns.find((c) => !is.columns.includes(c));
+	if (column) return `${name}.${column}`;
+	return is.rows < was.rows ? `rows of ${name}` : undefined;
+}
+
+const takes = (what: string) => ({ why: `it takes away ${what}, which another file made`, reads: true });
+
+/**
+ * The tables of other files that a file may take something away from. One that it is sure to take away from it leaves
+ * alone from the start. The rest is seen when it has run: it may put back what it deletes.
+ */
+function tablesAtRisk({ db, there }: Seeding, file: SqlFile): string[] {
+	if (file.forRuns) return [];
+	const atRisk = new Set<string>();
+	for (const { deed } of file.statements.slice(file.at)) {
+		if (!deed || file.made.has(deed.table) || file.leaves.has(deed.table)) continue;
+		const { does, table, column } = deed;
+		const is = there.get(table);
+		if (!is || !(does === "drop" || does === "rename" || does === "delete" || column)) continue;
+		if (does === "delete" || (!column && file.brings.has(table))) atRisk.add(table);
+		else if (!column) file.leaves.set(table, takes(is.name));
+		else {
+			const name = columnsOf(db, is.name).find((c) => c.toLowerCase() === column.toLowerCase());
+			if (name) file.leaves.set(table, takes(`${is.name}.${name}`));
+		}
 	}
-	return undefined;
+	return [...atRisk].filter((table) => !file.leaves.has(table));
 }
 
 /**
- * Runs one file, all of it or, when it has to wait for a table another file may still make, none of it. `absent` are
- * the tables no file makes. A statement that fails does not stop the file: it can be written for another database.
+ * Runs a file from where it stopped, up to its end or to a statement that needs a table another file may still bring.
+ * Gives that table. A statement that fails does not stop the file: it can be written for another database.
  */
-function runSqlFile(db: Database, { path, statements }: SqlFile, absent: ReadonlySet<string>): { waitsFor?: string; why?: string } {
-	const before = !isMadeForRuns(path) && statements.some((stmt) => TAKES_AWAY_RE.test(stmt)) ? contentsOf(db) : null;
-	const there = new Set((db.query("SELECT name FROM main.sqlite_master").all() as { name: string }[]).map((t) => t.name.toLowerCase()));
-	const madeElsewhere = new Set<string>();
-	let why: string | undefined;
-	const undo = () => {
-		if (db.inTransaction) db.exec("ROLLBACK TO sql_file; RELEASE sql_file;");
-	};
-	db.exec("SAVEPOINT sql_file;");
-	for (const stmt of statements) {
-		const word = leadingSqlKeyword(stmt);
-		// A question puts nothing into the database, and a file's own transaction would end the one it is run in.
-		if (word === "SELECT" || TRANSACTION_WORDS.has(word)) continue;
-		const rowsOf = ROWS_OF_RE.exec(stripLeadingSqlNoise(stmt))?.[1];
-		// Its table is another file's, with that file's rows: these would be there a second time.
-		if (rowsOf && madeElsewhere.has(plainName(rowsOf))) continue;
-		try {
-			assertSafeLocalSqlStatement(stmt, true);
-			const q = db.query(stmt);
+function runSqlFile(seeding: Seeding, file: SqlFile): string | undefined {
+	const { db, there, chosen, toCome, fillers, filled } = seeding;
+	for (;;) {
+		const { at, why } = file;
+		const before = tablesAtRisk(seeding, file).map((table) => ({ table, name: there.get(table)!.name, was: contentsOf(seeding, table)! }));
+		const back: (() => void)[] = [];
+		const keep = <T,>(map: Map<string, T>, key: string, value: T | undefined) => {
+			const was = map.get(key);
+			back.push(() => (was === undefined ? map.delete(key) : map.set(key, was)));
+			if (value === undefined) map.delete(key);
+			else map.set(key, value);
+		};
+		let waitsFor: string | undefined;
+		db.exec("SAVEPOINT sql_file;");
+		for (; file.at < file.statements.length; file.at++) {
+			const { code, kind, deed } = file.statements[file.at]!;
+			const word = leadingSqlKeyword(code);
+			// A question puts nothing into the database, and a file's own transaction would end the one it is run in.
+			if (word === "SELECT" || kind === "transaction") continue;
+			const left = (deed && file.leaves.get(deed.table)) ?? leftUnread(file, code);
+			if (left) {
+				if (!deed?.gives) file.why ??= left.why;
+				continue;
+			}
+			const table = deed?.table ?? "";
+			const maker = chosen.get(table);
+			if (deed?.gives && maker && maker !== file && !maker.done && !there.has(table) && !file.without.has(table)) {
+				waitsFor = table;
+				break;
+			}
+			const words = deed?.does === "fill" && filled.has(table) ? sameWords(code) : "";
+			const twin = words ? filled.get(table)!.get(words) : undefined;
+			if (twin && twin !== file) {
+				file.why ??= `its rows for ${deed!.name} are in ${twin.name} too`;
+				continue;
+			}
+			let changes = 0;
 			try {
-				q.run();
-			} finally {
-				q.finalize();
+				assertSafeLocalSqlStatement(code, true);
+				const statement = db.prepare(code);
+				try {
+					// SQLite reads no further than to the first `;` of a block, and would run what is there.
+					if (kind === "block") throw new Error("SQLite does not run a block of statements");
+					changes = statement.run().changes;
+				} finally {
+					statement.finalize();
+				}
+			} catch (e: any) {
+				const message = String(e?.message ?? e);
+				// To drop what is not there is to start afresh.
+				if (word === "DROP" && /^no such /.test(message)) continue;
+				const missing = /^no such table: (?:.*\.)?(.+)$/.exec(message)?.[1]?.toLowerCase();
+				if (missing && !file.without.has(missing) && (toCome.get(missing) ?? 0) > Number(file.brings.has(missing))) {
+					waitsFor = missing;
+					break;
+				}
+				const by = deed?.does === "make" && / already exists$/.test(message) ? there.get(table)?.by : undefined;
+				const comes = by && by !== file ? { why: `${deed!.name} comes from ${by.name}` } : undefined;
+				if (comes && !isOnlyOne(fillers.get(table), file)) file.leaves.set(table, comes);
+				file.why ??= comes?.why ?? message;
+				continue;
 			}
-		} catch (e: any) {
-			const message = String(e?.message ?? e);
-			const missing = /^no such table: (.+)$/.exec(message)?.[1];
-			// To drop what is not there is to start afresh.
-			if (word === "DROP" && /^no such /.test(message)) continue;
-			if (missing && !absent.has(missing.toLowerCase())) {
-				undo();
-				return { waitsFor: missing.toLowerCase() };
+			if (!deed) continue;
+			if ((deed.does === "make" || deed.does === "view") && !there.has(table)) {
+				keep(there, table, { name: deed.name, by: file });
+				file.made.add(table);
+			} else if (deed.does === "drop" || deed.does === "rename") {
+				keep(there, table, undefined);
+				if (deed.to) keep(there, deed.to.toLowerCase(), { name: deed.to, by: file });
+				if (deed.to && file.made.has(table)) file.made.add(deed.to.toLowerCase());
 			}
-			const twice = /^table (.+) already exists$/.exec(message)?.[1];
-			if (twice && there.has(plainName(twice))) madeElsewhere.add(plainName(twice));
-			why ??= message;
+			// What was taken out may be put in again.
+			if (filled.has(table) && (deed.does === "drop" || deed.does === "rename" || (deed.does === "delete" && changes > 0))) keep(filled, table, new Map());
+			if (words && !twin) keep(filled.get(table)!, words, file);
 		}
+		const lost = waitsFor === undefined ? before.flatMap(({ table, name, was }) => ({ table, what: takenAway(name, was, contentsOf(seeding, table)) })).find(({ what }) => what) : undefined;
+		if (!lost && !(waitsFor !== undefined && before.length)) {
+			if (db.inTransaction) db.exec("RELEASE sql_file;");
+			return waitsFor;
+		}
+		if (db.inTransaction) db.exec("ROLLBACK TO sql_file; RELEASE sql_file;");
+		for (const undo of back.reverse()) undo();
+		Object.assign(file, { at, why });
+		if (!lost) return waitsFor;
+		// Once more, without what it has for that table.
+		file.leaves.set(lost.table, takes(lost.what!));
 	}
-	const lost = before && takenAway(before, contentsOf(db));
-	if (lost) {
-		undo();
-		return { why: `it takes away ${lost}, which another file made` };
-	}
-	if (db.inTransaction) db.exec("RELEASE sql_file;");
-	return { why };
+}
+
+/** Whether a statement names a table that its file is to leave alone altogether. */
+function leftUnread({ leaves }: SqlFile, code: string) {
+	const unread = [...leaves].filter(([, { reads }]) => reads);
+	if (!unread.length) return undefined;
+	const names = namesIn(code);
+	return unread.find(([table]) => names.has(table))?.[1];
 }
 
 /**
  * Makes the tables of a run from the project's .sql files. What is in them decides their order, not their names:
- * first those that make a table, then the others, and one that needs a table another makes after that one. The files
- * are the project's, not written for this: what SQLite does not take, or what would take away what another file made,
- * is left out, and the run goes on.
+ * first those that make a table, then the others, and one that needs a table another brings goes on after that one.
+ * The files are the project's, not written for this: what SQLite does not take is left out, and so is what is there
+ * twice (`chooseMakers`) or would take away what another file made. The run goes on.
  */
 function seedDatabase(db: Database, options: LocalSqlRunOptions): Seeded {
 	const roots = options.workspaceRoots?.length ? options.workspaceRoots : options.workspaceRoot ? [options.workspaceRoot] : [];
-	const notRun: Seeded["notRun"] = [];
+	const unread: Seeded["notRun"] = [];
 	const files: SqlFile[] = [];
 	const seen = new Set<string>();
 	let total = 0;
@@ -974,55 +1277,89 @@ function seedDatabase(db: Database, options: LocalSqlRunOptions): Seeded {
 		if (roots.length && !root) throw new Error(`SQL fixture path is outside the workspace: ${path}`);
 		const inRoot = root ? relative(root, path).replaceAll("\\", "/") : basename(path);
 		const name = root && roots.length > 1 ? `${basename(root)}/${inRoot}` : inRoot;
-		const leftOut = (why: string) => notRun.push({ name, why, names: () => false });
+		const leftOut = (why: string) => unread.push({ name, why, unread: true, names: () => false });
 		try {
 			const { size } = statSync(path);
 			if (size > MAX_SQL_FILE_BYTES) leftOut("it is over 4 MB");
 			else if (total + size > MAX_TOTAL_FIXTURE_BYTES) leftOut("with it the files are over 16 MB");
 			else {
-				files.push({ path, name, statements: splitSqlStatements(decode(readFileSync(path)).text) });
+				files.push(readSqlFile(path, name, decode(readFileSync(path)).text));
 				total += size;
 			}
 		} catch {
 			leftOut("it could not be read");
 		}
 	}
-	// Were the files that make no table to wait their turn, a later change to a table would come before its rows.
-	const makesTable = (file: SqlFile) => file.statements.some((stmt) => /^CREATE\s+(?:\w+\s+)*?TABLE\b/i.test(stripLeadingSqlNoise(stmt)));
-	const inOrder = [...files.filter(makesTable), ...files.filter((file) => !makesTable(file))];
-	let waiting = inOrder;
-	const absent = new Set<string>();
-	while (waiting.length) {
-		const still: SqlFile[] = [];
-		let first = "";
-		for (const file of waiting) {
-			const { waitsFor, why } = runSqlFile(db, file, absent);
-			if (waitsFor) {
-				still.push(file);
-				first ||= waitsFor;
-			} else if (why) {
-				notRun.push({ name: file.name, why, names: (table) => file.statements.some((stmt) => wordsOf(stmt).has(table.toLowerCase())) });
-			}
+	const chosen = chooseMakers(files, (code) => {
+		try {
+			db.prepare(code).finalize();
+			return true;
+		} catch (e: any) {
+			// Made from another table, which is not there yet.
+			return /^no such table/.test(String(e?.message));
 		}
-		// All that is left waits, so no file makes that table: the first goes on without it, and may make what the next waits for.
-		if (still.length === waiting.length) absent.add(first);
-		waiting = still;
+	});
+	const toCome = new Map<string, number>();
+	const fillers = new Map<string, SqlFile[]>();
+	for (const file of files) {
+		for (const table of file.leaves.keys()) file.brings.delete(table);
+		for (const table of file.brings) toCome.set(table, (toCome.get(table) ?? 0) + 1);
+		for (const table of file.fills) if (!file.leaves.has(table)) addTo(fillers, table, file);
 	}
-	return { files: inOrder.map((file) => file.name), notRun };
-}
+	const filled = new Map([...fillers].filter(([, those]) => those.length > 1).map(([table]) => [table, new Map<string, SqlFile>()]));
+	const seeding: Seeding = { db, chosen, toCome, fillers, filled, there: new Map() };
 
-const wordsOf = (sql: string) => new Set(sql.toLowerCase().match(/[\p{L}\p{N}_$#]+/gu) ?? []);
+	// Were the files that make no table to wait their turn, a later change to a table would come before its rows.
+	const makesTable = (file: SqlFile) => file.statements.some(({ deed }) => deed?.does === "make");
+	const inOrder = [...files.filter(makesTable), ...files.filter((file) => !makesTable(file))];
+	const todo = [...inOrder];
+	const waiting = new Map<SqlFile, string>();
+	const waitingFor = new Map<string, SqlFile[]>();
+	for (;;) {
+		let file = todo.shift();
+		if (!file) {
+			// All that is left waits for one another: one goes on whose table is there by now, or the first goes on without it.
+			const next = [...waiting].find(([, table]) => seeding.there.has(table)) ?? [...waiting][0];
+			if (!next) break;
+			file = next[0];
+			file.without.add(next[1]);
+			waiting.delete(file);
+		}
+		const table = runSqlFile(seeding, file);
+		if (table !== undefined) {
+			waiting.set(file, table);
+			addTo(waitingFor, table, file);
+			continue;
+		}
+		file.done = true;
+		const woken: SqlFile[] = [];
+		for (const brought of file.brings) {
+			toCome.set(brought, toCome.get(brought)! - 1);
+			for (const other of waitingFor.get(brought) ?? []) if (waiting.get(other) === brought && waiting.delete(other)) woken.push(other);
+			waitingFor.delete(brought);
+		}
+		todo.unshift(...woken);
+	}
+	const notRun = inOrder.flatMap(({ name, why, statements }) =>
+		why === undefined ? [] : [{ name, why, names: (table: string) => statements.some(({ code }) => namesIn(code).has(table)) }],
+	);
+	return { files: inOrder.map((file) => file.name), notRun: [...unread, ...notRun] };
+}
 
 /** The one line about the files that were not run, or not in full. */
 const noteOf = ({ notRun }: Seeded) => (notRun.length ? `Not run in full: ${someOf(notRun.map(({ name, why }) => `${name} (${why})`), 3)}.` : undefined);
 
 /** What is said when a table is missing in the end: what the run was made of, and what to do. */
-function missingTable(table: string, { files, notRun }: Seeded, chosen: boolean): string {
+function missingTable(said: string, { files, notRun }: Seeded, chosen: boolean): string {
+	const table = said.replace(/^main\./i, "");
 	const none = `There is no table ${table} in this run`;
-	const named = notRun.find((each) => each.names(plainName(table.split(".").at(-1)!)));
+	const named = notRun.find((each) => each.names(table.split(".").at(-1)!.toLowerCase()));
 	if (named) return `${none}. ${named.name} names it, but was not run in full: ${named.why}. The run was made of ${someOf(files, 6)}.`;
+	const unread = notRun.filter((each) => each.unread).map(({ name, why }) => `${name} (${why})`);
+	const notRead = unread.length ? ` Not read: ${someOf(unread, 3)}.` : "";
+	if (!files.length && notRead) return `${none}.${notRead} Put its CREATE TABLE into a smaller .sql file.`;
 	if (!files.length) return chosen ? `${none}: no file is ticked under SQL Fixtures.` : `${none}: the schema folder has no .sql file. Put its CREATE TABLE into one there.`;
-	return `${none}, which was made of ${someOf(files, 6)}. Put its CREATE TABLE into a .sql file of the schema folder${chosen ? ", or tick the file that has it under SQL Fixtures" : ""}.`;
+	return `${none}, which was made of ${someOf(files, 6)}.${notRead} Put its CREATE TABLE into a .sql file of the schema folder${chosen ? ", or tick the file that has it under SQL Fixtures" : ""}.`;
 }
 
 const SSL_DS_ERROR =
