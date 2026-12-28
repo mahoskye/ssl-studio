@@ -380,6 +380,8 @@ and crash recovery.
 | `2026-12-27` | Command list | Our names only | VS Code's names find the commands too, and a name typed out comes first (`REQ-08`). |
 | `2026-12-27` | Chart beside commits | Palette in its place | Source control stays in the side panel when a chart comes to the front (`REQ-03`). |
 | `2026-12-27` | Changed on disk | Card until closed | The notice goes in time, as others do; the tab and the line over the text say it (`REQ-16`). |
+| `2026-12-27` | Place of a notice | Over the Stop button | Notices stand beside the panel at the right, and never lie over it (`REQ-16`). |
+| `2026-12-27` | Save, nothing typed | Asked which to keep | Changed on the disk only, the file is read anew and nothing is asked (`REQ-16`). |
 
 ---
 

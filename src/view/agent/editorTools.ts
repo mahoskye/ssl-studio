@@ -3,7 +3,7 @@
 import { createStore, flush, snapshot } from "solid-js";
 import { room } from "../../shared/contextBudget";
 import { namesSaid } from "../../shared/gitStatus";
-import type { EditorAnswer, EditorCall } from "../../shared/editorTools";
+import { ANSWER_MS, type EditorAnswer, type EditorCall } from "../../shared/editorTools";
 import { baseName } from "../../shared/paths";
 import { OS } from "../../shared/osWords";
 import { formatDiagnosticWithHint } from "../../shared/sslStarterPack";
@@ -25,7 +25,7 @@ import { CHANGED_BACK } from "./feed";
 import { passageReplaced } from "./logic";
 import { listener } from "./listener";
 import { agentIsOut, placesIn, someOfAgent, stretches, theirLines, withTheirs } from "./theirLines";
-import { agent, budgetNow, editorStep, endTurn, safely, sameStretch, turnInEditors } from "./store";
+import { agent, budgetNow, doingNow, editorStep, endTurn, notMade, safely, sameStretch, turnInEditors } from "./store";
 
 /** What one reading brings to a small model, in characters. A larger one has room for more (ADR 0073). */
 const READ_CHARS = 8_000;
@@ -525,7 +525,7 @@ const typing = () => {
 };
 
 /** Carries out one call of the agent. `wanted` says whether its turn is still the one that is out. */
-export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "args">, wanted: () => boolean = () => true): Promise<EditorAnswer> {
+export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "args">, wanted: () => boolean = () => true, came = performance.now()): Promise<EditorAnswer> {
 	if (name === "search") {
 		const sought = typeof args.text === "string" ? args.text.trim() : "";
 		if (!sought) return failed("Give the text to look for.");
@@ -561,9 +561,14 @@ export async function runEditorTool({ name, args }: Pick<EditorCall, "name" | "a
 	const rel = relativeInWorkspace(path).replace(/\\/g, "/");
 	// The line or cell that somebody is typing in stays theirs until they leave it.
 	if ((name === "edit" || name === "create") && documents.has(path) && boxOpen(path)) {
-		if (!(await boxLeft(path, waits.typing))) {
-			editorStep(`Not changed, as you are typing in it: ${short(rel)}`, "change");
-			return failed(`The person is typing in ${rel} at this moment, so nothing was changed. Go on with something else and make this change after it. If it still cannot be made, say so in your answer.`);
+		doingNow(`Waiting until you leave the line or cell you are typing in (${baseName(path)})…`);
+		// Counted from when the call came: of several that wait one after another, the last had no time left to be answered in.
+		const left = await boxLeft(path, () => wanted() && performance.now() - came < waits.typing);
+		doingNow("");
+		if (!left) {
+			if (!wanted()) return failed(STOPPED);
+			notMade(short(rel));
+			return { ...failed(`NOT CHANGED: the person is typing in ${rel} at this moment. The file is as it was. Go on with something else and make this change after it. If it still cannot be made, tell the person that ${rel} is not changed yet, and why.`), later: true };
 		}
 		await fileChangedOnDisk(path, { treeAfter: true });
 	}
@@ -659,6 +664,7 @@ async function changeTo(path: string, rel: string, now: string, next: string, wa
 	const known = readSoFar.get(path);
 	const put = await putIn(path, next, now, problems);
 	if (!put) return failed(`${rel} could not be changed. Read it again.`);
+	notMade(short(rel), false);
 	// What it changed itself it knows as well, and of the rest what it knew before.
 	if (known?.text === plain(now)) readSoFar.set(path, { text: plain(put.after), lines: knownOn(knownOn(known.lines, now, next, true), next, put.after, false) });
 	stepOn(rel, now, put.after);
@@ -679,10 +685,12 @@ on("agent", ({ type, data }) => {
 	const turn = turnInEditors(call.sessionID);
 	// Another window's question: that one answers.
 	if (!turn) return;
-	const wanted = () => turnInEditors(call.sessionID) === turn;
+	const came = performance.now();
+	// Nobody hears the answer of one that took too long: the agent was told that it failed, so nothing is changed by it.
+	const wanted = () => turnInEditors(call.sessionID) === turn && performance.now() - came < ANSWER_MS;
 	last = last.then(async () => {
 		if (listening?.turn !== turn) listening = { turn, session: call.sessionID ?? "", ...listener(endTurn) };
-		const answer = !wanted() ? failed(STOPPED) : (listening.refusal(call) ?? listening.hear(call, await runEditorTool(call, wanted).catch((e) => failed(String(e?.message ?? e)))));
+		const answer = !wanted() ? failed(STOPPED) : (listening.refusal(call) ?? listening.hear(call, await runEditorTool(call, wanted, came).catch((e) => failed(String(e?.message ?? e)))));
 		await backend.agent("editorAnswer", [{ id: call.id, ...answer }]).catch(() => {});
 	});
 });

@@ -29,11 +29,12 @@ view while it is open."
 - **A view chosen by hand meanwhile stays,** in the half it was chosen in.
 - **Nobody shuts a box that somebody else is at.** A line in the blocks, a cell,
   a property, the words of a step: whoever changes the file unasked waits until
-  that box is left. The view turns to text then, and a file that changed on the
+  that box is left; the caret in it is enough, typed or not. The view turns to text then, and a file that changed on the
   disk is read then. What was typed is an unsaved change by that time, and the
   file is marked as changed on both sides like any other. The agent's edit waits
-  for half a minute; after that the agent is told that nothing was changed, and
-  why. Words that have no place any more are given back in a notice, to copy.
+  for half a minute, and the panel says what it waits for; after that the agent is
+  told that nothing was changed, and why, and a line of the app's own below its
+  answer names the file. Words that have no place any more are given back in a notice, to copy.
 - **Where git cannot answer for a moment, nothing turns.** A lock file is no
   word on a conflict.
 

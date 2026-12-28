@@ -28,7 +28,10 @@ export const EDITOR_TOOLS = [
 
 export type EditorToolName = (typeof EDITOR_TOOLS)[number]["name"];
 export type EditorCall = { id: string; name: EditorToolName; args: Record<string, unknown>; /** The session whose turn asked. */ sessionID?: string };
-export type EditorAnswer = { text: string; failed?: boolean };
+/** `later`: it can be asked for again as it is, for only the moment was wrong. */
+export type EditorAnswer = { text: string; failed?: boolean; later?: boolean };
+/** How long a call is waited for, in milliseconds: longer than a check of a large script takes. A window that is gone answers nothing. */
+export const ANSWER_MS = 60_000;
 
 /** Those that change nothing: all that an agent which only reads is given. */
 export const READING_EDITOR_TOOLS: readonly EditorToolName[] = ["read", "search", "reference", "check"];

@@ -48,6 +48,8 @@ export function listener(end: (why: string) => void) {
 				looks = again = refused = 0;
 				return answer;
 			}
+			// Asked again it is no going round in circles, and "if it is done, say what you made" had it say that it was.
+			if (answer.later) return answer;
 			const call = JSON.stringify([name, args]);
 			looks++;
 			const before = said.get(call);

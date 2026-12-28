@@ -88,6 +88,7 @@ export function createDraftAnswer(props: { value: string; resetKey?: string; dis
 	const [dirtyDraft, setDirtyDraft] = createSignal<string | null>(null);
 	let dirty = false;
 	let latestText = "";
+	let caret = false;
 	let activeKey = untrack(() => props.resetKey ?? "");
 	createEffect(
 		() => [props.resetKey ?? "", props.value] as const,
@@ -135,9 +136,11 @@ export function createDraftAnswer(props: { value: string; resetKey?: string; dis
 				props.onCommit(latestText);
 			},
 			() => dirty,
+			{ open: () => caret || dirty },
 		),
 	);
 	return {
+		handleFocus: () => void (caret = true),
 		shown: () => dirtyDraft() ?? draft(),
 		isDirty: () => dirty,
 		handleInput(text: string) {
@@ -160,6 +163,7 @@ export function createDraftAnswer(props: { value: string; resetKey?: string; dis
 			commit(el);
 		},
 		handleBlur(el: { value: string; isConnected: boolean }) {
+			caret = false;
 			if (!dirty) return;
 			commit(el);
 		},
@@ -175,6 +179,7 @@ export function DraftAnswerInput(props: { value: string; resetKey?: string; aria
 			aria-label={props.ariaLabel}
 			disabled={Boolean(props.disabled)}
 			readonly={Boolean(props.disabled)}
+			onFocus={ctl.handleFocus}
 			onInput={(e) => ctl.handleInput(e.currentTarget.value)}
 			onKeyDown={(e) => {
 				if (e.isComposing || e.keyCode === 229) return;

@@ -2032,7 +2032,7 @@ export function MarkdownInspector() {
 								},
 								// Only while the box has text the document does not: an open box with nothing held keeps no window open.
 								() => Boolean(box && box.value !== yamlBoxWritten),
-								{ of: () => yamlBoxDoc?.path },
+								{ of: () => yamlBoxDoc?.path, open: () => Boolean(box) && document.activeElement === box && document.hasFocus() },
 							);
 							// And when the box itself is taken away. A microtask later, because that is inside an update; and
 							// for the document the box was open on, which may not be the one shown by then.

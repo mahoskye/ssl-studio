@@ -172,6 +172,13 @@ describe("an agent that is done and goes on asking", () => {
 		call(other(3), { text: "news" });
 		expect(ended).toHaveLength(1);
 	});
+	test("asks for a change once more that only came at a wrong moment, and is not told to say that it is done", () => {
+		const { ended, call } = turn();
+		const wait = { text: "NOT CHANGED: the person is typing in it.", failed: true, later: true };
+		for (let i = 0; i < 9; i++) expect(call(edit, wait)).toEqual(wait);
+		expect(ended).toEqual([]);
+	});
+
 	test("a change starts the count anew, and another answer is news", () => {
 		const { ended, call } = turn();
 		for (let i = 0; i < 40; i++) {

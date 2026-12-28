@@ -246,6 +246,8 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-27` | A silent server | No edit was made | The agent's edit is made after some 8 seconds, and is told that it was not checked. |
 | `2026-12-27` | A data file's faults | All called new | Only what the agent's edit brought is named beside its change. |
 | `2026-12-27` | Two browser tabs | A long list was lost | A list too long to be stored stays, and the marks go with what the other tab kept. |
+| `2026-12-27` | Waits for you | “Writing a change…” | The panel says that it waits until the line or cell you type in is left (`REQ-21`). |
+| `2026-12-27` | Change not made | Claimed as made | A line of the app's own below the answer names what was not changed, and why (`REQ-21`). |
 
 ## 6. Verification & Traceability
 

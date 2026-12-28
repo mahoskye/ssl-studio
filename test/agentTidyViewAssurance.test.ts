@@ -330,7 +330,7 @@ const {
 	writeSavedThreads,
 	budgetNow,
 	checkedTurnLevel,
-	endTurn,
+	doingNow, endTurn, notMade,
 	interrupt,
 } = await import("../src/view/agent/store");
 const { waitSaid } = await import("../src/view/agent/Waited");
@@ -1730,6 +1730,25 @@ describe("Pass 1 QA Ratchets — Defects 1-4 (Red -> Green)", () => {
 		expect(prompts[1]).toEqual({ text: CLOSING_WORDS, keep: true, sessionID: "sess-circling", toolLimit: 2 });
 		expect(snapshot(agent).entries.at(-1)).toMatchObject({ role: "agent", text: "Changed a.ssl. Nobody has run it." });
 		expect(snapshot(agent).busy).toBe(false);
+		// What the person was typing in is not changed, whatever the answer says. The app says so below it.
+		let doing = "";
+		onAskStart = () => {
+			notMade("src/a.ssl");
+			notMade("src/b.ssl");
+			notMade("src/b.ssl", false);
+			doingNow("Waiting until you leave the line or cell you are typing in (a.ssl)…");
+			doing = snapshot(agent).doing;
+			nextReply = { sessionID: "sess-circling", text: "Changed a.ssl.", outcome: "succeeded", tokens: { input: 5, output: 5 } };
+		};
+		await askAbout("mend it", false, false);
+		expect(doing).toBe("Waiting until you leave the line or cell you are typing in (a.ssl)…");
+		expect(snapshot(agent).entries.at(-1)).toMatchObject({ role: "note", text: "Not changed, as you were typing in it: src/a.ssl. Ask for it again when you are done there." });
+		expect(snapshot(agent).entries.at(-1)!.meta).toBeUndefined();
+		// The next turn has nothing of it.
+		nextReply = { sessionID: "sess-circling", text: "Done.", outcome: "succeeded", tokens: { input: 5, output: 5 } };
+		onAskStart = null;
+		await askAbout("mend it", false, false);
+		expect(snapshot(agent).entries.at(-1)!.text).toBe("Done.");
 		// One that says nothing then either is stopped, with the reason.
 		circling({ sessionID: "sess-circling", text: "", outcome: "interrupted" });
 		await askAbout("mend it", false, false);

@@ -114,6 +114,15 @@ describe("what is typed in a box is handed over before a save", () => {
 		expect(boxes).toContain("plan/PlanView.tsx");
 	});
 
+	test("a field that is written when it is left says when it has the caret", () => {
+		for (const [file, field, times] of [["panels/Palette.tsx", "field", 2], ["plan/PlanCodeDrilldown.tsx", "scripts", 1]] as const) {
+			const its = read(file);
+			for (const here of [true, false]) expect(its.split(`${field}.at(${here})`)).toHaveLength(times + 1);
+		}
+		expect(read("plan/PlanAssistant.tsx")).toContain("onFocus={ctl.handleFocus}");
+		expect(read("panels/MarkdownInspector.tsx")).toContain("open: () => Boolean(box) && document.activeElement === box && document.hasFocus()");
+	});
+
 	test("the boxes of a line, a condition, a property and a step's words hand over what they hold", () => {
 		const blocks = read("blocks/BlocksView.tsx");
 		expect(blocks.match(/opened\(el, untrack\(\(\) => [^,]+\), \(typed\) => commit(?:Edit|Condition)\((?:p|props)\.node, typed, true\)/g)).toHaveLength(3);

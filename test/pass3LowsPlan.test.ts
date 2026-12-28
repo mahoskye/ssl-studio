@@ -486,6 +486,7 @@ describe("a Palette field typed in and not left", () => {
 		const held = new Set<() => void>();
 		let setNode!: (node: { id: string; text: string }) => void;
 		let field!: ReturnType<typeof pendingField>;
+		let isOpen!: () => boolean;
 		const dispose = createRoot((done) => {
 			const [node, set] = createSignal(first);
 			setNode = set;
@@ -500,8 +501,9 @@ describe("a Palette field typed in and not left", () => {
 					onCommit: (text, key) => void handed.push([text, key]),
 				},
 				{
-					hold: (commit) => {
+					hold: (commit, _typed, what) => {
 						held.add(commit);
+						isOpen = what!.open;
 						return () => void held.delete(commit);
 					},
 				},
@@ -513,7 +515,7 @@ describe("a Palette field typed in and not left", () => {
 			setNode(node);
 			flush();
 		};
-		return { field, handed, held, select, dispose };
+		return { field, handed, held, select, dispose, isOpen: () => isOpen() };
 	};
 
 	test("hands its text to the node it was typed for when another node is selected", () => {
@@ -527,6 +529,19 @@ describe("a Palette field typed in and not left", () => {
 		expect(field.draft()).toBe("Tell the lab");
 		select({ id: "n6", text: "Done" });
 		expect(handed.length).toBe(1);
+	});
+
+	test("has somebody at it from the caret on, before anything is typed, and until what was typed is handed over", () => {
+		const { field, isOpen } = mount();
+		expect(isOpen()).toBe(false);
+		field.at(true);
+		expect(isOpen()).toBe(true);
+		field.at(false);
+		expect(isOpen()).toBe(false);
+		field.type("Read the gauge");
+		expect(isOpen()).toBe(true);
+		field.commit("Read the gauge");
+		expect(isOpen()).toBe(false);
 	});
 
 	test("does so when the next node says the very same thing", () => {

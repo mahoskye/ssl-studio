@@ -1,10 +1,8 @@
 // The server opencode takes the editor's tools from: MCP over HTTP, on this machine only and with a password of its own.
 // It carries nothing out. What is asked goes to the window, which has the text of the open files (ADR 0076).
 import { randomUUID } from "node:crypto";
-import { EDITOR_TOOLS, type EditorAnswer, type EditorCall } from "../shared/editorTools";
+import { ANSWER_MS, EDITOR_TOOLS, type EditorAnswer, type EditorCall } from "../shared/editorTools";
 
-/** Longer than a check of a large script takes. A window that is gone answers nothing. */
-const ANSWER_MS = 60_000;
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 
 export class EditorToolServer {

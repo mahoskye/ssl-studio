@@ -3453,6 +3453,7 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 		const [ansVal, setAnsVal] = createSignal("Old answer");
 		const [ansKey, setAnsKey] = createSignal("/ws/design/PlanA.plan.json#0");
 		const ansCommits: string[] = [];
+		const { activePath, boxOpen } = await import("../src/view/state");
 		let ctl!: ReturnType<typeof createDraftAnswer>;
 		const ansDiags = await captureSolidDiagnostics(() => {
 			const disposeAns = createRoot((d) => {
@@ -3479,6 +3480,16 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 			expect(ctl.shown()).toBe("User typing");
 			expect(ctl.isDirty()).toBe(true);
 			expect(ansCommits).toEqual([]);
+
+			// With the caret in it somebody is at it, before anything is typed.
+			const openIn = () => boxOpen(activePath()!);
+			ctl.handleEscape();
+			expect(openIn()).toBe(false);
+			ctl.handleFocus();
+			expect(openIn()).toBe(true);
+			ctl.handleBlur({ value: "Old answer", isConnected: true });
+			expect(openIn()).toBe(false);
+			ctl.handleInput("User typing");
 
 			// (b) User edits back to "Old answer" and blurs (browser skips onChange) -> handleBlur commits and clears dirtyDraft!
 			ctl.handleInput("Old answer");

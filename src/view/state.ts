@@ -615,15 +615,14 @@ export const boxOpen = (path: string) => [...pendingEdits.values()].some((each) 
 /**
  * Waits until nobody is at a box for this file any more. Whoever changes an open file unasked, the disk, a merge or the
  * agent, waits for this: a box that was shut under somebody's hands, wherever a word seemed to end, sent the rest of what
- * they typed into a list, another cell or the code. False where that takes longer than `within`, in milliseconds.
+ * they typed into a list, another cell or the code. Waits as long as `goesOn` says; false when somebody is still at one then.
  */
-export async function boxLeft(path: string, within = Infinity): Promise<boolean> {
-	const from = performance.now();
+export async function boxLeft(path: string, goesOn: () => boolean = () => true): Promise<boolean> {
 	for (let last = -Infinity; ; await new Promise((done) => setTimeout(done, 100))) {
 		const now = performance.now();
 		if (boxOpen(path)) last = now;
 		if (now - last >= BOX_LEFT) return true;
-		if (now - from > within) return false;
+		if (!goesOn()) return now !== last;
 	}
 }
 
@@ -3904,9 +3903,10 @@ export function split() {
 
 /**
  * The file on disk is not the one these edits started from. Nothing is written
- * until the user has chosen; says whether to go on and write.
+ * until the user has chosen; says whether to go on and write. Without an edit
+ * there is nothing to choose between: the disk has the text ("theirs").
  */
-async function settleConflict(doc: Doc, unasked?: (why: string, asks?: boolean) => void): Promise<boolean> {
+async function settleConflict(doc: Doc, unasked?: (why: string, asks?: boolean) => void): Promise<boolean | "theirs"> {
 	let disk;
 	try {
 		disk = await backend.read(doc.path);
@@ -3918,6 +3918,7 @@ async function settleConflict(doc: Doc, unasked?: (why: string, asks?: boolean) 
 	// Bytes where there was text have no text to compare: they are a change, whatever the empty text of them equals.
 	const turnedBytes = Boolean(disk.binary) && !doc.binary;
 	if (!turnedBytes && (disk.text === doc.savedText || disk.text === doc.model.getValue())) return true;
+	if (!snapshot(state).dirty[doc.path]) return "theirs";
 	// Where nothing can be asked (see `saveAllUnasked`) the file on disk stays as it is, and that is the answer.
 	if (unasked) return unasked("it changed on disk after it was opened, and which of the two to keep cannot be asked here", true), false;
 	const name = baseName(doc.path);
@@ -4182,7 +4183,9 @@ export async function save(
 		return false;
 	}
 	let asItWas = doc.model.getAlternativeVersionId();
-	if (!(await settleConflict(doc, options.unasked))) return false;
+	const goes = await settleConflict(doc, options.unasked);
+	if (goes === "theirs") return void fileChangedOnDisk(path, { deferTree: true }), true;
+	if (!goes) return false;
 	if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
 	if (isPathReadOnly(path, snapshot(state).workspace)) {
 		const folder = readOnlyFolderForPath(path, snapshot(state).workspace) ?? folderForPath(path, snapshot(state).workspace);

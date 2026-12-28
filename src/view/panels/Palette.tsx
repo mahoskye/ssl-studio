@@ -699,7 +699,9 @@ export function Palette() {
 				disabled={Boolean(props.readOnly)}
 				onFocus={() => {
 					reverted = false;
+					field.at(true);
 				}}
+				onBlur={() => field.at(false)}
 				onKeyDown={(e) => {
 					if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) {
 						e.preventDefault();
@@ -757,7 +759,9 @@ export function Palette() {
 				disabled={Boolean(props.readOnly)}
 				onFocus={() => {
 					reverted = false;
+					field.at(true);
 				}}
+				onBlur={() => field.at(false)}
 				onKeyDown={(e) => {
 					if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) {
 						e.preventDefault();

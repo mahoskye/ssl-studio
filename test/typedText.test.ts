@@ -80,20 +80,26 @@ describe("what is typed in a box while somebody else changes a file", () => {
 		const notes = box(undefined);
 		expect([LEVELS, RAIN].map(boxOpen)).toEqual([true, false]);
 		expect(await boxLeft(RAIN)).toBe(true);
-		expect(await boxLeft(LEVELS, 120)).toBe(false);
+		expect(await boxLeft(LEVELS, () => false)).toBe(false);
 		notes.release();
-		expect(await boxLeft(LEVELS, 0)).toBe(true);
+		expect(await boxLeft(LEVELS, () => false)).toBe(true);
 	});
 
 	test("holds up the agent's edit, which goes in when the box is left and is refused when that takes too long", async () => {
 		await open(LEVELS, "nLevel := 1;\n");
 		(documents.get(LEVELS)!.model as any).deltaDecorations = () => [];
 		const line = box(LEVELS, () => typeInto(LEVELS, "nGauge := 4;\n"));
-		const edit = () => runEditorTool({ name: "edit", args: { path: "Levels.ssl", old_text: "nLevel := 1;", new_text: "nLevel := 3;" } }, () => true);
+		const edit = (wanted = () => true, came?: number) => runEditorTool({ name: "edit", args: { path: "Levels.ssl", old_text: "nLevel := 1;", new_text: "nLevel := 3;" } }, wanted, came);
 		const { typing } = waits;
 		waits.typing = 120;
 		try {
-			expect(await edit()).toEqual({ failed: true, text: expect.stringContaining("is typing in Levels.ssl at this moment, so nothing was changed") });
+			const refused = { failed: true, later: true, text: expect.stringMatching(/^NOT CHANGED: the person is typing in Levels.ssl.*tell the person that Levels.ssl is not changed yet/) };
+			expect(await edit()).toEqual(refused);
+			// One that has waited behind another call has had its time, and is not kept waiting for as long again.
+			waits.typing = 5000;
+			expect(await edit(() => true, performance.now() - 5000)).toEqual(refused);
+			// The turn is stopped: whoever comes next does not wait behind it.
+			expect((await edit(() => false)).text).not.toContain("NOT CHANGED");
 			expect([line.open, text(LEVELS)]).toEqual([true, "nLevel := 1;\n"]);
 			waits.typing = 5000;
 			const made = edit();

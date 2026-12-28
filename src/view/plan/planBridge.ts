@@ -119,12 +119,13 @@ export function builderRequests() {
  */
 export function pendingField(
 	props: { readonly value: string; readonly resetKey?: string; readonly onCommit: (value: string, key: string) => void },
-	options: { hold: (commit: () => void, typed?: () => boolean) => () => void },
+	options: { hold: (commit: () => void, typed?: () => boolean, what?: { open: () => boolean }) => () => void },
 ) {
 	const [draft, setDraft] = createSignal(untrack(() => props.value));
 	/** The key the text not yet handed over was typed under, and the text; no key when there is none. */
 	let typedFor: string | null = null;
 	let typed = "";
+	let caret = false;
 	const hand = (key: string, text: string) => {
 		typedFor = null;
 		props.onCommit(text, key);
@@ -151,6 +152,9 @@ export function pendingField(
 			},
 			// Whether there is text not yet handed over: a field that is merely shown holds none.
 			() => typedFor !== null,
+			// With the caret in it somebody is about to type. A change of the plan from outside took the field away then,
+			// and the keys went to the next one, which was the title.
+			{ open: () => caret || typedFor !== null },
 		),
 	);
 	onCleanup(() => {
@@ -161,6 +165,8 @@ export function pendingField(
 	});
 	return {
 		draft,
+		/** The field has the caret, or has it no more. */
+		at: (here: boolean) => void (caret = here),
 		/** A keystroke: the draft, kept with the key it is typed under. */
 		type(text: string) {
 			typedFor = untrack(() => props.resetKey ?? "");

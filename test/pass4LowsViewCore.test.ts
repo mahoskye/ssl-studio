@@ -1396,6 +1396,17 @@ describe("What is said goes when it is no longer so, and what is left unsaved is
 		expect(snapshot(state).notices.slice(-2).map((m) => m.text.slice(0, 5))).toEqual(["a.ssl", "b.ssl"]);
 	});
 
+	test("a save asks nothing where nothing was typed: the text on the disk is shown", async () => {
+		const files = disk({ [A]: { text: "one\n", mtime: 1 } });
+		await openAll(A);
+		files[A] = { text: "other\n", mtime: 5 };
+		let asked = 0;
+		chooseHandler = () => (asked++, "Overwrite the file on disk");
+		expect(await save(A)).toBe(true);
+		for (let i = 0; i < 300 && documents.get(A)!.model.getValue() !== "other\n"; i++) await new Promise((done) => setTimeout(done, 5));
+		expect([asked, documents.get(A)!.model.getValue(), files[A]!.text]).toEqual([0, "other\n", "other\n"]);
+	});
+
 	test("an open file deleted on disk is marked and said, until it is there again", async () => {
 		const files = disk({ [A]: { text: "one\n", mtime: 1 }, [B]: { text: "two\n", mtime: 1 } });
 		await openAll(A, B);
