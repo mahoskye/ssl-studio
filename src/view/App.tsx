@@ -52,7 +52,7 @@ import { Notices } from "./Notices";
 import { StatusBar } from "./StatusBar";
 import { applyFonts, applyTheme, resolveTheme } from "./themes/themes";
 import { activeDoc, activePath, dismiss, displayName, effectiveSettingsForPath, focusEditor, focusRequest, folderSettingsNonce, isPathReadOnly, isTabsReady, isUntitled, keepUnsavedSoon, onWorkspaceFullReset, openFolder, outlived, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, syncActiveFolderSettings, unsavedPaths, workspaceKey, type PanelId } from "./state";
-import { focusPanel, getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, isPlanChartActive, isShown, lastShown, layoutResets, loadOutlineMemory, loadPlanPaletteMemory, outlineOpensHere, paletteOpensHere, paletteWaits, panelTurnedAway, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, railPanels, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, setTight, sideOf, togglePanel } from "./panels/registry";
+import { focusPanel, getOutlineMemory, getPlanPaletteMemory, hideBottom, isPanelAvailable, isPlanChartActive, isShown, lastShown, layoutResets, loadOutlineMemory, loadPlanPaletteMemory, outlineOpensHere, paletteOpensHere, paletteWaits, panelTurnedAway, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, railPanels, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, setTight, sideOf, toEditor, togglePanel } from "./panels/registry";
 import { transitionOutlineAvailability, transitionPanelAvailability } from "./panels/outlineState";
 import { Welcome } from "./Welcome";
 import { ACTIVITY, BOTTOM_MIN, canFitBothPanels, CENTER_MIN, crowdedSides, dragBottomPanel, EDITOR_MIN_HEIGHT, fitPanels, formatWindowTitle, horizontalChrome, LEFT_MIN, READ_MIN, RIGHT_MIN } from "./layout";
@@ -886,7 +886,7 @@ export function App() {
 								<button
 									class="link narrow-dock-back"
 									title="Back to left panel"
-									onClick={() => setNarrowHosted(null)}
+									onClick={() => (setNarrowHosted(null), toEditor())}
 								>
 									Back
 								</button>
@@ -1103,7 +1103,7 @@ export function App() {
 								>
 									<Icon name={isBottomMaximized() ? "chevron-down" : "chevron-up"} />
 								</button>
-								<button class="bottom-action" title={`Close panel${shortcut("toggle-panel")}`} aria-label="Close the bottom panel" onClick={() => setState((s) => { s.settings.layout.bottom = false; })}>
+								<button class="bottom-action" title={`Close panel${shortcut("toggle-panel")}`} aria-label="Close the bottom panel" onClick={hideBottom}>
 									<Icon name="close" />
 								</button>
 							</div>

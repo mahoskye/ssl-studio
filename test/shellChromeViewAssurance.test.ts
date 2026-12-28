@@ -366,6 +366,7 @@ const {
 	state,
 	workspaceKey,
 } = await import("../src/view/state");
+const { rememberKeyboard } = await import("../src/view/keyboardHome");
 const { commands, defaultKeysForPlatform, installKeys, keysFor, keysShownFor, moveActiveSidePanel, onOpenMenu, openMenu, openRecentCommand, resolveCommandKey, runCommand } = await import("../src/view/commands");
 const { effectiveKeys } = await import("../src/view/keys");
 const { activeLiveEditor, registerLiveEditor } = await import("../src/view/editor/liveBridge");
@@ -1614,9 +1615,20 @@ describe("The list of notices", () => {
 				const { onClick } = find(action.children(() => action.when), (props) => String(props.class).includes("toast-action") && props.onClick);
 				return end(), onClick as () => void;
 			});
+			// What it does may open a dialog, which gives the keyboard back to what has it then: the editor, and not a button
+			// that is gone.
+			const button = new MockElement("section", "toasts").appendChild(new MockElement("button"));
+			rememberKeyboard(button as any);
+			const had = g.document.activeElement;
+			g.document.activeElement = button;
+			let before = -1;
+			const stop = focusRequest.listen(() => void (before = ran));
 			press();
+			stop();
+			g.document.activeElement = had;
 			flush();
 			expect([ran, snapshot(state).noticesOpen, snapshot(state).notices.length]).toEqual([1, false, 0]);
+			expect(before).toBe(0);
 		} finally {
 			dispose();
 			delete g.__sslCaptureJsx;
@@ -2923,6 +2935,87 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 			if (had) Object.defineProperty(page, "activeElement", had);
 			else delete page.activeElement;
 			setState((s) => { s.groups = was.groups; s.activeGroup = was.activeGroup; });
+			flush();
+		}
+	});
+
+	test("[REQ-03] the panel below that is put away by its key gives the editor the keyboard that was in it, and no other", async () => {
+		const { focusRequest } = await import("../src/view/state");
+		const page = (globalThis as any).document;
+		const had = Object.getOwnPropertyDescriptor(page, "activeElement");
+		const was = snapshot(state);
+		const asked: string[] = [];
+		const stop = focusRequest.listen((target) => asked.push(target));
+		/** What has the keyboard once the panel is drawn no more. */
+		const hide = async (left: unknown) => {
+			Object.defineProperty(page, "activeElement", { configurable: true, writable: true, value: left });
+			setState((s) => {
+				s.workspace = { root: "/ws/A", name: "A", folders: [{ path: "/ws/A", name: "A", primary: true }] } as any;
+				s.settings.layout.bottom = true;
+			});
+			flush();
+			asked.length = 0;
+			runCommand("toggle-panel");
+			flush();
+			await new Promise((r) => setTimeout(r, 1));
+			return [snapshot(state).settings.layout.bottom, ...asked];
+		};
+		try {
+			expect(await hide(page.body)).toEqual([false, "editor"]);
+			expect(await hide({ isConnected: true })).toEqual([false]);
+			// And the key brings it back, with the keyboard where it is.
+			runCommand("toggle-panel");
+			flush();
+			expect([snapshot(state).settings.layout.bottom, ...asked]).toEqual([true]);
+		} finally {
+			stop();
+			if (had) Object.defineProperty(page, "activeElement", had);
+			else delete page.activeElement;
+			setState((s) => { s.workspace = was.workspace; s.settings.layout.bottom = was.settings.layout.bottom; });
+			flush();
+		}
+	});
+
+	test("[REQ-03] a panel that a narrow window shows at the side gives the editor its keyboard when its key puts it away, and a button that is only greyed out does not", async () => {
+		const { toEditor } = await import("../src/view/panels/registry");
+		const page = (globalThis as any).document;
+		const had = Object.getOwnPropertyDescriptor(page, "activeElement");
+		const was = snapshot(state);
+		const asked: string[] = [];
+		const stop = focusRequest.listen((target) => asked.push(target));
+		const later = async () => {
+			flush();
+			await new Promise((r) => setTimeout(r, 1));
+			return asked.splice(0);
+		};
+		/** What had it: gone from the page, or there and greyed out. */
+		const button = (drawn: boolean) => Object.assign(new MockElement("button"), { isConnected: drawn, matches: (selector: string) => selector.startsWith(":disabled"), getClientRects: () => (drawn ? [{}] : []) });
+		try {
+			Object.defineProperty(page, "activeElement", { configurable: true, writable: true, value: page.body });
+			setState((s) => {
+				s.workspace = { root: "/ws/A", name: "A", folders: [{ path: "/ws/A", name: "A", primary: true }] } as any;
+				s.settings.layout.left = true;
+			});
+			setNarrowPanels(true);
+			setNarrowHosted("agent");
+			await later();
+			rememberKeyboard(button(false) as any);
+			runCommand("toggle-sidebar");
+			expect([await later(), narrowHosted(), snapshot(state).settings.layout.left]).toEqual([["editor"], null, true]);
+
+			rememberKeyboard(button(true) as any);
+			toEditor();
+			expect(await later()).toEqual([]);
+			rememberKeyboard(button(false) as any);
+			toEditor();
+			expect(await later()).toEqual(["editor"]);
+		} finally {
+			stop();
+			setNarrowPanels(false);
+			setNarrowHosted(null);
+			if (had) Object.defineProperty(page, "activeElement", had);
+			else delete page.activeElement;
+			setState((s) => { s.workspace = was.workspace; s.settings.layout.left = was.settings.layout.left; });
 			flush();
 		}
 	});

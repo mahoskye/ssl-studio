@@ -439,8 +439,13 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		target?.scrollIntoView({ block: "nearest" });
 	};
 
-	const openHistoryComparison = (input: ComparisonInput): Promise<boolean> =>
-		reviewTracker.open(() => openComparison(input), currentReviewSync);
+	const openOwn = async (open: () => Promise<boolean>): Promise<boolean> => {
+		const opened = await reviewTracker.open(open, currentReviewSync);
+		// Not opened, and what was in front may have given way to another panel's meanwhile.
+		if (!opened && !disposed && reviewTracker.syncExternalReview(currentReviewSync())) setScrubKey(null);
+		return opened;
+	};
+	const openHistoryComparison = (input: ComparisonInput): Promise<boolean> => openOwn(() => openComparison(input));
 
 	const openRestoreReview = (opts: {
 		title: string;
@@ -496,7 +501,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 				}
 			},
 		};
-		return reviewTracker.open(() => openReview(nextReview), currentReviewSync);
+		return openOwn(() => openReview(nextReview));
 	};
 
 	/** Compares an older local snapshot (left) against the current editor buffer (right), with one-click Restore. */
@@ -678,8 +683,12 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		// Rightmost position (`Current`)
 		if (clamped >= list.length) {
 			if (mode === "current") {
-				setScrubKey(null);
 				closeOwnHistoryReview();
+				// "Newer" is greyed out only once the comparison is gone. Both at once, the script had the keyboard, and the
+				// next press of the blank was typed into it.
+				await Promise.resolve();
+				if (disposed || seq !== scrubSeq) return false;
+				setScrubKey(null);
 				return true;
 			}
 			// Step mode at `Current`: diff latest revision -> Current buffer.

@@ -36,7 +36,7 @@ import { symbolPath } from "./editor/regions";
 import { placesShown } from "./editor/places";
 import { changeStep, leaveReview, otherFileInFront, review } from "./editor/Review";
 import { openStyleProfile } from "./StyleProfile";
-import { crowdedOut, layoutWasReset, movePanel, narrowHosted, narrowPanels, panelOn, resetOutlineActive, resetPlanPaletteActive, setNarrowHosted, showPanel, sideOf, toggleSide } from "./panels/registry";
+import { crowdedOut, hideBottom, layoutWasReset, movePanel, narrowHosted, narrowPanels, panelOn, resetOutlineActive, resetPlanPaletteActive, setNarrowHosted, showPanel, sideOf, toggleSide } from "./panels/registry";
 import { explorerDelete, explorerNewFile, explorerNewFolder, explorerMove, explorerRename, explorerRevealInFileManager, showExplorerAtOpenFile, showInExplorer } from "./panels/Explorer";
 import { shouldLetSearchHandleAltKey } from "./panels/searchLines";
 import { requestTerminalFind } from "./panels/terminalBridge";
@@ -199,6 +199,7 @@ export type Command = { id: string; label: string; detail?: string; names?: stri
 const toggle = (key: "bottom") => {
 	const cur = snapshot(state);
 	if (!cur.workspace) return notify("Open a folder first.");
+	if (cur.settings.layout.bottom) return hideBottom();
 	// Opening the panel on the terminal is asking for the terminal.
 	if (!cur.settings.layout.bottom && cur.bottomView === "terminal") return showBottom("terminal");
 	setState((s) => {
