@@ -9,8 +9,9 @@
 //
 // tools/workday/README.md says what is in the folder.
 import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { Browser, parseCombo } from "./browser";
+import { linesOfWork, WORK, type Driver } from "./hand";
 import { connectionFor, opencodeConfig, startRelay, type ModelTurn } from "./relay";
 import { compare, report } from "./report";
 
@@ -22,10 +23,16 @@ export type ProjectInfo = {
 	title: string;
 	/** What the clock of the STARLIMS stand-in says all day. */
 	clock: string;
-	/** What happens under way, in this order: when, what is said, and the papers that come with it (in `later/`). */
-	events: { when: string; says: string; papers: string[] }[];
+	/** Folders with scripts beside the project's own, in the folder of the day. The project's start.ts makes them. */
+	beside?: string[];
+	/** The SQL files in the project's own tree that make its database, in this order. Without them it is made from dba-tables.sql and dba-seed.sql in `papers/`. */
+	schema?: string[];
+	/** What happens under way, in this order: when, what is said, and the papers that come with it (in `later/`). `run` is a script in `later/` and its arguments, which gets the folder of the day first: what somebody else does meanwhile. */
+	events: { when: string; says: string; papers: string[]; run?: string[] }[];
 };
 export const projectInfo = (name: string): ProjectInfo => JSON.parse(readFileSync(join(HERE, "projects", name, "project.json"), "utf8"));
+/** Where the scripts of a day are: the project's folder, and those beside it, as in PATH. */
+export const codeOf = (folder: string, project: string) => [join(folder, project), ...(projectInfo(project).beside ?? []).map((name) => join(folder, name))].join(delimiter);
 export const projects = () => readdirSync(join(HERE, "projects")).filter((n) => existsSync(join(HERE, "projects", n, "project.json"))).sort();
 
 export type Entry = { t: number; kind: string; [more: string]: unknown };
@@ -50,7 +57,13 @@ const HELP = `You work in SSL Studio through these commands. Each one does what 
   next                       what happens next in the day: news, an answer, a changed ticket
   note <0-3> <kind> "goal" "what happened"
                              your ledger. Weight: 0 none, 1 noticed, 2 annoying the third time, 3 I would leave the app
-                             kind: friction | defect | agent | good | missing`;
+                             kind: friction | defect | agent | good | missing
+
+Pieces of work that go the same way each time. They make the same presses, wait for what has to come, and stop at a question of the app:
+
+${Object.values(WORK).flatMap((w) => (w.says ? [`  ${w.says}`] : [])).join("\n")}
+  work                       several of all these commands, a line each, from what comes in: day work <<'END' … END
+                             It stops at the first that fails, that the app asks something about, or that brings an error`;
 
 // ---------------------------------------------------------------- the copy of the app
 
@@ -89,7 +102,8 @@ async function start(s: Start) {
 	const desk = join(s.folder, s.project);
 	for (const at of [desk, "log/shots", "home/.config/opencode", "home/.config/ssl-studio", "bin"].map((p) => (p === desk ? p : join(s.folder, p)))) mkdirSync(at, { recursive: true });
 	cpSync(join(kit, "papers"), join(desk, "_inbox"), { recursive: true });
-	writeFileSync(join(s.folder, "log", "setup.sql"), readFileSync(join(kit, "papers", "dba-tables.sql"), "utf8") + "\n" + readFileSync(join(kit, "papers", "dba-seed.sql"), "utf8"));
+	const setup = info.schema?.map((file) => join(desk, file)) ?? [join(s.folder, "log", "setup.sql")];
+	if (!info.schema) writeFileSync(setup[0]!, readFileSync(join(kit, "papers", "dba-tables.sql"), "utf8") + "\n" + readFileSync(join(kit, "papers", "dba-seed.sql"), "utf8"));
 	writeFileSync(join(s.folder, "home", ".gitconfig"), "[user]\n\tname = Developer\n\temail = developer@example.test\n[init]\n\tdefaultBranch = main\n");
 	// The user's own choice of model, as the app keeps it: chosen, and named as one that costs nothing.
 	writeFileSync(join(s.folder, "home/.config/ssl-studio/settings.json"), JSON.stringify({ agentModel: s.model, agentOwnModels: [s.model], ...(s.reasoning ? { agentReasoningVariant: s.reasoning } : {}) }, null, 1));
@@ -98,7 +112,7 @@ async function start(s: Start) {
 		chmodSync(path, 0o755);
 	};
 	const q = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
-	script(join(s.folder, "bin/lims"), `export LIMS_CODE=${q(desk)} LIMS_SETUP=${q(join(s.folder, "log/setup.sql"))} LIMS_DB=${q(join(s.folder, "log/lims.db"))} LIMS_CLOCK=${q(info.clock)}\nexec ${q(process.execPath)} ${q(join(HERE, "lims.ts"))} "$@"`);
+	script(join(s.folder, "bin/lims"), `export LIMS_CODE=${q(codeOf(s.folder, s.project))} LIMS_SETUP=${q(setup.join(delimiter))} LIMS_DB=${q(join(s.folder, "log/lims.db"))} LIMS_CLOCK=${q(info.clock)}\nexec ${q(process.execPath)} ${q(join(HERE, "lims.ts"))} "$@"`);
 	script(join(s.folder, "day"), `exec ${q(process.execPath)} ${q(join(HERE, "day.ts"))} do ${q(s.folder)} "$@"`);
 	writeFileSync(join(s.folder, "log/day.json"), JSON.stringify({ ...s, desk, version: existsSync(join(s.app, "VERSION")) ? readFileSync(join(s.app, "VERSION"), "utf8").trim() : "", begun: new Date().toISOString() }, null, 1));
 	writeFileSync(join(s.folder, "brief.md"), brief(s.folder, s.knows));
@@ -248,8 +262,39 @@ async function host(folder: string) {
 		return [`Keyboard: ${f.keyboard}.`, ...f.dialogs.map((d: string) => `Open in front: ${d}`), ...fresh.map((n: string) => `Notice: ${n}`), ...(agentBusy ? ["The agent is at work."] : [])].join("\n");
 	};
 
+	/** The folders of the day that can be open in the app: the project's own first, then those beside it. */
+	const folders = () => Object.fromEntries([day.project, ...readdirSync(folder).filter((name) => name !== day.project && (info.beside?.includes(name) || existsSync(join(folder, name, ".git"))))].map((name) => [name, join(folder, name)]));
+	const hand: Driver = {
+		get folders() {
+			return folders();
+		},
+		keys: (...combos) => act(["key", ...combos.map((combo) => combo.replace(/\bmod\b/g, "ctrl"))]),
+		type: (text) => act(["type", text]),
+		paste: async (text) => {
+			await browser.paste(text);
+			return after("paste", { chars: text.length, into: (await browser.page<any>("front")).keyboard });
+		},
+		click: (what, how = {}) => act(["click", what, ...(how.button === "right" ? ["--right"] : []), ...(how.modifiers === 2 ? ["--ctrl"] : [])]),
+		wheel: (by, over) => act(["scroll", String(by), over]),
+		look: (within) => browser.page<string>("look", within),
+		front: async () => {
+			// What was said before stays said: only `after` asks what is new.
+			const front = await browser.page<any>("front");
+			for (const ms of front.stood) log("act", { what: "work", still: 0, keyboard: front.keyboard, dialogs: front.dialogs.length, editors: front.editors, stood: [ms] });
+			return front;
+		},
+		measure: (expression) => browser.evaluate(expression),
+	};
+
 	const act = async (args: string[]): Promise<string> => {
 		const [what, ...rest] = args;
+		const piece = what ? WORK[what] : undefined;
+		if (piece) {
+			const from = Date.now();
+			const said = await piece.do(hand, rest);
+			log("work", { what, ms: Date.now() - from });
+			return said;
+		}
 		const flag = (name: string) => {
 			const at = rest.indexOf(`--${name}`);
 			if (at >= 0) rest.splice(at, 1);
@@ -259,6 +304,25 @@ async function host(folder: string) {
 			case undefined:
 			case "help":
 				return HELP;
+			case "work": {
+				const said: string[] = [];
+				const lines = linesOfWork(rest.join("\n"));
+				for (const [at, words] of lines.entries()) {
+					let answer: string;
+					try {
+						answer = await act(words);
+					} catch (e) {
+						log("miss", { asked: words.join(" ").slice(0, 200), text: String((e as Error).message).slice(0, 400) });
+						throw new Error([...said, `STOPPED at: ${words.join(" ").slice(0, 200)}`, (e as Error).message].join("\n"));
+					}
+					// Where the keyboard is matters only at the end. A question or an error does at once.
+					said.push(answer.split("\n").filter((l) => !l.startsWith("Keyboard: ")).join("\n"));
+					const next = await browser.page<any>("front");
+					const foreseen = answer.startsWith("ASKED") && lines[at + 1]?.[0] === "answer";
+					if (!foreseen && /^ASKED|^NOT PUSHED|^Notice: ERROR/m.test(answer)) return [...said.filter(Boolean), `STOPPED after: ${words.join(" ").slice(0, 200)}`, `Keyboard: ${next.keyboard}.`].join("\n");
+				}
+				return [...said.filter(Boolean), `Keyboard: ${(await browser.page<any>("front")).keyboard}.`].join("\n");
+			}
 			case "look": {
 				const text = await browser.page<string>("look", rest[0]);
 				log("look", { chars: text.length });
@@ -356,6 +420,10 @@ async function host(folder: string) {
 			case "next": {
 				const event = info.events[events];
 				if (!event) return "Nothing more happens today.";
+				if (event.run) {
+					const ran = Bun.spawnSync([process.execPath, join(HERE, "projects", day.project, "later", event.run[0]!), folder, ...event.run.slice(1)], { stdout: "pipe", stderr: "pipe" });
+					if (ran.exitCode !== 0) throw new Error(`What happens next has failed: ${ran.stderr.toString().trim()}`);
+				}
 				events++;
 				for (const paper of event.papers) cpSync(join(HERE, "projects", day.project, "later", paper), join(day.desk, "_inbox", paper));
 				log("event", { n: events, says: event.says });
@@ -366,6 +434,10 @@ async function host(folder: string) {
 				if (!/^[0-3]$/.test(weight ?? "") || !["friction", "defect", "agent", "good", "missing"].includes(kind ?? "") || !goal || !happened.length) return 'note <0-3> <friction|defect|agent|good|missing> "goal" "what happened"';
 				log("note", { weight: Number(weight), sort: kind, goal, text: happened.join(" ") });
 				return "Written down.";
+			}
+			case "js": {
+				const v = await browser.evaluate<any>(rest.join(" "));
+				return typeof v === "string" ? v : JSON.stringify(v);
 			}
 			case "stop":
 				setTimeout(stop, 50);
@@ -436,7 +508,8 @@ if (import.meta.main) {
 		else if (what === "do") {
 			const file = join(rest[0]!, "log/port");
 			if (!existsSync(file)) throw new Error("This day has not begun.");
-			const answer = await fetch(`http://127.0.0.1:${readFileSync(file, "utf8")}`, { method: "POST", body: JSON.stringify(rest.slice(1)), signal: AbortSignal.timeout(1_000_000) }).catch(() => null);
+			const asked = rest[1] === "work" && rest.length === 2 ? ["work", await Bun.stdin.text()] : rest.slice(1);
+			const answer = await fetch(`http://127.0.0.1:${readFileSync(file, "utf8")}`, { method: "POST", body: JSON.stringify(asked), signal: AbortSignal.timeout(1_000_000) }).catch(() => null);
 			if (!answer) throw new Error("This day is over.");
 			console.log(await answer.text());
 			process.exit(answer.ok ? 0 : 1);

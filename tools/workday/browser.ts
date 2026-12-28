@@ -6,16 +6,17 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { LOOK } from "./look";
 
-/** The newest headless Chromium that Playwright left here, else the system's own Chrome. */
+/** The newest headless Chromium that Playwright left here, else the system's own Chrome, or Edge, which Windows has. */
 export function findChrome(): string {
 	if (process.env.WORKDAY_CHROME) return process.env.WORKDAY_CHROME;
 	const cache = join(homedir(), ".cache", "ms-playwright");
 	const shells = existsSync(cache) ? readdirSync(cache).filter((n) => n.startsWith("chromium_headless_shell-")).sort((a, b) => Number(b.split("-")[1]) - Number(a.split("-")[1])) : [];
-	for (const name of shells) {
-		const path = join(cache, name, "chrome-headless-shell-linux64", "chrome-headless-shell");
-		if (existsSync(path)) return path;
-	}
-	const system = ["google-chrome", "chromium", "chromium-browser"].map((n) => Bun.which(n)).find(Boolean);
+	const places = shells.map((name) => join(cache, name, "chrome-headless-shell-linux64", "chrome-headless-shell"));
+	if (process.platform === "win32")
+		for (const program of ["Google\\Chrome\\Application\\chrome.exe", "Microsoft\\Edge\\Application\\msedge.exe"])
+			for (const root of [process.env.ProgramFiles, process.env["ProgramFiles(x86)"], process.env.LOCALAPPDATA]) if (root) places.push(join(root, program));
+	if (process.platform === "darwin") for (const name of ["Google Chrome", "Chromium", "Microsoft Edge"]) places.push(`/Applications/${name}.app/Contents/MacOS/${name}`);
+	const system = places.find((path) => existsSync(path)) ?? ["google-chrome", "chromium", "chromium-browser", "microsoft-edge"].map((n) => Bun.which(n)).find(Boolean);
 	if (system) return system;
 	throw new Error("No Chromium found. Name one in WORKDAY_CHROME.");
 }
@@ -98,7 +99,8 @@ export class Browser {
 		rmSync(file, { force: true });
 		const proc = Bun.spawn([findChrome(), "--headless", "--remote-debugging-port=0", `--user-data-dir=${profile}`, `--window-size=${size.width},${size.height}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars=false", "about:blank"], { stdout: "ignore", stderr: "ignore" });
 		let port = "";
-		for (let i = 0; i < 100 && !port; i++) {
+		// Half a second here, and many on a machine that has just been started.
+		for (let i = 0; i < 400 && !port && proc.exitCode === null; i++) {
 			await sleep(100);
 			if (existsSync(file)) port = readFileSync(file, "utf8").split("\n")[0]!.trim();
 		}
@@ -185,7 +187,9 @@ export class Browser {
 	}
 
 	private async press(key: Key, modifiers: number) {
-		const common = { key: key.key, code: key.code, windowsVirtualKeyCode: key.keyCode, nativeVirtualKeyCode: key.keyCode, modifiers };
+		// On a Mac the browser's own edits hang on the system's menu, which a page without a window does not have: they are named.
+		const edit = process.platform === "darwin" && modifiers & 4 ? { a: "selectAll", c: "copy", v: "paste", x: "cut", z: modifiers & 8 ? "redo" : "undo" }[key.key.toLowerCase()] : undefined;
+		const common = { key: key.key, code: key.code, windowsVirtualKeyCode: key.keyCode, nativeVirtualKeyCode: key.keyCode, modifiers, ...(edit ? { commands: [edit] } : {}) };
 		await this.send("Input.dispatchKeyEvent", { type: key.text ? "keyDown" : "rawKeyDown", ...common, ...(key.text ? { text: key.text } : {}) });
 		await this.send("Input.dispatchKeyEvent", { type: "keyUp", ...common });
 	}
