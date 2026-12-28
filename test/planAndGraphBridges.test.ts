@@ -521,16 +521,34 @@ describe("Wave 1.5 — Plan docs, targets, refs, and lightweight drift validatio
 
 	test("on a chart drawn by hand a step's code is in one of its scripts or called by it, and one of the same name elsewhere is not it", () => {
 		const targets = ["src/Snow/Melt.ssl", "src/Snow/Course.ssl.txt"];
-		const said = (ref: string, ...calls: string[]) => {
+		/** The calls of the second script, each with the file and the procedure that the server says it goes to, if it has found it. */
+		const said = (ref: string, ...calls: [target: string, script?: string, procedure?: string][]) => {
 			const plan = { version: 1, title: "The melt of a day", targets, groups: [], edges: [], nodes: [{ id: "s0", kind: "start", text: "A day", ref: "Nowhere.At.All" }, { id: "s1", kind: "decision", text: "Above the mark?", ref }] } as unknown as Plan;
-			const reading = (name: string, procedures: string[], edges: string[]): Reading => ({ name, procedures: procedures.map((each, i) => ({ name: each, line: 1 + 9 * i })), edges: edges.map((target) => ({ from: procedures[0]!, target, resolved: true })) });
+			const reading = (name: string, procedures: string[], edges: typeof calls): Reading => ({ name, procedures: procedures.map((each, i) => ({ name: each, line: 1 + 9 * i })), edges: edges.map(([target, script, procedure]) => ({ from: procedures[0]!, target, resolved: Boolean(script), ...(script ? { to: { script, procedure } } : {}) })) });
 			return manualPlanDrift(plan, new Map([[targets[0]!, reading("Melt", ["Report", "Of"], [])], [targets[1]!, reading("Course", ["Depth"], calls)]]), undefined, targets).map((d) => d.message);
 		};
 		const missed = (ref: string) => [`The chart's "Above the mark?" references ${ref}, which is neither defined nor called in ${targets.join(", ")}.`];
 		for (const ref of ["Snow.Melt.Of", "of", "Snow.Course.Depth", "Snow.Melt", "Melt", "src/Snow/Course.ssl.txt", "src\\Snow\\Melt.ssl"]) expect([ref, said(ref)]).toEqual([ref, []]);
 		for (const ref of ["Rain.Days.DaySum.Of", "Snow.Course.Of", "Rain.Melt", "Rain/Melt.ssl", "Late"]) expect([ref, said(ref)]).toEqual([ref, missed(ref)]);
-		expect(said("Rain.Days.DaySum.Of", "Snow.Depth.Of", "Rain.Days.DaySum")).toEqual(missed("Rain.Days.DaySum.Of"));
-		expect(said("Rain.Days.DaySum.Depth", "Depth")).toEqual(missed("Rain.Days.DaySum.Depth"));
-		expect(said("Rain.Days.DaySum.Of", "Rain.Days.DaySum.Of")).toEqual([]);
+		const daySum = "src/Rain.Days/DaySum.ssl";
+		expect(said("Rain.Days.DaySum.Of", ["Snow.Depth.Of", "src/Snow/Depth.ssl", "Of"], ["Rain.Days.DaySum", daySum])).toEqual(missed("Rain.Days.DaySum.Of"));
+		expect(said("Rain.Days.DaySum.Depth", ["Depth", targets[1]!, "Depth"])).toEqual(missed("Rain.Days.DaySum.Depth"));
+		expect(said("Rain.Days.DaySum.Of", ["Rain.Days.DaySum.Of", daySum, "Of"])).toEqual([]);
+		// A method is that of the class which the object is of, whatever the object is called.
+		expect(said("Rain.Gauge.Read", ["oGauge:Read", "src/Snow/Pillow.ssl", "Read"])).toEqual(missed("Rain.Gauge.Read"));
+		for (const ref of ["Rain.Gauge.Read", "Rain/Gauge", "Rain\\gauge.ssl"]) expect([ref, said(ref, ["oPillow:Read", "src/Rain/Gauge.ssl", "Read"])]).toEqual([ref, []]);
+		// The server finds a data source and a class by the last name alone, in each category that has one: the code says which it is.
+		const lists: [string, string][] = [["Wells.DayList", "src/Rain/DayList.ds"], ["Wells.DayList", "src/Wells/DayList.ds"], ["Snow.Gauge", "src/Rain/Gauge.ssl"], ["Snow.Gauge", "src/Snow/Gauge.ssl"]];
+		for (const ref of ["Wells.DayList", "src/Wells/DayList.ds", "Snow.Gauge"]) expect([ref, said(ref, ...lists)]).toEqual([ref, []]);
+		for (const ref of ["Rain.DayList", "src/Rain/DayList.ds", "Rain.Gauge"]) expect([ref, said(ref, ...lists)]).toEqual([ref, missed(ref)]);
+		// What is still to be written, and a method of an object that is handed in, are called though the server does not find them.
+		for (const ref of ["Wells.Levels.Mean", "Rain.Gauge.Read"]) expect([ref, said(ref, ["Wells.Levels.Mean"], ["oGauge:Read"])]).toEqual([ref, []]);
+		// A name that only ends with the word is another one.
+		expect(said("Mean", ["Rain.Days.DayMean", "src/Rain/Days.ssl", "DayMean"])).toEqual(missed("Mean"));
+	});
+	test("on a chart drawn by hand a step may be linked to a script that has no procedures", () => {
+		const targets = ["src/Rain.Days/DaySum.ssl"];
+		const said = (ref: string) => manualPlanDrift({ version: 1, title: "A day", targets, groups: [], edges: [], nodes: [{ id: "s1", kind: "step", text: "Add up the rain", ref }] } as unknown as Plan, new Map([[targets[0]!, { name: "DaySum", procedures: [], edges: [] }]]), undefined, targets).length;
+		expect(["src/Rain.Days/DaySum.ssl", "src\\Rain.Days\\daysum.ssl", "Rain.Days.DaySum", "DaySum", "Rain.Days.DayList", "Rain.Weeks.DaySum"].map(said)).toEqual([0, 0, 0, 0, 1, 1]);
 	});
 });

@@ -3,7 +3,7 @@
 // no model. Replies use marker lines rather than fences, since a spec holds
 // fences of its own, and parsing is lenient, because models close markers the
 // wrong way (docs/spikes/planning-mode.md).
-import { CODE_FILE, isNamed } from "../../shared/callPath";
+import { CODE_FILE, isNamed, scriptCallName } from "../../shared/callPath";
 import { room, type ContextBudget } from "../../shared/contextBudget";
 import { scanFencedBlocks } from "../../shared/markdownFences";
 import { baseName, isAllowedContextPath, relativeTo } from "../../shared/paths";
@@ -11,6 +11,7 @@ import type { DocFile } from "../../shared/protocol";
 import { fromBefore } from "../../shared/registryTickets";
 import { tablesSaid } from "../../shared/schemaIndex";
 import { codeMatchesRef } from "../../shared/workContext";
+import type { Edge } from "./build";
 import type { Drift, Reading } from "./built";
 import { offsetFor, standsOff, type LayoutDirection } from "./chart";
 import { codeOf, nextNodeId, nodeDocsOf, nodeLines, parsePlan, planTestsOf, setNodeOffset, type Finding, type NodeKind, type Plan, type PlanEdge, type PlanGroup, type PlanNode, type PlanOffset } from "./model";
@@ -409,7 +410,7 @@ export type Survey = {
 	otherTables?: string[];
 };
 
-const MAX_SURVEY_CHARS = 6000;
+export const MAX_SURVEY_CHARS = 6000;
 
 export function formatSurvey(s: Survey, budget?: ContextBudget): string {
 	const most = room(MAX_SURVEY_CHARS, budget);
@@ -730,32 +731,26 @@ export function planTargetsOf(plan: Plan): string[] {
 	return out;
 }
 
-/** A name as code calls it, also where it was written as a path: `src/Rain.Days/DaySum.ssl`. */
-export const dottedName = (ref: string) => stripCodeExt(ref.trim()).replace(/[\\/]+/g, ".");
+/** The whole name of a procedure, `Rain.Days.DaySum.Of`, or of a script, from the file it stands in. */
+export const nameIn = (script: string, procedure = "") => [scriptCallName(script), procedure].filter(Boolean).join(".");
 
 /**
- * Whether a call in the code is to what a step is linked to: the same name, with its category or without, or a procedure
- * of the script or the class that is linked. A method is called on an object, `oGauge:Read`: only its own name is there.
+ * Whether what is called is what a step is linked to: the same name, or a procedure of the script or the class that is
+ * linked. Two whole names have to be the same; where one of them has no category or no script, only the rest can be
+ * compared. One word alone is a procedure: the script `GaugeLoad` has others besides the one with its name.
  */
-export const isCallTo = (target: string, ref: string): boolean => {
-	const [to, code] = [`.${target.slice(target.lastIndexOf(":") + 1)}`.toLowerCase(), `.${dottedName(ref)}`.toLowerCase()];
-	const means = (name: string) => name !== "" && (name.endsWith(code) || code.endsWith(name));
-	return means(to) || means(to.slice(0, to.lastIndexOf(".")));
+export const isCallTo = (called: string, ref: string): boolean => {
+	const [to, code] = [called, ref].map((name) => `.${scriptCallName(name)}`.toLowerCase()) as [string, string];
+	return to.endsWith(code) || code.endsWith(to) || (/[.\\/]/.test(ref) && to.slice(0, to.lastIndexOf(".")).endsWith(code));
 };
 
 /**
- * What a script calls, by whole names: the server gives a call to a procedure of the script itself, `DoProc("Of")`, by
- * that name alone, and another script may have an `Of` too.
+ * What a script calls, by whole names. The code has `DoProc("Of")` and `oGauge:Read`, and other scripts have an `Of` or a
+ * `Read` too: the server says where each call goes. It looks for a class and a data source by the last name alone, so
+ * these have the words that are written, and so has what it did not find.
  */
-export const callsIn = <E extends { target: string }>(script: string, reading: { procedures: { name: string }[]; edges: E[] }): (E & { to: string })[] =>
-	reading.edges.map((e) => ({ ...e, to: reading.procedures.some((p) => p.name.toLowerCase() === e.target.toLowerCase()) ? `${dottedName(script)}.${e.target}` : e.target }));
-
-/** Whether a name is a procedure's own: its name, with no other script named, or the script that it stands in. */
-export const isOwn = (u: { name: string; script: string }, called: string): boolean => {
-	const name = dottedName(called);
-	const [script, last] = [name.slice(0, Math.max(0, name.lastIndexOf("."))), name.slice(name.lastIndexOf(".") + 1)];
-	return (last.toLowerCase() === u.name.slice(u.name.lastIndexOf(".") + 1).toLowerCase() && (!script || !u.script || isNamed(u.script, script))) || (Boolean(script) && isNamed(u.script, name));
-};
+export const callsIn = <E extends Edge>(edges: readonly E[]): (E & { called: string })[] =>
+	edges.map((e) => ({ ...e, called: e.to?.procedure ? nameIn(e.to.script, e.to.procedure) : e.target.slice(e.target.lastIndexOf(":") + 1) }));
 
 export type WorkspaceSymbolHit = { name: string; kind?: number; containerName?: string; path: string };
 
@@ -959,17 +954,14 @@ export function manualPlanDrift(
 	const validReadings = [...readings.entries()].filter((entry): entry is [string, Reading] => entry[1] !== null);
 	if (!validReadings.length) return out;
 
-	/** Whether a script has the code in it, is it, or calls it. A name of the same last part in another script is another one. */
-	const isThere = (code: string) =>
-		validReadings.some(
-			([script, reading]) => isNamed(script, dottedName(code)) || reading.procedures.some((p) => isOwn({ name: p.name, script }, code)) || callsIn(script, reading).some((e) => isCallTo(e.to, code)),
-		);
+	/** The scripts, the procedures in them, and what they call. A name of the same last part in another script is another one. */
+	const there = validReadings.flatMap(([script, reading]) => [nameIn(script), ...reading.procedures.map((p) => nameIn(script, p.name)), ...callsIn(reading.edges).map((e) => e.called)]);
 
 	const labelTargets = checkedTargets.length ? checkedTargets.join(", ") : validReadings.map(([p]) => p).join(", ");
 	const unitLabel = checkedTargets[0] ?? validReadings[0]![0];
 	for (const n of plan.nodes) {
 		const ref = codeOf(n);
-		if (!ref || isThere(ref)) continue;
+		if (!ref || there.some((name) => isCallTo(name, ref))) continue;
 		out.push({
 			kind: "missing-call",
 			unit: unitLabel,

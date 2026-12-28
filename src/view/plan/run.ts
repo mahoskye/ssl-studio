@@ -21,7 +21,7 @@ import { room } from "../../shared/contextBudget";
 import { cut, workFor } from "../../shared/workContext";
 import { callFrom, runDataSource, scriptCallName } from "../../shared/callPath";
 import { describedTables } from "../../shared/schemaIndex";
-import { addQuestions, answerQuestion, applySuggestion, formatSurvey, isAllowedContextPath, looksCut, nounsOf, openQuestions, overLimit, parseContext, parseQuestions, parseSpec, parseSuggestions, planHash, planHashMatches, planTargetsOf, printSpec, readBlocks, refinePrompt, specHash, askedOf, assumedIn, withoutAssumed, inPlannedScripts, printAssumed, stillToRead, withAnswers, specPrompt, unaccounted, type ContextRequest, type Suggestion, type Survey } from "./assist";
+import { addQuestions, answerQuestion, applySuggestion, formatSurvey, MAX_SURVEY_CHARS, isAllowedContextPath, looksCut, nounsOf, openQuestions, overLimit, parseContext, parseQuestions, parseSpec, parseSuggestions, planHash, planHashMatches, planTargetsOf, printSpec, readBlocks, refinePrompt, specHash, askedOf, assumedIn, withoutAssumed, inPlannedScripts, printAssumed, stillToRead, withAnswers, specPrompt, unaccounted, type ContextRequest, type Suggestion, type Survey } from "./assist";
 import { modelIsLocal, procedureSpans, procedureText, sameText, type BuildRun, type ProcedureSpan } from "./build";
 import { builtOf, revisionText, settledNodes } from "./built";
 import { resolvePlanScriptPath, workspaceResetTick } from "./drift";
@@ -463,16 +463,6 @@ export async function survey(plan: Plan, also = ""): Promise<string> {
 			for (const e of graph?.edges ?? []) found.callGraph.push(`${names.get(e.from) ?? e.from} calls ${e.target}${e.resolved ? "" : " (unresolved)"}`);
 		}
 	}
-	// However many steps are linked, their code has one share of the survey: the tables and the data sources come after it.
-	// The shortest is given first, and what it leaves goes to the others.
-	let share = room(MAX_LINKED_CHARS, budgetNow());
-	[...found.calls]
-		.sort((a, b) => a.code.length - b.code.length)
-		.forEach((c, i, all) => {
-			const most = Math.min(Math.floor(share / (all.length - i)), room(MAX_CALLED_CHARS, budgetNow()));
-			share -= Math.min(c.code.length, most);
-			c.code = cut(c.code, most);
-		});
 	found.callGraph = [...new Set(found.callGraph)].slice(0, 20);
 	for (const target of planTargetsOf(plan)) {
 		if (!stillHere()) return "";
@@ -510,15 +500,27 @@ export async function survey(plan: Plan, also = ""): Promise<string> {
 	}
 	if (sources.length) found.sources = sources;
 	Object.assign(found, await describedTables(said, untrack(docs), budgetNow(), readPlanDoc));
+	// The code of the linked steps has what all this leaves of the survey, and is cut only where that is too little: what is
+	// cut off is where a procedure returns. The shortest is given first, and what it leaves goes to the others.
+	const rest = formatSurvey({ ...found, calls: found.calls.map((c) => ({ ...c, code: "" })) }, budgetNow()).length;
+	let share = Math.max(room(MAX_SURVEY_CHARS, budgetNow()) - rest, room(MAX_LINKED_CHARS, budgetNow()));
+	[...found.calls]
+		.sort((a, b) => a.code.length - b.code.length)
+		.forEach((c, i, all) => {
+			const most = Math.floor(share / (all.length - i));
+			if (c.code.length > most) c.code = cut(c.code, most - CUT_NOTE);
+			share -= c.code.length;
+		});
 	const nothing = !found.calls.length && !found.targets.length && !found.symbols.length && !found.hits.length && !found.callGraph.length && !sources.length && !found.tables?.length && !found.otherTables?.length;
 	if (!stillHere()) return "";
 	return surveySaid(formatSurvey(found, budgetNow()), nothing, unsearched);
 }
 
 const MAX_CONTEXT_CHARS = 8000;
-const MAX_CALLED_CHARS = 1200;
-/** The code of all steps that are linked, together. */
+/** The least that the code of all linked steps has together, however much else there is to say. */
 const MAX_LINKED_CHARS = 1800;
+/** What `cut` puts behind a text. */
+const CUT_NOTE = " … (cut short)".length;
 const MAX_MATCHED_CHARS = 1800;
 
 /** Answers an agent's `CONTEXT` block from the workspace and the server. */

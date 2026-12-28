@@ -165,13 +165,12 @@ describe("code for a step of a chart", () => {
 	});
 
 	test("a name that is still to be written is the first in the list, and the last while it is on the way to one that is there", async () => {
-		const code = { "Rain.Days/DaySum.ssl": ["Of"], "Rain.Days/DayList.ds": [], "Snow/Gauge.ssl": ["ReadAll", "GETDEPTH", "Sum_Old", "Day12"], "Snow/Melt.ssl": ["MeltList", "MeanOf", "Meaning"], "Rivers/DayMean.ssl": ["Of"] };
+		const code = { "Rain.Days/DaySum.ssl": ["Of"], "Rain.Days/DayList.ds": [], "Snow/Gauge.ssl": ["ReadAll", "GETDEPTH", "Sum_Old", "Day12"], "Snow/Melt.ssl": ["MeltList", "MeanOf", "Meaning"], "Rivers/DayMean.ssl": ["Of"], "OldWells/Level.ssl": ["LoadAll", "Load2Sum"] };
 		first.answers = (method) => (method === "files" ? Object.keys(code).map((file) => `/ws/src/${file}`) : undefined);
 		const known = Object.entries(code).flatMap(([file, names]) => names.map((name) => of(name, `/ws/src/${file}`)));
 		session.workspaceSymbols = async (query) => (query === "" ? known : []);
 		// A longer name that goes on with another word is another one.
 		expect(await listed("Snow.Gauge.Read")).toEqual(["Snow.Gauge.Read", "Snow.Gauge.ReadAll"]);
-		expect(await listed("snow.gauge.read")).toEqual(["snow.gauge.read", "Snow.Gauge.ReadAll"]);
 		expect(await listed("Snow.Gauge.Sum")).toEqual(["Snow.Gauge.Sum", "Snow.Gauge.Sum_Old"]);
 		expect(await listed("Snow.Gauge.Day")).toEqual(["Snow.Gauge.Day", "Snow.Gauge.Day12"]);
 		expect(await listed("Snow.Melt.Late")).toEqual(["Snow.Melt.Late"]);
@@ -180,6 +179,15 @@ describe("code for a step of a chart", () => {
 		expect((await listed("Snow.Melt.Mean")).at(-1)).toBe("Snow.Melt.Mean");
 		const gauge = await listed("Snow.Gau");
 		expect([gauge[0], gauge.at(-1), gauge.length]).toEqual(["Snow.Gauge", "Snow.Gau", 6]);
+		// Small letters are typed to look for a name, and so are other capitals than those of its category and its script.
+		for (const [typed, there] of [["snow.gauge.read", "Snow.Gauge.ReadAll"], ["rain.days.day", "Rain.Days.DayList"], ["Snow.gauge.Read", "Snow.Gauge.ReadAll"], ["snow.Melt.Melt", "Snow.Melt.MeltList"], ["wells.level", "OldWells.Level"]] as const) {
+			const rows = await listed(typed);
+			expect([rows[0], rows.at(-1)]).toEqual([there, typed]);
+		}
+		// What only ends a longer category is no part of that name.
+		expect(await listed("Wells.Level")).toEqual(["Wells.Level", "OldWells.Level", "OldWells.Level.Load2Sum", "OldWells.Level.LoadAll"]);
+		expect(await listed("Wells.Level.Load")).toEqual(["Wells.Level.Load", "OldWells.Level.Load2Sum", "OldWells.Level.LoadAll"]);
+		expect(await listed("OldWells.Level.Load2")).toEqual(["OldWells.Level.Load2", "OldWells.Level.Load2Sum"]);
 		// A category is no code: its scripts are looked for.
 		const days = ["Rain.Days.DayList", "Rain.Days.DaySum", "Rain.Days.DaySum.Of"];
 		expect(await listed("Rain.Days")).toEqual([...days, "Rain.Days"]);

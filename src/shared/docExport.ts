@@ -1524,6 +1524,15 @@ export function titledOnce(text: string, fileName: string): { title: string; tex
 	return { title: said, text: lines.join("\n"), anchor: first!.anchor };
 }
 
+/**
+ * The page under a title that was the document's first heading. The headings there were counted without it, and one that
+ * says the same as the title had the title's anchor too: a link to "#rain-1" led nowhere.
+ */
+export function anchoredUnder(anchor: string, html: string): string {
+	let count = 0;
+	return html.replace(/(<h[1-6]\b[^>]* id=")([^"]*)(?=")/g, (whole, tag: string, id: string) => (id === (count ? `${anchor}-${count}` : anchor) ? `${tag}${anchor}-${++count}` : whole));
+}
+
 /** Demotes ATX headings inside an embedded Markdown body so its highest heading starts at `minLevel` (respecting fenced code blocks). */
 export function demoteMarkdownHeadings(markdown: string, minLevel: number): string {
 	const lines = markdown.replace(/\r\n/g, "\n").split("\n");

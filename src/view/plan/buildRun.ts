@@ -19,11 +19,11 @@ import { applyText, canonical, documents, historyChanged, isPathReadOnly, isPrim
 import { baseName, joinPath, relativeTo } from "../../shared/paths";
 import { TEMPLATES } from "../../shared/houseStyle";
 import { fallbackSkillPrompt } from "../../shared/sslStarterPack";
-import { builtInLine, hashText, planHash, planHashMatches, specHash, USUAL_BUILT_INS } from "./assist";
+import { builtInLine, hashText, nameIn, planHash, planHashMatches, specHash, USUAL_BUILT_INS } from "./assist";
 import { describeElement } from "../panels/Reference";
 import { assembleScript, bannerFor, cutShort, DEFAULT_TOKEN_BUDGET, givenFromAccepted, giveTo, isGiven, judgeUnit, MAX_ATTEMPTS, mendRun, modelIsLocal, namedByOpinion, newRun, nextCostBudget, nextStep, opinionIn, overBudget, patternsFrom, procedureSpans, procedureText, questionIn, raiseBudget, readCostBudget, readSpecFile, requeueRunning, requiredCalls, retryPrompt, reviewPrompt, reviewStale, runFileName, sameText, scopeRunUnits, scriptOf, scriptProblem, sendBackWith, settleAccepted, shownOf, spentUp, stillShown, takeBack, takenBack, textPrint, unbudgeted, unbuiltNodes, unitPrompt, unitsToReview, unwritableUnit, type BuildRun, type BuildScope, type BuildUnit, type Edge } from "./build";
 import { builtOf, changeText, classifyUnits, nodePrints, recordBuilt, settleBuilt } from "./built";
-import { driftFor, resolvePlanScriptPath } from "./drift";
+import { driftFor, placedIn, resolvePlanScriptPath, withTimeout } from "./drift";
 import type { Plan } from "./model";
 import { askAgent, begin, currentAssistEpoch, latestAssistOf, planOf, procedureCalled, readOnlyPlanMessage, readPlanDoc, savePlan, specPath, survey, updateAssist } from "./run";
 import { callFrom } from "../../shared/callPath";
@@ -391,7 +391,7 @@ async function buildUnit(path: string, root: string, runEpoch: number, startWs: 
 			symbols: withUnit?.symbols ?? [],
 			edges: withUnit?.edges ?? [],
 			planned: units.map((u) => u.name),
-			mustCall: session.supports("ssl/callGraph") ? requiredCalls(unit, plan, units).filter((c) => c.toLowerCase() !== unit.name.toLowerCase()) : [],
+			mustCall: session.supports("ssl/callGraph") ? requiredCalls(unit, plan, units) : [],
 			size: withUnit?.size ?? was.size,
 			limits: snapshot(state).settings.limits,
 		});
@@ -873,8 +873,17 @@ export async function reviewBuild(path: string) {
 	const spans = await spansIn(existing);
 	if (!active()) return;
 	const proposed = assembleScript(existing, bannerFor(plan), passed, plan, spans);
-	const reading = await read(proposed);
+	const reviewTarget = resolvePlanScriptPath(root, script);
+	if (!reviewTarget) return notify(`The build cannot write ${script}: path is outside the open workspace or targets reserved metadata.`, "error");
+	/** What a text for this script calls, by the names that its calls have when the chart is compared with the code (`driftFor`). */
+	const callsOf = (text: string) => withTimeout(Promise.all([session.scratchCalls(text, reviewTarget), spansIn(text)]).then(([edges, own]) => placedIn(root, edges).map((e) => {
+		// Its own procedure by the whole name, `ExecFunction("Sample.Release.Of")`: the server looks for the file, which may not be there yet.
+		const procedure = e.resolved ? undefined : own.find((each) => nameIn(script, each.name).toLowerCase() === e.target.toLowerCase())?.name;
+		return procedure ? { ...e, resolved: true, to: { script, procedure } } : e;
+	})).catch(() => null), 4000, null);
+	const [reading, named] = await Promise.all([read(proposed), callsOf(proposed)]);
 	if (!active()) return;
+	const proposedCalls = named ?? reading.edges;
 	const unresolved = reading.edges.filter((e) => !e.resolved).map((e) => e.target);
 	const unbuilt = unbuiltNodes(plan, run);
 	// A model opencode does not list was called a local one here (`?? true`). What is not known to be local is not
@@ -888,8 +897,6 @@ export async function reviewBuild(path: string) {
 		...(local ? [{ label: "A draft from a local model", ok: null, detail: `${run.model ? `${run.model}: ` : ""}read it as you would a first attempt` }] : []),
 	];
 	const left = scriptsToReview(run, plan).length;
-	const reviewTarget = resolvePlanScriptPath(root, script);
-	if (!reviewTarget) return notify(`The build cannot write ${script}: path is outside the open workspace or targets reserved metadata.`, "error");
 	openReview({
 		title: `Build: ${script}${left > 1 ? ` (1 of ${left})` : ""}`,
 		path: reviewTarget,
@@ -912,10 +919,11 @@ export async function reviewBuild(path: string) {
 				throw new Error(readOnlyPlanMessage(path, `write ${script}`, full) ?? `${script} is in a read-only workspace folder.`);
 			}
 			// The plan records this, so it must be open; the script is what you see afterwards.
-			if (!planOf(path)) await openFile(path);
+			if (!planOf(path)) await openFile(path, { duringReview: true });
 			if (!active()) return;
-			// What the accepted text calls, which is not what was proposed when lines were edited in the review.
-			const made = sameText(final, proposed) ? reading.edges : await session.scratchCalls(final).catch(() => reading.edges);
+			// Asked while nothing is written yet, of the text that was changed in the review. Until this function ends no
+			// other file can be opened: with the script there already, the app seemed to stand still for as long as the server took.
+			const calls = sameText(final, proposed) ? proposedCalls : ((await callsOf(final)) ?? proposedCalls);
 			if (!active()) return;
 			// One question, asked here and not when the review opened: is what the review shows still what accepting
 			// would act on? The run it was opened from, the target script, and then the script's text. Where it is
@@ -965,7 +973,7 @@ export async function reviewBuild(path: string) {
 			}
 			if (!active()) return;
 			const after = mutate(path, (r) => giveTo(r, shown, planNow, was));
-			recordAccepted(path, script, after, made);
+			recordAccepted(path, script, after, calls);
 			notify(now === null ? `Created ${script}.` : `Applied to ${script}. Review and save it; undo reverts it.`);
 			const latestPlan = planOf(path) ?? planNow;
 			if (after && scriptsToReview(after, latestPlan).length) void reviewBuild(path);

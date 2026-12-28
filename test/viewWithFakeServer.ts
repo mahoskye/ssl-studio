@@ -87,7 +87,9 @@ type FakeModel = {
 
 export const fakeModels = new Map<string, FakeModel>();
 
-const makeUri = (scheme: string, fsPath: string) => {
+const makeUri = (scheme: string, given: string) => {
+	// As Monaco has it: the letter of a drive is a small one.
+	const fsPath = scheme === "file" ? given.replace(/^[A-Z](?=:)/, (letter) => letter.toLowerCase()) : given;
 	const normalized = fsPath.replace(/\\/g, "/");
 	const raw = scheme === "file" ? `file://${normalized.startsWith("/") ? "" : "/"}${normalized}` : `${scheme}:${fsPath}`;
 	return { scheme, fsPath, path: normalized, toString: () => raw };

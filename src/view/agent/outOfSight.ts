@@ -1,6 +1,8 @@
 // What goes on with the agent while its panel is not on the screen (ADR 0088). Called once, from the window.
 import { createEffect, createSignal, onSettled, snapshot } from "solid-js";
+import { joinPath } from "../../shared/paths";
 import { sameLines } from "../../shared/stageParts";
+import { isAbsolutePath } from "../../shared/workspaceFile";
 import { backend, fileExists, fileMade } from "../backend";
 import { gitRepos, repoForPath } from "../git";
 import { isShown } from "../panels/registry";
@@ -74,7 +76,12 @@ async function keepWhatIsInGit(unstaged: ReadonlySet<string>) {
 export function useAgentOutOfSight() {
 	onSettled(followStoredChanges);
 	// Nothing stood there, or it could not have been made. One that is open still and is saved again is the one it was.
-	onSettled(() => fileMade.listen((made) => !documents.has(canonical(made)) && snapshot(changes).list.filter((change) => change.before === null && canonical(change.path) === canonical(made)).forEach((change) => letGo(change.path))));
+	onSettled(() =>
+		fileMade.listen((path) => {
+			const made = canonical(isAbsolutePath(path) ? path : joinPath(state.workspace?.root ?? "", path));
+			if (!documents.has(made)) snapshot(changes).list.filter((change) => change.before === null && canonical(change.path) === made).forEach((change) => letGo(change.path));
+		}),
+	);
 	createEffect(
 		() => agent.busy && !agent.elsewhere,
 		(asked, wasAsked) => {

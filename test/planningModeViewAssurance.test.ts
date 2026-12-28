@@ -165,6 +165,7 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 					for (const cb of [...changeListeners]) cb();
 				},
 				getEOL: () => "\n",
+				detectIndentation() {},
 				isDisposed: () => disposed,
 				dispose: () => {
 					if (disposed) return;
@@ -227,6 +228,7 @@ mock.module("monaco-editor/editor/editor.api", () => ({
 		setModelMarkers() {},
 		getModelMarkers: () => [],
 		getModels: () => [...activeMockModels],
+		getModel: (uri: any) => [...activeMockModels].find((m) => String(m.uri) === String(uri)) ?? null,
 		defineTheme() {},
 		setTheme() {},
 	}),
@@ -706,6 +708,19 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 	 * Scripts of a project on rain and snow, with the procedures in them that the server finds by name. What begins with a
 	 * colon is a statement of the script's own: with `:CLASS Gauge` it is a class, and its procedures are methods.
 	 */
+	/** Two local models to ask, of which one holds much. */
+	const smallAndLarge = () => {
+		const { models } = snapshot(agent);
+		const { agentModel } = snapshot(state).settings;
+		const of = (id: string, context?: number) => ({ providerID: "ollama", id, name: id, local: true, tools: true, variants: [], context }) as any;
+		const set = (list: any[], model?: string) => {
+			setAgent((s) => { s.models = list; });
+			setState((s) => { s.settings.agentModel = model!; });
+			flush();
+		};
+		return { use: (id: "small" | "large") => set([of("small"), of("large", 512_000)], `ollama/${id}`), leave: () => set(models, agentModel) };
+	};
+
 	const rainAndSnow = (scripts: Record<string, string[]>) => {
 		for (const [file, names] of Object.entries(scripts)) diskFiles.set(`/ws/${file}`, names.map((name, i) => (name.startsWith(":") ? `${name};` : `:PROCEDURE ${name};\n:RETURN "${file} ${i}";\n:ENDPROC;`)).join("\n"));
 		const lineOf = (names: string[], i: number) => names.slice(0, i).reduce((line, name) => line + (name.startsWith(":") ? 1 : 3), 0);
@@ -824,29 +839,41 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 		}
 	});
 
-	test("[REQ-18] however many steps are linked, the call of each and the tables and data sources behind them stay in the survey", async () => {
+	test("[REQ-18] the code of the linked steps is whole while the survey has room for it, and otherwise cut to equal shares of what the data sources leave", async () => {
 		const { planObj } = setupPlanWorkspace();
 		const long = ["OfDay", "OfWeek", "OfMonth", "OfSeason", "OfYear", "OfDecade"];
-		const { restore } = rainAndSnow({ "src/Rain/Sums.ssl": [...long, "Brief"] });
-		const texts = [...long.map((name) => `:PROCEDURE ${name};\n${`nRain := nRain + 1; /* ${name};\n`.repeat(60)}:ENDPROC;`), ":PROCEDURE Brief;\n:RETURN 1;\n:ENDPROC;"];
+		const { restore } = rainAndSnow({ "src/Rain/Sums.ssl": [...long, "Brief", "Longest"] });
+		const { use, leave } = smallAndLarge();
+		const texts = [...long.map((name) => `:PROCEDURE ${name};\n${`nRain := nRain + 1; /* ${name};\n`.repeat(50)}:ENDPROC;`), ":PROCEDURE Brief;\n:RETURN 1;\n:ENDPROC;", `:PROCEDURE Longest;\n${"nRain := nRain + 1;\n".repeat(1000)}:ENDPROC;`];
 		diskFiles.set("/ws/src/Rain/Sums.ssl", texts.join("\n"));
 		diskFiles.set("/ws/src/Rain/DayList.ds", "SELECT DAY, RAIN FROM RAIN_DAY\n");
-		const surveyOf = (...names: string[]) => survey({ ...planObj, title: "x", goal: "", nodes: [...names, "DayList"].map((name, i) => ({ id: `s${i}`, kind: "step", text: "x", ref: name === "DayList" ? "Rain.DayList" : `Rain.Sums.${name}` })), edges: [] } as any);
+		const lists = [1, 2, 3, 4, 5].map((n) => `HourList${n}`);
+		for (const name of lists) diskFiles.set(`/ws/src/Rain/${name}.ds`, "SELECT HOUR, RAIN FROM RAIN_HOUR\n".repeat(420));
+		const surveyOf = (...names: string[]) => survey({ ...planObj, title: "x", goal: "", nodes: [...names, "DayList"].map((name, i) => ({ id: `s${i}`, kind: "step", text: "x", ref: name.includes("List") ? `Rain.${name}` : `Rain.Sums.${name}` })), edges: [] } as any);
 		/** How much of the code of each is in it. */
 		const given = (out: string) => out.slice(0, out.indexOf("DATA SOURCES")).split(/^Rain\.Sums\.\w+, called from another script as ExecFunction\("Rain\.Sums\.\w+", \{\.\.\.\}\):\n/m).slice(1).map((code) => code.trimEnd().replace(/ … \(cut short\)$/, "").length);
 		try {
+			use("small");
+			const lengths = [...long, "Brief"].map((_, i) => texts[i]!.length);
+			// Three of some 1,500 characters and the short one fit: nothing is cut.
+			const some = await surveyOf(...long.slice(0, 3), "Brief");
+			expect([given(some), some.includes("(cut")]).toEqual([[...lengths.slice(0, 3), lengths[6]!], false]);
+			// Six do not. The short one is whole still, the others are cut at the same place, to a word, and together they fill the survey.
 			const all = await surveyOf(...long, "Brief");
 			expect(all).toContain('RunDS("Rain.DayList") runs src/Rain/DayList.ds:\nSELECT DAY, RAIN FROM RAIN_DAY');
 			expect(all).not.toContain("(cut here");
 			const shares = given(all);
-			expect(shares).toHaveLength(7);
-			// The short one is whole, and what it leaves goes to the others, each the same.
-			expect(shares[6]).toBe(texts[6]!.length);
-			for (const share of shares.slice(0, 6)) expect([share > 250, share <= 300]).toEqual([true, true]);
-			// With one or two of them there is room for more, and none has more than one alone.
-			const [one, two] = [given(await surveyOf("OfDay")), given(await surveyOf("OfDay", "OfWeek"))];
-			expect([one[0]! > 1100, one[0]! <= 1200, two.every((share) => share > 850 && share <= 900)]).toEqual([true, true, true]);
+			expect([shares.length, shares[6], Math.max(...shares.slice(0, 6)) - Math.min(...shares.slice(0, 6)) < 30]).toEqual([7, lengths[6]!, true]);
+			expect([all.length > 5900, all.length <= 6000]).toEqual([true, true]);
+			// Much else to say leaves them a part of their own.
+			const crowded = given(await surveyOf(...long, "Brief", ...lists)).reduce((sum, share) => sum + share, 0);
+			expect([crowded > 1600, crowded <= 1800]).toEqual([true, true]);
+			// A large model has room for all of it and for longer ones, and for more beside much else.
+			use("large");
+			expect(given(await surveyOf(...long, "Brief", "Longest"))).toEqual([...lengths, texts[7]!.length]);
+			expect(given(await surveyOf(...long, "Brief", ...lists))).toEqual(lengths);
 		} finally {
+			leave();
 			restore();
 		}
 	});
@@ -854,6 +881,9 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 	test("[REQ-13] the check of a chart says which linked code is not there, of a step and a decision as of a call", async () => {
 		setupPlanWorkspace();
 		const { restore } = rainAndSnow({ "src/Snow/Melt.ssl": ["Of"], "src/Rain/Days.ssl.txt": ["Sum"] });
+		const { workspaceSymbols } = session;
+		const asked = new Set<string>();
+		session.workspaceSymbols = async (name) => (asked.add(name), workspaceSymbols(name));
 		const refs = ["Snow.Melt.Of", "Rain.Days", "src/Rain/Days.ssl.txt", "Snow.Melt.Late", "Rain.Days.Sum", "Rain.Weeks", "Rain.Days.Of"];
 		const step = (at: number) => ({ id: `s${at + 1}`, kind: ["step", "decision", "call"][at % 3], text: `Step ${at + 1}`, ref: refs[at] });
 		const ends = [{ id: "s0", kind: "start", text: "A day", ref: "Nowhere.At.All" }, { id: "s8", kind: "end", text: "Done", ref: "Nowhere.At.All" }];
@@ -865,6 +895,8 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 			trackPlan(model);
 			await settled(() => said().length > 0);
 			expect(said()).toEqual([["s4", "Snow.Melt.Late"], ["s6", "Rain.Weeks"], ["s7", "Rain.Days.Of"]].map(([id, ref]) => [id, `Nothing in the workspace is called ${ref}.`]));
+			// A path is looked for among the files: the server is asked for names only.
+			expect([...asked]).toEqual(["Of", "Days", "Late", "Sum", "Weeks"]);
 		} finally {
 			model.dispose();
 			restore();
@@ -876,7 +908,7 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 		const { scriptCalls, scratchSymbols } = session as any;
 		const nodes = [{ id: "s1", kind: "step", text: "Add up the rain", ref: "Rain.Days.DaySum" }, { id: "s2", kind: "decision", text: "Above the mark?", ref: "Rain.Levels.IsAbove" }];
 		Object.assign(session, {
-			scriptCalls: async (uri: string) => (/\/Melt\.(ssl|srvscr)(\.txt)?$/.test(uri) ? { name: "Snow.Melt", procedures: [{ name: "Report", line: 1 }], edges: [{ from: "Report", target: "Rain.Days.DaySum.Of", resolved: true }] } : null),
+			scriptCalls: async (uri: string) => (/\/Melt\.(ssl|srvscr)(\.txt)?$/.test(uri) ? { name: "Snow.Melt", procedures: [{ name: "Report", line: 1 }], edges: [{ from: "Report", target: "Rain.Days.DaySum.Of", resolved: true, to: { script: "/ws/src/Rain.Days/DaySum.ssl", procedure: "Of" } }] } : null),
 			scratchSymbols: async (text: string) => [...text.matchAll(/region (\w+);/g)].map(([, name]) => ({ name, kind: monaco.languages.SymbolKind.Namespace, children: [] })),
 		});
 		const groups = [{ id: "g1", name: "Adding" }, { id: "g2", name: "Judging" }];
@@ -983,10 +1015,9 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 		}
 	});
 
-	test("[REQ-13] accepting a build records what its code calls, so that those calls are no difference", async () => {
+	test("[REQ-13] a build can be accepted when the tab of its plan was closed while it was reviewed", async () => {
 		const { planPath, planObj } = setupPlanWorkspace({ readOnly: false, built: true });
-		const calls = (session as any).scratchCalls;
-		(session as any).scratchCalls = async () => [{ from: "ValidateFields", target: "Lots.Lot.IsOpen", resolved: true }, { from: "ValidateFields", target: "Lots.Lot.Gone", resolved: false }];
+		diskFiles.delete("/ws/src/NewTarget.ssl");
 		updateAssist(planPath, {
 			run: {
 				planHash: planHash(planObj), prints: nodePrints(planObj), model: "ollama/qwen3", started: "2026-12-05T00:00:00Z", status: "done", tokens: 1, cost: 0, budget: { tokens: 400000 },
@@ -995,15 +1026,115 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 			} as any,
 		});
 		flush();
+		await reviewBuild(planPath);
+		flush();
+		diskFiles.set(planPath, documents.get(planPath)!.model.getValue());
+		documents.get(planPath)!.model.dispose();
+		documents.delete(planPath);
+		setState((s) => {
+			for (const g of s.groups) g.tabs = g.tabs.filter((tab) => tab !== planPath);
+			s.messages = [];
+		});
+		flush();
 		try {
-			await reviewBuild(planPath);
-			flush();
 			await review()!.onAccept(review()!.proposed);
 			flush();
-			const built = JSON.parse(documents.get(planPath)!.model.getValue()).built;
-			expect(built.units.find((u: any) => u.name === "ValidateFields").also).toEqual(["Lots.Lot.IsOpen"]);
+			expect(diskFiles.get("/ws/src/NewTarget.ssl")).toContain(":PROCEDURE ValidateFields;");
+			// Recorded in the plan, which is open again for it.
+			expect(JSON.parse(documents.get(planPath)!.model.getValue()).built.units.map((u: any) => u.name)).toContain("ValidateFields");
+			expect(snapshot(state).messages.map((m) => m.text)).toEqual(["Created src/NewTarget.ssl."]);
 		} finally {
-			(session as any).scratchCalls = calls;
+			closeReview();
+			flush();
+		}
+	});
+
+	test("[REQ-13] accepting a build records what its code calls, so that those calls are no difference", async () => {
+		const { scriptCalls, scratchCalls, scratchTree } = session as any;
+		const call = (target: string, script?: string, procedure?: string) => ({ from: "ValidateFields", target, resolved: Boolean(script), ...(script ? { to: { script: `/ws/${script}`, procedure } } : {}) });
+		const later = globalThis.setTimeout;
+		const inScript = [call("Lots.Lot.IsOpen", "src/Lots/Lot.ssl", "IsOpen"), call("Lots.Lot.Gone"), call("oGauge:Read", "src/Rain/Gauge.ssl", "Read"), call("Mean", "src/NewTarget.ssl", "Mean"), call("Days.Of", "Days.ssl", "Of")];
+		let edges = inScript;
+		const isWritten = () => diskFiles.has("/ws/src/NewTarget.ssl");
+		/** What the server says of a text that is meant for the script. Without one it does not say where the calls go. */
+		const plain = () => [{ from: "ValidateFields", target: "Lots.Lot.IsOpen", resolved: true }];
+		let answer: (text: string) => Promise<unknown> | unknown = () => edges;
+		/** Each text that was asked about, and whether the script had been written by then. */
+		let asked: { text: string; written: boolean }[] = [];
+		Object.assign(session, {
+			scriptCalls: async (uri: string) => (uri === "file:///ws/src/NewTarget.ssl" && isWritten() ? { name: "NewTarget", procedures: [{ name: "ValidateFields", line: 1 }], edges } : null),
+			scratchCalls: async (text: string, file?: string) => {
+				asked.push({ text, written: isWritten() });
+				return file === "/ws/src/NewTarget.ssl" ? answer(text) : plain();
+			},
+		});
+		/** What is recorded for the procedure when its build is accepted, and the plan with it. */
+		const accept = async (edited = (text: string) => text) => {
+			const { planPath, planObj } = setupPlanWorkspace({ readOnly: false, built: true });
+			diskFiles.delete("/ws/src/NewTarget.ssl");
+			asked = [];
+			updateAssist(planPath, {
+				run: {
+					planHash: planHash(planObj), prints: nodePrints(planObj), model: "ollama/qwen3", started: "2026-12-05T00:00:00Z", status: "done", tokens: 1, cost: 0, budget: { tokens: 400000 },
+					map: [{ node: "n2", unit: "ValidateFields" }], accepted: [],
+					units: [{ name: "ValidateFields", script: "src/NewTarget.ssl", signature: ":PROCEDURE ValidateFields;", nodes: ["n2"], status: "passed", attempts: 1, code: ":PROCEDURE ValidateFields;\n\t:RETURN .T.;\n:ENDPROC;" }],
+				} as any,
+			});
+			flush();
+			await reviewBuild(planPath);
+			flush();
+			await review()!.onAccept(edited(review()!.proposed));
+			flush();
+			// While it is accepted no other file can be opened: once the script is there, nothing is waited for.
+			expect(asked.filter((each) => each.written)).toEqual([]);
+			const plan = JSON.parse(documents.get(planPath)!.model.getValue());
+			return { also: plan.built.units.find((u: any) => u.name === "ValidateFields").also, told: async () => (await readDrift(monaco.Uri.file(planPath).toString(), plan)).filter((d: any) => d.unit === "ValidateFields").map((d: any) => d.message) };
+		};
+		try {
+			const { also, told } = await accept();
+			// By whole names, however the code writes them.
+			expect(also).toEqual(["Lots.Lot.IsOpen", "Rain.Gauge.Read", "src.NewTarget.Mean", "Days.Of"]);
+			expect(await told()).toEqual([]);
+			edges = [...inScript, call("oPillow:Read", "src/Snow/Pillow.ssl", "Read")];
+			expect(await told()).toEqual(["ValidateFields also calls oPillow:Read, which the chart does not show."]);
+			edges = inScript;
+			// Its own procedure by the whole name: the server looks for a file, which is not there yet.
+			(session as any).scratchTree = async () => ["ValidateFields", "Mean"].map((name, i) => ({ kind: "procedure", name, range: { start: { line: i * 4 }, end: { line: i * 4 + 2 } } }));
+			answer = () => [call("SRC.newtarget.mean")];
+			expect((await accept()).also).toEqual(["src.NewTarget.Mean"]);
+			// Another script's `Mean`, and the script itself, are not.
+			answer = () => [call("Other.NewTarget.Mean"), call("src.NewTarget")];
+			expect((await accept()).also).toBeUndefined();
+			(session as any).scratchTree = scratchTree;
+			// The last call was taken out in the review, where the proposed text has it still.
+			const taken = (text: string) => `${text}/* Checked by hand;\n`;
+			answer = (text) => (text.includes("by hand") ? [] : edges);
+			expect((await accept(taken)).also).toBeUndefined();
+			expect((await accept()).also).toHaveLength(4);
+			// A server that fails, or never answers, leaves the calls of the proposed text. Its four seconds are short ones here.
+			globalThis.setTimeout = ((run: () => void, ms = 0, ...more: unknown[]) => later(run, ms / 100, ...more)) as typeof setTimeout;
+			const silent = () => new Promise(() => {});
+			for (const fails of [silent, () => Promise.reject(new Error("gone"))]) {
+				answer = fails;
+				expect((await accept()).also).toEqual(["Lots.Lot.IsOpen"]);
+				answer = (text) => (text.includes("by hand") ? fails() : edges);
+				expect((await accept(taken)).also).toHaveLength(4);
+			}
+			globalThis.setTimeout = later;
+			// Where another project is opened meanwhile, nothing is written or recorded, and that one is told nothing.
+			answer = (text) => {
+				if (!text.includes("by hand")) return edges;
+				setState((s) => {
+					s.workspace = { root: "/other", name: "Other", folders: [{ path: "/other", name: "Other", primary: true, readOnly: false }] };
+					s.messages = [];
+				});
+				flush();
+				return edges;
+			};
+			expect([(await accept(taken)).also, isWritten(), snapshot(state).messages]).toEqual([undefined, false, []]);
+		} finally {
+			globalThis.setTimeout = later;
+			Object.assign(session, { scriptCalls, scratchCalls, scratchTree });
 			closeReview();
 			flush();
 		}
@@ -1065,14 +1196,7 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 		const { planObj } = setupPlanWorkspace({ readOnly: false });
 		diskFiles.set("/ws/src/Helper.ssl", ":PROCEDURE ValidateIt;\n:RETURN 1;\n:ENDPROC;\n:PROCEDURE Beside;\n:RETURN 2;\n:ENDPROC;\n");
 		const { workspaceSymbols, scratchTree } = session as any;
-		const { models } = snapshot(agent);
-		const { agentModel } = snapshot(state).settings;
-		const of = (id: string, context?: number) => ({ providerID: "ollama", id, name: id, local: true, tools: true, variants: [], context }) as any;
-		const use = (id: string) => {
-			setAgent((s) => { s.models = [of("small"), of("large", 512_000)]; });
-			setState((s) => { s.settings.agentModel = `ollama/${id}`; });
-			flush();
-		};
+		const { use, leave } = smallAndLarge();
 		(session as any).workspaceSymbols = async () => [{ name: "ValidateIt", kind: 12, location: { uri: "file:///ws/src/Helper.ssl", range: { start: { line: 0 }, end: { line: 0 } } } }];
 		(session as any).scratchTree = async () => ["ValidateIt", "Beside"].map((name, i) => ({ kind: "procedure", name, range: { start: { line: i * 3 }, end: { line: i * 3 + 2 } } }));
 		searchScanHits.push({ path: "/ws/src/Helper.ssl", line: 1, text: ":PROCEDURE ValidateIt;" });
@@ -1089,9 +1213,7 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 			expect(small).not.toContain(":RETURN 1;");
 		} finally {
 			Object.assign(session, { workspaceSymbols, scratchTree });
-			setAgent((s) => { s.models = models; });
-			setState((s) => { s.settings.agentModel = agentModel; });
-			flush();
+			leave();
 		}
 	});
 

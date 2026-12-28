@@ -57,16 +57,17 @@ export async function pickCode(title: string, current = ""): Promise<{ ref: stri
 		return item;
 	};
 	/**
-	 * Whether what is typed is a name of its own, still to be written: no name that is there has it in it, or only one that
+	 * Whether what is typed is a name of its own, still to be written: no name that is there has it as a part, or only one that
 	 * goes on with another word, as `Snow.Gauge.ReadAll` does behind `Snow.Gauge.Read`. What ends inside a word, `Snow.Gau`,
-	 * or is a category, `Rain.Days` of `Rain.Days.DaySum`, is on the way to a name that is there, and that one is meant.
+	 * or is a category, `Rain.Days` of `Rain.Days.DaySum`, is on the way to a name that is there, and that one is meant. So it
+	 * is with small letters alone, and with other capitals than the names that begin so: they are typed to look for a name,
+	 * and not to write one.
 	 */
-	const isNew = (text: string) =>
-		text.includes(".") &&
-		[...names].every(([low, name]) => {
-			const at = low.indexOf(text.toLowerCase());
-			return at < 0 || (at === 0 && /^([a-z\d][A-Z]|[A-Za-z]\d|[^_]_)/.test(name.slice(text.length - 1)));
-		});
+	const isNew = (text: string) => {
+		const typed = text.toLowerCase();
+		const goesOn = (name: string) => name.startsWith(text) && /^([a-z\d][A-Z]|[A-Za-z]\d|[^_]_)/.test(name.slice(text.length - 1));
+		return text.includes(".") && text !== typed && [...names].every(([low, name]) => !low.includes(`.${typed}`) && (!low.startsWith(typed) || goesOn(name)));
+	};
 	const [files, symbols] = await Promise.all([backend.files().catch(() => [] as string[]), session.workspaceSymbols("").catch(() => [] as WorkspaceSymbol[])]);
 	const here = kept([...(files ?? []).map((path) => known(ofFile(path))), ...symbols.map(named)]).sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: "base" }));
 	const picked = await quickPick({

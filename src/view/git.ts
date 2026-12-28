@@ -605,7 +605,8 @@ export async function remoteStep(step: RemoteStep, repoRoot?: string, options?: 
 		const res = await backend.gitRemote(step, options, repoRoot).catch((e: any): GitRemoteResult => ({ ok: false, message: String(e?.message ?? e) }));
 		if (isStale()) return null;
 		log(`git ${step}: ${res.message}${res.said ? `\n${res.said}` : ""}`, "git", res.ok || res.stop ? "info" : "error");
-		if (step === "pull" && (res.ok || res.stop === "conflict")) {
+		// Also one that stopped halfway has changed files.
+		if (step === "pull") {
 			await reconcileOpenTabsForRepo(repoRoot);
 			if (isStale()) return null;
 			bumpTreeWithoutDoubleGitPoll();
