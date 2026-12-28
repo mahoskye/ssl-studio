@@ -17714,6 +17714,28 @@ export const breaks: readonly Break[] = [
 		test: "test/gitReviewAssurance.test.ts",
 		name: "[REQ-12][ERR-06] a locked folder is moved on to what others have made and to another place, and nothing of one's own is written",
 	},
+	{
+		task: "commit",
+		what: "A stash that was popped and is back whole stays in the list",
+		spec: "source-control-and-review",
+		id: "REQ-09",
+		file: "src/bun/git.ts",
+		find: "const gone = action === \"pop\" && (await",
+		replace: "const gone = false && (await",
+		test: "test/gitMergeAndStash.test.ts",
+		name: "[REQ-09] a stash that changed files are in the way of says that its new files are back, and is back whole the next time",
+	},
+	{
+		task: "commit",
+		what: "A stash that was only applied is dropped",
+		spec: "source-control-and-review",
+		id: "REQ-09",
+		file: "src/bun/git.ts",
+		find: "const gone = action === \"pop\" && (await",
+		replace: "const gone = (await",
+		test: "test/gitMergeAndStash.test.ts",
+		name: "[REQ-09] a stash that changed files are in the way of says that its new files are back, and is back whole the next time",
+	},
 ];
 
 /** A file's text with the break in it. */

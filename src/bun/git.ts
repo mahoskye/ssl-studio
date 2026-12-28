@@ -2060,8 +2060,9 @@ export class Git {
 			const ref = rawRef || "stash@{0}";
 			// Of one that was chosen from a list: the same name is another stash as soon as somebody stashes something.
 			if (options.id && text((await this.run(["rev-parse", "--verify", "--quiet", ref])).out).trim() !== options.id) return { ok: false, message: `${STASHES_MOVED} Nothing was put back.` };
-			const listed = await this.run(["log", "-g", "-1", "--format=%gs", ref]);
-			const name = listed.code === 0 ? stashName(text(listed.out).trim()) : "";
+			const listed = await this.run(["log", "-g", "-1", "--format=%H%x1f%gs", ref]);
+			const [id = "", subject = ""] = listed.code === 0 ? text(listed.out).trim().split("\x1f") : [];
+			const name = stashName(subject);
 			const ran = await this.run(rawRef ? ["stash", action, rawRef] : ["stash", action], { guard });
 			const which = name ? `The stash "${name}"` : "The stash";
 			if (ran.code !== 0) {
@@ -2075,7 +2076,11 @@ export class Git {
 					// Git puts all the others back and names these in between, among a whole status. One that is as the stash has it came back before.
 					const inTheirPlace = [...said.matchAll(/^(.+) already exists, no checkout$/gm)].map(([, path]) => path!);
 					const there = inTheirPlace.filter((path) => !back.includes(path));
-					if (inTheirPlace.length && !there.length) return { ok: true, message: `${which} is back in the files, and kept in the list too.` };
+					if (inTheirPlace.length && !there.length) {
+						// All of it is back, so a pop takes it off the list, as git would have if it knew.
+						const gone = action === "pop" && (await this.stash("drop", ref, guard, { id })).ok;
+						return { ok: true, message: `${which} is back in the files${gone ? "" : ", and kept in the list too"}.` };
+					}
 					return { ok: false, message: `${which} is back, but not ${there.length ? namesSaid(there) : "all of its new files"}: ${there.length === 1 ? "a file of that name is" : "files of those names are"} here already. The stash is kept, with what it has of ${there.length === 1 ? "it" : "them"}.` };
 				}
 				if (/No stash entries found/i.test(said)) return { ok: false, message: "Nothing is stashed." };

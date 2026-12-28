@@ -153,10 +153,22 @@ describe("what is in git's way is said as it is", () => {
 			expect((await git.stash("pop")).message).toBe('The stash "wells" is back, but not Snow notes.md: a file of that name is here already. The stash is kept, with what it has of it.');
 			sh("checkout", "-q", "--", "src/Due.ssl");
 			put("docs/Snow notes.md", "Snow\r\n");
-			expect(await git.stash("pop")).toEqual({ ok: true, message: 'The stash "wells" is back in the files, and kept in the list too.' });
-			expect([read("src/Due.ssl"), (await git.stash("list")).entries!.length]).toEqual([":RETURN 2;\n", 1]);
+			expect(await git.stash("apply")).toEqual({ ok: true, message: 'The stash "wells" is back in the files, and kept in the list too.' });
+			const listed = async () => ((await git.stash("list")).entries ?? []).map(({ message }) => stashName(message));
+			expect([read("src/Due.ssl"), await listed()]).toEqual([":RETURN 2;\n", ["wells"]]);
+			// A pop of it takes it off the list, and not the one that somebody made since.
+			sh("checkout", "-q", "--", "src/Due.ssl");
+			put("docs/a.md", "b\n");
+			await git.stash("push", "later");
+			expect(await git.stash("pop", "stash@{1}")).toEqual({ ok: true, message: 'The stash "wells" is back in the files.' });
+			expect([read("src/Due.ssl"), await listed()]).toEqual([":RETURN 2;\n", ["later"]]);
 			// A folder in the place of the first of them keeps nobody from seeing that the other is back.
+			sh("stash", "drop");
+			sh("checkout", "-q", "--", "src/Due.ssl");
+			put("src/Due.ssl", ":RETURN 2;\n");
+			await git.stash("push", "wells", undefined, { untracked: true });
 			put("src/Due.ssl", ":RETURN 4;\n");
+			await git.stash("pop");
 			rmSync(join(root, "docs/Rain notes.md"));
 			mkdirSync(join(root, "docs/Rain notes.md"));
 			expect((await git.stash("pop")).message).toStartWith('Of the stash "wells" only Snow notes.md is back.');
