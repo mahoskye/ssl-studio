@@ -109,7 +109,7 @@ mock.module("monaco-editor/editor/contrib/semanticTokens/browser/documentSemanti
 mock.module("monaco-editor/editor/editor.worker?worker", () => ({ default: class {} }));
 mock.module(`${resolve(import.meta.dir, "../src/view/editor/markdownLive.worker.ts")}?worker`, () => ({ default: class {} }));
 
-const { REPLY_PURIFY_CONFIG, buildReplyLinkIndex, replyKeepsAttribute, rewriteFileLinksBeforeParse } = await import("../src/view/agent/markdown");
+const { REPLY_PURIFY_CONFIG, buildReplyLinkIndex, replyKeepsAttribute, replyMarkup, rewriteFileLinksBeforeParse } = await import("../src/view/agent/markdown");
 const { evaluateTidyChecks, fenced, isExplicitUnchanged, notePath, pickPrimarySslBlock } = await import("../src/view/agent/tidy");
 const { MAX_SAVED_ENTRY_CHARS, trimThreadsForStorage, writeSavedThreads } = await import("../src/view/agent/store");
 const { codeOnly, resetGrammarForTest } = await import("../src/view/editor/textmate");
@@ -180,6 +180,13 @@ describe("R6B — markdown.ts exfiltration/spoofing hardening & inline backtick 
 		for (const name of ["id", "ID", "name"]) expect(replyKeepsAttribute("div", name, "app")).toBe(false);
 		expect(REPLY_PURIFY_CONFIG.FORBID_ATTR).toContain("id");
 		expect(REPLY_PURIFY_CONFIG.FORBID_ATTR).toContain("name");
+		// Nor does it tell a screen reader that it is one. The drawn box of a task alone says what it is.
+		for (const [tag, name, value] of [["div", "role", "dialog"], ["p", "role", "alert"], ["span", "role", "button"], ["p", "ROLE", "img"], ["p", "aria-live", "assertive"], ["div", "aria-label", "Done"], ["span", "aria-label", "The key has run out"], ["span", "aria-label", "Done. Sign in again"], ["span", "aria-hidden", "true"]] as const) {
+			expect(replyKeepsAttribute(tag, name, value), `${tag} ${name}=${value}`).toBe(false);
+		}
+		// The boxes keep all that they are drawn with.
+		const boxes = [...replyMarkup("- [ ] Read the gauge\n- [x] Read the rain").matchAll(/<(span) ([^>]*)>/g)].map(([, tag, all]) => [...all!.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, name, value]) => [name, replyKeepsAttribute(tag!.toUpperCase(), name!, value!)]));
+		expect(boxes).toEqual([[["class", true], ["role", true], ["aria-label", true]], [["class", true], ["role", true], ["aria-label", true]]]);
 		// What the Markdown renderer writes on a fenced block, and the highlighter reads, stays. So does everything else.
 		for (const lang of ["language-ssl", "language-sql", "language-c++", "language-objective-c", "language-c#"]) expect(replyKeepsAttribute("CODE", "class", lang), lang).toBe(true);
 		expect(replyKeepsAttribute("a", "href", "docs/spec.md")).toBe(true);
@@ -193,12 +200,14 @@ describe("R6B — markdown.ts exfiltration/spoofing hardening & inline backtick 
 			expect(allowed(href), href).toBe(true);
 		}
 		for (const href of ["javascript:alert(1)", "ms-msdt:/id%20PCWDiagnostic", "search-ms:query=x", "ms-excel:ofe|u|https://x", "view-source:https://x", "data:text/html,x", "vbscript:x"]) {
-			expect(allowed(href), href).toBe(false);
+			// However it is written: a browser takes a scheme in capitals for the same.
+			for (const each of [href, href.toUpperCase(), href[0]!.toUpperCase() + href.slice(1)]) expect(allowed(each), each).toBe(false);
 		}
 	});
 
 	test("REPLY_PURIFY_CONFIG forbids zero-click exfiltration attributes, data-* attrs, and spoofing tags", () => {
-		for (const tag of ["canvas", "dialog", "area", "track", "img", "iframe", "style", "svg", "math", "form", "input", "button"]) {
+		// What loads something by itself, plays, takes input, lies over the window, or holds a language of its own.
+		for (const tag of ["img", "picture", "source", "video", "audio", "track", "iframe", "object", "embed", "form", "input", "button", "select", "textarea", "dialog", "canvas", "area", "style", "svg", "math"]) {
 			expect(REPLY_PURIFY_CONFIG.FORBID_TAGS).toContain(tag);
 		}
 		for (const attr of [
@@ -218,44 +227,55 @@ describe("R6B — markdown.ts exfiltration/spoofing hardening & inline backtick 
 			expect(REPLY_PURIFY_CONFIG.FORBID_ATTR).toContain(attr);
 		}
 		expect(REPLY_PURIFY_CONFIG.ALLOW_DATA_ATTR).toBe(false);
+	});
 
-		// Simulate DOMPurify tag/attribute policy enforcement over exfiltration & spoofing HTML payloads.
-		const forbidTags = new Set(REPLY_PURIFY_CONFIG.FORBID_TAGS.map((t) => t.toLowerCase()));
-		const forbidAttrs = new Set(REPLY_PURIFY_CONFIG.FORBID_ATTR.map((a) => a.toLowerCase()));
-		const stripByPolicy = (html: string) =>
-			html
-				.replace(/<([a-z][a-z0-9-]*)\b[^>]*>[\s\S]*?<\/\1>|<([a-z][a-z0-9-]*)\b[^>]*\/?>/gi, (full, paired, single) => {
-					const tag = (paired || single || "").toLowerCase();
-					if (forbidTags.has(tag)) return "";
-					return full.replace(/\s+([a-z][a-z0-9:-]*)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/gi, (attrFull, name: string) => {
-						const low = name.toLowerCase();
-						if (forbidAttrs.has(low)) return "";
-						if (!REPLY_PURIFY_CONFIG.ALLOW_DATA_ATTR && low.startsWith("data-")) return "";
-						return attrFull;
+	test("a reply is drawn as the sanitiser gives it back: one of the replies' own, told all of what a reply may not hold and asking about each attribute", async () => {
+		// Bun has no page for DOMPurify to clean in. What DOMPurify makes of a reply is seen in the running app; here, that nothing goes past it.
+		const real = (await import("dompurify")).default;
+		const given: { html: string; config: unknown }[] = [];
+		const asked = [["SPAN", "class", "task-box"], ["DIV", "class", "overlay"], ["P", "role", "alert"], ["A", "href", "https://example.test/wells"], ["A", "href", "//example.test/wells"]] as const;
+		let kept: boolean[] = [];
+		const cleaner = () => {
+			const hooks: ((node: unknown, data: { attrName: string; attrValue: string; keepAttr: boolean }) => void)[] = [];
+			return {
+				isSupported: true,
+				addHook(at: string, hook: (typeof hooks)[number]) {
+					expect(at).toBe("uponSanitizeAttribute");
+					hooks.push(hook);
+				},
+				sanitize(html: string, config: unknown) {
+					given.push({ html, config });
+					kept = asked.map(([nodeName, attrName, attrValue]) => {
+						const data = { attrName, attrValue, keepAttr: true };
+						for (const hook of hooks) hook({ nodeName }, data);
+						return data.keepAttr;
 					});
-				});
-
-		const evil = [
-			'<div style="background-image:url(https://evil.example/leak)">hello</div>',
-			'<table background="https://evil.example/bg"><tr><td>cell</td></tr></table>',
-			'<a href="https://ok.example" ping="https://evil.example/p" data-ticket="FAKE-1" data-tag="spoof">ok</a>',
-			'<dialog open>Fake Auth Prompt</dialog><canvas id="c"></canvas><area href="x"><track src="x">',
-			'<div popover popovertarget="p" command="show" commandfor="p">ok</div>',
-		].join("");
-		const cleaned = stripByPolicy(evil);
-		expect(cleaned).not.toContain("background-image");
-		expect(cleaned).not.toContain("background=");
-		expect(cleaned).not.toContain("data-ticket");
-		expect(cleaned).not.toContain("data-tag");
-		expect(cleaned).not.toContain("<dialog");
-		expect(cleaned).not.toContain("<canvas");
-		expect(cleaned).not.toContain("<area");
-		expect(cleaned).not.toContain("<track");
-		expect(cleaned).not.toContain("popover");
-		expect(cleaned).not.toContain("command=");
-		expect(cleaned).not.toContain("ping=");
-		expect(cleaned).toContain("hello");
-		expect(cleaned).toContain("cell");
+					return `<p>Cleaned ${given.length}</p>`;
+				},
+			};
+		};
+		// The one every document is cleaned with is not the replies': a rule of theirs would strip the classes there too.
+		const shared = Object.assign(cleaner, { isSupported: true, addHook: () => { throw new Error("a hook on the shared sanitiser"); }, sanitize: () => { throw new Error("the shared sanitiser"); } });
+		mock.module("dompurify", () => ({ default: shared }));
+		try {
+			const index = buildReplyLinkIndex([], "/ws");
+			// The module of its own for this: it makes its sanitiser once and keeps it.
+			const own = "../src/view/agent/markdown?withRecorder";
+			const { renderReply } = (await import(own)) as typeof import("../src/view/agent/markdown");
+			// Whatever is in it: Markdown makes elements of its own, with no tag in the reply, and a picture's address is asked for at once.
+			const replies = ["Level **one** <img src=x onerror=alert(1)>", "Well two", "![gauge](https://example.test/a.png)", "[level](JavaScript:alert(1))", "![gauge][1]\n\n[1]: https://example.test/a.png", "<https://example.test/wells>", "https://example.test/wells", "- [x] Read", "```ssl\nnLevel := 4;\n```", "| Well |\n|---|\n| 7 |", "# Wells", "&lt;b&gt;", ""];
+			// It is given the whole reply, HTML and all, and only once it is HTML: cleaned before that, Markdown could put new HTML together.
+			for (const [i, reply] of replies.entries()) {
+				expect(renderReply(reply, index), reply).toBe(`<p>Cleaned ${i + 1}</p>`);
+				expect(given[i]!.html, reply).toBe(replyMarkup(reply));
+				expect(given[i]!.config).toEqual(REPLY_PURIFY_CONFIG);
+			}
+			expect(given[0]!.html).toContain("<strong>one</strong> <img src=x onerror=alert(1)>");
+			expect(given[2]!.html).toContain('<img src="https://example.test/a.png"');
+			expect(kept).toEqual([true, false, false, true, false]);
+		} finally {
+			mock.module("dompurify", () => ({ default: real }));
+		}
 	});
 
 	test("rewriteFileLinksBeforeParse ignores inline ```foo.ssl``` spans so linkification stays active", () => {

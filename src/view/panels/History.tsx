@@ -102,6 +102,8 @@ export type HistoryController = {
 	deleteSnapshot: (snap: Loaded<Snapshot>) => Promise<void>;
 	clearFileHistory: (keepPinned: boolean) => Promise<void>;
 	clearWorkspaceHistory: () => Promise<void>;
+	openSnapshotMenu: (snap: Loaded<Snapshot>, at: Point) => Promise<void>;
+	openCommitMenu: (commit: Loaded<GitCommit>, at: Point) => Promise<void>;
 	refreshAll: () => void;
 };
 
@@ -1219,6 +1221,8 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		clearFileHistory,
 		clearWorkspaceHistory,
 		refreshAll,
+		openSnapshotMenu,
+		openCommitMenu,
 	});
 
 	return (

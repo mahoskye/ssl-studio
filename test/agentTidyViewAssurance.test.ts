@@ -12,6 +12,7 @@ import { allOklchThemes } from "../src/shared/oklchTheme";
 import { DEFAULT_SETTINGS, type AgentReply, type Workspace } from "../src/shared/protocol";
 import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
+import { draw, elementsOf } from "./drawnTree";
 
 // --- Capture full globalThis descriptors so afterAll restores 3-OS CI cleanliness (C2-10) ---
 const SAVED_GLOBAL_KEYS = ["window", "document", "self", "localStorage", "WebSocket", "location"] as const;
@@ -2827,6 +2828,50 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		expect(offersReview("\`\`\`ssl\n:RETURN 2;\n\`\`\`", "/ws-doc/src/A.ssl", ":RETURN 1;")).toBe(true);
 	});
 
+	test("[CTR-09] a reply in the conversation and a description in the Reference are drawn as they come from the sanitiser, and by no other way", async () => {
+		const { Reference } = await import("../src/view/panels/Reference");
+		const { buildReferenceEntries } = await import("../src/shared/referenceCatalog");
+		const path = resolve(import.meta.dir, "../src/view/agent/markdown.ts");
+		const real = { ...(await import("../src/view/agent/markdown")) };
+		const words = "Level <img src=x onerror=alert(1)> of ![gauge](https://example.test/a.png)";
+		const cleaned = (text: string) => `<p>Cleaned: ${text.length}</p>`;
+		// What it makes of a reply is asked elsewhere (r6bAgentViewAndTidy, and the running app). Here, that it is asked.
+		mock.module(path, () => ({ ...real, renderReply: cleaned }));
+		const ends: (() => void)[] = [];
+		const html = (elements: { props: any }[]) => elements.filter((each) => "innerHTML" in each.props).map((each) => each.props.innerHTML);
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root: "/ws-drawn" }); });
+			setAgent((s) => {
+				s.entries = [{ id: 1, role: "user", text: `Is this right: ${words}` }, { id: 2, role: "agent", text: words }, { id: 3, role: "agent", text: `${words}, still`, streaming: true }] as any;
+			});
+			flush();
+			const [feed, endFeed] = draw(() => elementsOf(AgentPanel(), ["FeedLine", "EntryView", "Question"]));
+			ends.push(endFeed);
+			// The two replies, one of them still being written. What somebody asked is words, not HTML.
+			expect(html(feed)).toEqual([cleaned(words), cleaned(`${words}, still`)]);
+			expect(feed.some((each) => each.type === "pre" && String(each.props.children).includes(words))).toBe(true);
+
+			// The panel as it is with an entry open: what shows only then is handed the entry, and what is in that its words.
+			const entry = buildReferenceEntries([{ label: "ReadDepth", kind: 3, detail: "", doc: words }])[0]!;
+			const all = (node: any, handed: unknown[]): { props: any }[] => {
+				if (Array.isArray(node)) return node.flatMap((each) => all(each, handed));
+				if (!node?.props) return [];
+				const { children } = node.props;
+				if ("each" in node.props) return [];
+				if (typeof children !== "function") return [node, ...all(children, handed)];
+				return handed.length ? all(children(() => handed[0]), handed.slice(1)) : [];
+			};
+			const [described, endReference] = draw(() => all(Reference(), [entry, words]));
+			ends.push(endReference);
+			expect(html(described)).toEqual([cleaned(words)]);
+		} finally {
+			mock.module(path, () => real);
+			for (const end of ends) end();
+			setAgent((s) => { s.entries = []; });
+			flush();
+		}
+	});
+
 	test("[REQ-06] the ticket a question names goes with it, over the one at hand, and stays for the conversation", async () => {
 		const { useProject, docs } = await import("../src/view/project");
 		const kept = snapshot(state).settings.activeTicket;
@@ -2855,6 +2900,81 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			expect(prompts[0]).toContain("Text of DEMO-2.md");
 			expect(prompts[0]).not.toContain("Text of DEMO-1.md");
 			expect(currentAgentContext().ticket).toBe("DEMO-2");
+			// What follows is still about it. Its text went to this session already, and nothing of the one at hand goes in its place.
+			await askAbout("And on a leap day?", false, true);
+			expect([prompts[1], currentAgentContext().ticket]).toEqual(["And on a leap day?", "DEMO-2"]);
+			// It ends with the conversation, whichever way that is ended: the next is about the one at hand again.
+			for (const end of [startNewThread, clearEntries, resetChatSession]) {
+				end();
+				flush();
+				expect(currentAgentContext().ticket).toBe("DEMO-1");
+				await askAbout("Is it done?", false, true);
+				expect(prompts.at(-1)).toContain("Text of DEMO-1.md");
+				expect(prompts.at(-1)).not.toContain("DEMO-2");
+				await askAbout("And DEMO-2?", false, true);
+				expect(currentAgentContext().ticket).toBe("DEMO-2");
+			}
+		} finally {
+			dispose();
+			setState((s) => { s.settings.activeTicket = kept; });
+			flush();
+		}
+	});
+
+	test("[REQ-06] the ticket that is shown while a question is typed is the one that goes with it: the one it names, unless somebody chose one or took it off", async () => {
+		const { useProject, docs } = await import("../src/view/project");
+		const { goesWithTicket } = await import("../src/view/agent/Agent");
+		const kept = snapshot(state).settings.activeTicket;
+		const keys = ["WELL-1", "WELL-2", "WELL-3"];
+		const prompts: string[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "docs") return keys.map((key) => ({ path: `/ws-shown/docs/tickets/${key}.md`, name: `${key}.md`, group: "tickets", exists: true, ticket: key, title: `About ${key}` }));
+			if (method === "read") return { text: `# Text of ${String(args[0]).split("/").at(-1)}`, mtime: 1, binary: false };
+			if (method === "agent" && args[0] === "ask") return prompts.push(String((args[1] as any)[0].text)), { sessionID: `s-shown-${prompts.length}`, outcome: "succeeded", text: "Done." };
+			return method === "agentThreadsList" || method === "agent" ? [] : null;
+		};
+		let dispose = () => {};
+		/** The panel as it is drawn now. */
+		const panel = <T>(look: (all: { type: string; props: any }[]) => T): T => {
+			const [found, end] = draw(() => look(elementsOf(AgentPanel())));
+			end();
+			return found;
+		};
+		const ticketChips = (all: { props: any }[]) => all.filter((each) => /^Leave out WELL-/.test(each.props["aria-label"] ?? "")).map((each) => each.props);
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root: "/ws-shown" }); s.settings = { ...structuredClone(DEFAULT_SETTINGS), agentModel: "ollama/qwen3:14b", activeTicket: "WELL-1" }; });
+			setAgent((s) => {
+				s.status = { state: "ready", version: "2.6.7" } as any;
+				s.models = [{ providerID: "ollama", id: "qwen3:14b", name: "Qwen3", local: true, tools: true, variants: [] }] as any;
+				s.chatSession = null;
+			});
+			flush();
+			createRoot((end) => { dispose = end; useProject(); });
+			flush();
+			await until(() => docs().length === 3);
+			const takeOff = () => panel((all) => ticketChips(all)[0].onClick as () => void)();
+			for (const [chosen, question, goes] of [
+				[() => {}, "Is it done?", "WELL-1"],
+				[() => {}, "Fix well-2: its depth is in feet", "WELL-2"],
+				[() => goesWithTicket("WELL-3"), "Fix well-2: its depth is in feet", "WELL-3"],
+				[takeOff, "Fix well-2: its depth is in feet", ""],
+			] as const) {
+				startNewThread();
+				flush();
+				chosen();
+				flush();
+				panel((all) => all.find((each) => each.type === "textarea")!.props.onInput as (e: unknown) => void)({ currentTarget: { value: question } });
+				flush();
+				expect([question, panel((all) => ticketChips(all).map((chip) => chip["aria-label"]))]).toEqual([question, goes ? [`Leave out ${goes}`] : []]);
+				// The panel is there while it is asked: it is the panel that says what goes along.
+				const [, away] = draw(AgentPanel);
+				flush();
+				const before = prompts.length;
+				askOn(question);
+				await until(() => prompts.length > before && !snapshot(agent).busy);
+				away();
+				expect([question, keys.filter((key) => prompts.at(-1)!.includes(`Text of ${key}.md`))]).toEqual([question, goes ? [goes] : []]);
+			}
 		} finally {
 			dispose();
 			setState((s) => { s.settings.activeTicket = kept; });

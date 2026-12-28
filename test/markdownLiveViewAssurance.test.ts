@@ -25,6 +25,7 @@ import { resolveReadAssistActiveIndex } from "../src/shared/readAssist";
 import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
 import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
+import { draw, elementsOf } from "./drawnTree";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const readSrc = (rel: string) => readFileSync(resolve(REPO_ROOT, rel), "utf8");
@@ -2185,7 +2186,7 @@ describe("Cycle 2 adversarial ratchets (C2-MD-01..C2-MD-10) [REQ-02][REQ-03][REQ
 		}
 	});
 
-	test("[REQ-01] a document that is only read has the keyboard once it is opened, clicked, locked or gone back to, without a frame around it", () => {
+	test("[REQ-01] a document that is only read has the keyboard once it is opened, clicked, locked or gone back to, without a frame around it", async () => {
 		const [heard, focused] = [new Map<string, () => void>(), [] as unknown[]];
 		const host = { dataset: {} as Record<string, string>, addEventListener: (kind: string, told: () => void) => heard.set(kind, told), focus: (how: unknown) => focused.push(how) };
 		keyboardToReader(host as any);
@@ -2194,15 +2195,120 @@ describe("Cycle 2 adversarial ratchets (C2-MD-01..C2-MD-10) [REQ-02][REQ-03][REQ
 		expect([focused, host.dataset]).toEqual([[{ preventScroll: true }], { given: "" }]);
 		heard.get("blur")!();
 		expect(host.dataset).toEqual({});
+
+		// Which ones are only read: one that is shown for reading, and in a locked folder each, however it is shown.
+		const g = globalThis as any;
+		const [page, had] = [g.document, g.document.activeElement];
+		const [ours, locked] = [canonical("/ws/Wells.md"), canonical("/base/Wells.md")];
+		for (const path of [ours, locked]) documents.set(path, { path, model: makeMockModel("# Wells\n") as any, saved: "# Wells\n", binary: false } as any);
+		setState((s) => {
+			s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }, { path: "/base", name: "base", readOnly: true }] };
+			s.groups = [{ tabs: [ours, locked], active: ours, pinned: [], mdMode: "live" }];
+		});
+		flush();
+		try {
+			for (const [path, mode, read] of [[ours, "live", false], [ours, "read", true], [locked, "live", true], [locked, "read", true]] as const) {
+				g.__sslCaptureJsx = true;
+				const [drawn, dispose] = createRoot((end) => [(MarkdownLiveEditor({ path, group: 0, mode }) as any).props, end] as const);
+				delete g.__sslCaptureJsx;
+				const which = `${path}, ${mode}`;
+				expect([which, drawn.tabindex, drawn["aria-label"], drawn.class[1]]).toEqual([which, read ? 0 : undefined, `Wells.md, ${read ? "rendered" : "live preview"}`, { "cm-md-read": read, "cm-md-live": !read }]);
+				drawn.ref({ ...host, contains: () => false });
+				/** Presses in it, after which this has the keyboard: how often it is given to the document. */
+				const press = async (after: unknown) => {
+					focused.length = 0;
+					page.activeElement = { closest: () => null };
+					drawn.onMouseDown({ target: {}, clientY: 0, preventDefault() {} });
+					page.activeElement = after;
+					await Promise.resolve();
+					return focused.length;
+				};
+				// The press takes the keyboard from everything, and it is given back; to a box in the document that has it, it is left.
+				expect([which, await press(page.body), await press(null), await press({ closest: () => null })]).toEqual([which, read ? 1 : 0, read ? 1 : 0, 0]);
+				dispose();
+			}
+		} finally {
+			delete g.__sslCaptureJsx;
+			page.activeElement = had;
+			resetViewState();
+		}
+
+		// Who has the keyboard once a document is open, and once its folder is locked or unlocked under it. The text's own
+		// state is the real one; what draws it needs a page, and is made here of what is asked of it.
+		const cm = { ...(await import("@codemirror/view")) };
+		let has: unknown = page.body;
+		const views: any[] = [];
+		const drawText = (state: EditorState) => {
+			const text = { contains: (el: unknown) => el === text, getBoundingClientRect: () => ({ top: 0, bottom: 0, height: 0 }), querySelectorAll: () => [], querySelector: () => null };
+			const view = Object.assign(makeHeadlessView(state) as any, { contentDOM: text, scrollDOM: text, hasFocus: false, coordsAtPos: () => null, lineBlockAt: () => ({ top: 0, from: 0 }), destroy() {}, focus: () => void (has = text) });
+			return views.push(view), view;
+		};
+		const active = Object.getOwnPropertyDescriptor(page, "activeElement")!;
+		Object.defineProperty(page, "activeElement", { configurable: true, get: () => has });
+		mock.module("@codemirror/view", () => ({ ...cm, EditorView: new Proxy(cm.EditorView, { construct: (_, [config]) => drawText(config.state) }) }));
+		const folders = (readOnly: boolean) => setState((s) => { s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly }, { path: "/base", name: "base", readOnly: true }] }; });
+		/** Opens it, with the keyboard here, and gives who has it then, and what else can be asked. */
+		const open = async (path: string, mode: "live" | "read", from: unknown = page.body, group = 0) => {
+			has = from;
+			const seen = { ...host, removeEventListener() {}, contains: (el: unknown) => el === seen || el === views.at(-1)?.contentDOM, closest: () => null, isConnected: true, scrollTop: 0, getBoundingClientRect: () => ({ top: 0, bottom: 0, height: 0 }), querySelector: () => null, querySelectorAll: () => [], focus: () => void (has = seen) };
+			const [drawn, close] = draw(() => elementsOf(MarkdownLiveEditor({ path, group, mode })));
+			drawn[0]!.props.ref(seen);
+			drawn.find((each) => each.props.class === "cm-md-editor-wrap")!.props.ref(seen);
+			flush();
+			await Promise.resolve();
+			const view = views.at(-1);
+			const who = () => (has === seen ? "the page" : has === view.contentDOM ? "the text" : has === from ? "as it was" : "nobody");
+			return { who, view, close: () => (close(), flush()) };
+		};
+		try {
+			for (const path of [ours, locked]) documents.set(path, { path, model: makeMockModel("# Wells\n") as any, saved: "# Wells\n", binary: false } as any);
+			folders(false);
+			setState((s) => { s.groups = [{ tabs: [ours, locked], active: ours, pinned: [], mdMode: "live" }, { tabs: [ours], active: ours, pinned: [], mdMode: "live" }]; s.activeGroup = 0; });
+			flush();
+			const list = { isConnected: true, closest: () => null };
+			for (const [path, mode, who] of [[ours, "live", "the text"], [ours, "read", "the page"], [locked, "live", "the page"], [locked, "read", "the page"]] as const) {
+				const which = `${path}, ${mode}`;
+				// Opened and gone back to are one: the view of a tab is made anew each time it comes to the front.
+				for (const time of ["opened", "gone back to"]) {
+					const shown = await open(path, mode);
+					expect([which, time, shown.who(), shown.view.state.readOnly]).toEqual([which, time, who, who === "the page"]);
+					shown.close();
+				}
+				// In the half that is not at hand it takes nothing, and nothing from a box or a list that somebody is in.
+				const beside = await open(path, mode, page.body, 1);
+				expect([which, beside.who()]).toEqual([which, "as it was"]);
+				beside.close();
+				const kept = await open(path, mode, list);
+				expect([which, kept.who()]).toEqual([which, "as it was"]);
+				kept.close();
+			}
+			// The folder is locked while it is open, and unlocked: it can be written in or not at once, and the keyboard stays with it.
+			const shown = await open(ours, "live");
+			for (const readOnly of [true, false, true]) {
+				folders(readOnly);
+				flush();
+				await Promise.resolve();
+				expect([readOnly, shown.who(), shown.view.state.readOnly]).toEqual([readOnly, readOnly ? "the page" : "the text", readOnly]);
+			}
+			// Somebody who is elsewhere meanwhile stays there.
+			has = list;
+			folders(false);
+			flush();
+			await Promise.resolve();
+			expect([has === list, shown.view.state.readOnly]).toEqual([true, false]);
+			shown.close();
+		} finally {
+			mock.module("@codemirror/view", () => cm);
+			Object.defineProperty(page, "activeElement", active);
+			resetViewState();
+		}
+
+		// Two things need a page that is drawn, and are held by the lines themselves here: that no frame shows, and that the
+		// keyboard and the place of the last jump are asked for before the view changes, the place once only.
 		expect(readSrc("src/view/editor/cmLive.css")).toContain(".cm-md-host[data-given]:focus { outline: none; }");
 		const live = readSrc("src/view/editor/MarkdownLiveEditor.tsx");
-		expect(live).toContain("if (isRead()) keyboardToReader(hostEl);\n\t\t\t\telse cmView?.focus();");
 		expect(live).toMatch(/const read = isRead\(\);[^;]*\n\s*hadKeyboard = [^;]*;\s*cursorAt = read \? undefined : untrack\(cursorFromRead\);\s*return read;/);
-		expect(live).toContain("if (hadKeyboard) queueMicrotask(() => (read ? keyboardToReader(hostEl) : cmView?.focus()));");
-		// The line of the last jump is taken once: a cursor that was moved since is where it was left.
 		expect(live).toMatch(/selection: \{ anchor: cursorAt \}[\s\S]{0,420}\n\t\t\twentTo = null;\n/);
-		expect(live).toMatch(/onMouseDown=\{\(e\) => \{[^{}]*if \(isRead\(\)\) queueMicrotask\(\(\) => \(!document\.activeElement \|\| document\.activeElement === document\.body\) && keyboardToReader\(hostEl\)\);/);
-		expect(readSrc("src/view/editor/EditorGroup.tsx")).toContain('else keyboardToReader(section?.querySelector<HTMLElement>(".cm-md-host"));');
 	});
 
 	test("[C2-MD-02] [CTR-13] [ERR-06] [REQ-06] [REQ-07] [REQ-13] [REQ-14] multi-root Primary-at-index-1+ scopes backend linksTo, image resolution, image listing, and Secondary heading rename with RO Primary", async () => {

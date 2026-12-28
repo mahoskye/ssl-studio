@@ -268,7 +268,10 @@ describe("a menu asked for by its key", () => {
 	});
 
 	test("a click is not: the pointer was pressed last, whatever button the event says", () => {
-		expect(askedByKey(3000, 5000, 5010)).toBe(false);
+		// The key was pressed a moment before it: that alone does not make the menu the key's.
+		expect(askedByKey(4800, 5000, 5010)).toBe(false);
+		expect(askedByKey(4999, 5000, 5010)).toBe(false);
+		expect([askedByKey(5000, 5000, 5010), askedByKey(5001, 5000, 5010)]).toEqual([true, true]);
 		// The key was never pressed.
 		expect(askedByKey(0, 5000, 5010)).toBe(false);
 		expect(askedByKey(0, 0, 10)).toBe(false);
@@ -276,6 +279,7 @@ describe("a menu asked for by its key", () => {
 
 	test("a key pressed long ago does not make a later menu the key's", () => {
 		expect(askedByKey(1000, 0, 9000)).toBe(false);
+		expect([askedByKey(1000, 0, 2000), askedByKey(1000, 0, 2001)]).toEqual([true, false]);
 	});
 });
 

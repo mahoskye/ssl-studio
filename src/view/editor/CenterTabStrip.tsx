@@ -236,7 +236,7 @@ export function CenterTabStrip(props: {
 				</Show>
 				<div class={["tabs-scroll-wrap", { "can-left": canScrollLeft(), "can-right": canScrollRight() }]}>
 					<div
-						ref={tabsHost}
+						ref={(el) => (tabsHost = el)}
 						class="tabs"
 						role="tablist"
 						aria-label="Open files"

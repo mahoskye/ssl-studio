@@ -6,7 +6,9 @@ import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { foldable } from "@codemirror/language";
 import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
+import { Marked } from "marked";
 import type { LiveEditorHandle } from "../src/view/editor/liveBridge";
+import { growth, LINEAR } from "./growth";
 
 // Minimal headless browser & Monaco shims so editor modules load cleanly under Bun tests.
 const R4A_GLOBAL_KEYS = ["window", "document", "location", "self", "Event"] as const;
@@ -353,34 +355,51 @@ describe("Round 4A — Textarea Alt+C at offset 0 & completion boundary safety",
 		expect([press()[0], told]).toEqual(["one two three\nfour", before]);
 	});
 
-	test("computeTextareaCompletions at caret 0 of leading-newline value handles lineStart cleanly", () => {
-		const res = computeTextareaCompletions({
-			mode: "yaml",
-			value: "\nstatus: open",
-			caret: 0,
-			explicit: true,
-			filePath: "/ws/project/docs/a.md",
-			docs: [],
-			root: "/ws/project",
-		});
-		expect(res?.from).toBe(0);
-		expect(res?.to).toBe(0);
-		expect(res?.items.some((i) => i.label === "status")).toBe(true);
+	test("what is offered in a box of properties is for the line the caret stands in: an empty first one, one with another below it, the last", () => {
+		const offered = (value: string, caret = value.indexOf("|")) => {
+			const res = computeTextareaCompletions({ mode: "yaml", value: value.replace("|", ""), caret, explicit: true, filePath: "/ws/project/docs/a.md", docs: [], root: "/ws/project" });
+			return res && [res.from, res.to, ...res.items.map((i) => i.label)];
+		};
+		const first = ["status", "ticket", "tickets", "type", "summary", "tags", "parent", "related", "blocks", "blocked-by"];
+		expect(offered("|\nstatus: open")).toEqual([0, 0, ...first]);
+		expect(offered("status: open\n|\ndue: 2026-12-28")).toEqual([13, 13, ...first]);
+		// What is written so far is taken with it, and the line below is not read as part of it.
+		expect(offered("owner: Sam\ndu|\nstatus: open")).toEqual([11, 13, "due"]);
+		expect(offered("status: open\npriority: l|\nowner: Sam")).toEqual([23, 24, "low", "critical"]);
+		expect(offered("status: open\ndirection: |")).toEqual([24, 24, "in", "out", "both"]);
+		// What stands in front of it on the line stays: how far a name is indented says whose it is.
+		for (const indent of ["", "  ", "\t"]) for (const typed of ["", "du"]) {
+			const upTo = `status: open\n${indent}`;
+			expect(offered(`${upTo}${typed}|\nowner: Sam`)?.slice(0, 2), JSON.stringify(indent + typed)).toEqual([upTo.length, upTo.length + typed.length]);
+		}
+		// In front of a property that is there already none is offered.
+		expect(offered("\n|status: open")).toBeNull();
 	});
 });
 
 describe("Round 4A — Callout task regex ReDoS linearity & prefixed callout serialization", () => {
 	test("findCalloutTaskBracketOffset runs in linear time on adversarial blockquote prefixes and validates checkbox trailing boundary", () => {
-		const torture = `${"> ".repeat(5000)}- not a task`;
-		const t0 = performance.now();
-		expect(findCalloutTaskBracketOffset(torture)).toBe(-1);
-		expect(performance.now() - t0).toBeLessThan(100);
-
-		expect(findCalloutTaskBracketOffset("> - [ ] Buy reagents")).toBe(4);
-		expect(findCalloutTaskBracketOffset("> >   1. [x] Verify batch")).toBe(9);
+		expect(findCalloutTaskBracketOffset(`${"> ".repeat(5000)}- not a task`)).toBe(-1);
+		expect(findCalloutTaskBracketOffset(`${"> ".repeat(5000)}- [ ] Read the gauge`)).toBe(10002);
+		// Sixteen times the marks is sixteen times the work, not 256 times.
+		for (const [mark, end] of [["> ", "- not a task"], [">", "- [x](https://example.com)"], ["> ", "1"]] as const) {
+			expect(growth((n) => mark.repeat(n) + end, findCalloutTaskBracketOffset), JSON.stringify(mark + end)).toBeLessThan(LINEAR);
+		}
+		// It finds the box in each line for which the page draws one, and in no other: with one more or one less than are
+		// drawn, no box of the callout can be ticked.
+		const page = new Marked();
+		let drawn = 0;
+		for (const quote of ["> ", ">", "> > "]) for (const indent of ["", "  "]) for (const mark of ["-", "*", "+", "1.", "9)", "10.", "123456789.", "1234567890.", "a.", ""]) {
+			for (const box of ["[ ]", "[x]", "[X]", "[y]", "[]", "[-]"]) for (const text of [" Read the gauge", "(https://example.com)", "Read"]) {
+				const item = `${indent}${mark} ${box}${text}`;
+				const isDrawn = /type="checkbox"/.test(page.parse(item, { async: false }) as string);
+				if (isDrawn) drawn++;
+				expect(findCalloutTaskBracketOffset(quote + item), quote + item).toBe(isDrawn ? (quote + item).indexOf("[") : -1);
+			}
+		}
+		expect(drawn).toBe(3 * 2 * 7 * 3);
+		// One that has no words yet.
 		expect(findCalloutTaskBracketOffset("> - [x]")).toBe(4);
-		// Markdown link `[x](url)` after a bullet must NOT be misclassified as a task checkbox.
-		expect(findCalloutTaskBracketOffset("> - [x](https://example.com)")).toBe(-1);
 	});
 
 	test("serializePrefixedCalloutBlock preserves leading indentation on every emitted line", () => {

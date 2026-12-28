@@ -62,8 +62,11 @@ export function replyKeepsAttribute(tag: string, name: string, value: string): b
 		if (/^https?:/i.test(trimmed)) return parseSafeHttpUrl(trimmed) !== null;
 		return true;
 	}
+	const element = tag.toLowerCase();
+	// Only the drawn box of a task says what it is, in the words it is written with: a paragraph with a role of its own is a
+	// dialog or an alert to a screen reader, and a label of its own is read out in place of what stands there.
+	if (attr === "role" || attr.startsWith("aria-")) return element === "span" && (attr === "role" ? value === "img" : attr === "aria-label" && /^(?:Done|Not done)$/.test(value));
 	if (attr === "class") {
-		const element = tag.toLowerCase();
 		return (element === "code" && /^language-[\w+#.-]+$/.test(value)) || (element === "span" && /^task-box(?: checked)?$/.test(value));
 	}
 	return true;
