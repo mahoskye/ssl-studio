@@ -9,6 +9,7 @@
 import type { DocFile } from "./protocol";
 import { lineStarts, offsetAt, withoutTokens, type LexToken } from "./lexicalTokens";
 import { extractSchemaColumns } from "./schemaIndex";
+import { remarkEnd } from "./sqlSchema";
 
 type Token = {
 	kind: "word" | "quoted" | "string" | "value" | "temp" | "op" | "odd";
@@ -22,14 +23,47 @@ type Token = {
 
 const WORD = /[\p{L}_][\p{L}\p{M}\p{Nd}_$#]*/uy;
 const NUMBER = /\.?\d[\w.]*/y;
-const VALUE = /\?[A-Za-z_][\w:.[\]]*\?|\?|@@?[\p{L}\p{Nd}_$#]+|:[A-Za-z_]\w*|:\d+/uy;
+const VALUE = /\?[A-Za-z_][\w:.[\]]*\?|@@?[\p{L}\p{Nd}_$#]+|:[A-Za-z_]\w*|:\d+/uy;
 const TEMP = /##?[\p{L}\p{Nd}_$]+/uy;
 /** Oracle's sign for an outer join, and the operators. */
 const OUTER = /\(\s*\+\s*\)/y;
 const OPERATOR = /<>|!=|<=|>=|\|\||\^=|=>|[(),.;=<>+\-*/%|&^~]/y;
 
-/** SQL in its tokens, without its comments. What is no sign of SQL's is `odd`, as is a string that does not end. */
-function tokensOf(sql: string): Token[] {
+/** Said by a comment in a list of columns: there are more than stand here. */
+const LIST_GOES_ON = /^(?:--|\/\*)[\s*(-]*(?:…|\.{3}|etc\b|and (?:so on|(?:many |some )?(?:others|more))\b|(?:more|other|further|remaining) (?:columns|fields)\b)/i;
+
+/**
+ * Where the value ends that begins with this question mark. STARLIMS works out the SSL between two of them, and nothing
+ * there is a column ("?Val(sId)?"). One that stands alone is a value by itself. The two are told apart by what stands up to
+ * the next mark: an expression begins with a value and ends with one, and between two marks that stand alone the SQL goes on
+ * after a value and stops before one ("? AND B = ?"). Null where it is neither.
+ */
+function markEnd(sql: string, at: number): number | null {
+	let between = "";
+	let to = at + 1;
+	while (to < sql.length && sql[to] !== "?") {
+		const two = sql.slice(to, to + 2);
+		const close = sql[to] === "'" ? "'" : two === "--" ? "\n" : two === "/*" ? "*/" : "";
+		const end = close ? sql.indexOf(close, to + close.length) : to;
+		if (end < 0) return at + 1;
+		between += close === "'" ? "''" : close ? " " : sql[to];
+		to = end + (close.length || 1);
+	}
+	if (to >= sql.length) return at + 1;
+	const [, first = "", called] = /^\s*([\p{L}_][\w$]*)\s*(\()?/u.exec(between) ?? [];
+	const last = /(?<![\w$.:])([\p{L}_][\w$]*)\s*$/u.exec(between)?.[1]?.toUpperCase() ?? "";
+	const ofSql = (word: string) => JOINING.has(word) || CLAUSES.has(word);
+	const begins = first ? !ofSql(first.toUpperCase()) && (Boolean(called) || !OWN_WORDS.has(first.toUpperCase())) : /^\s*(?:[\p{Nd}"'([{.@-]|!(?!=))/u.test(between);
+	const ends = last ? !ofSql(last) && !OWN_WORDS.has(last) : /(?:[\p{L}\p{Nd}_"')\]}.]|\+\+)\s*$/u.test(between);
+	if (begins && ends) return to + 1;
+	return !ends && (!begins || !last || JOINING.has(last)) ? at + 1 : null;
+}
+
+/**
+ * SQL in its tokens, without its comments. What is no sign of SQL's is `odd`, as is a string that does not end. `goesOn` is
+ * given the places of the comments that say of a list that it goes on.
+ */
+function tokensOf(sql: string, goesOn?: number[]): Token[] {
 	const out: Token[] = [];
 	let at = 0;
 	const add = (kind: Token["kind"], to: number, text = sql.slice(at, to), up = "") => {
@@ -53,12 +87,17 @@ function tokensOf(sql: string): Token[] {
 		if (/\s/.test(ch)) at++;
 		else if (ch === "-" && next === "-") {
 			const end = sql.indexOf("\n", at);
-			at = end < 0 ? sql.length : end;
+			const to = end < 0 ? sql.length : end;
+			if (goesOn && LIST_GOES_ON.test(sql.slice(at, to))) goesOn.push(at);
+			at = to;
 		} else if (ch === "/" && next === "*") {
 			// SQL Server's comments nest and Oracle's do not: with one inside another it is not known where it ends.
 			const end = sql.indexOf("*/", at + 2);
 			if (end < 0 || sql.slice(at + 2, end).includes("/*")) add("odd", end < 0 ? sql.length : end + 2);
-			else at = end + 2;
+			else {
+				if (goesOn && LIST_GOES_ON.test(sql.slice(at, end))) goesOn.push(at);
+				at = end + 2;
+			}
 		} else if (ch === "'") {
 			const end = quote("'");
 			// A backslash before the quote is one of its signs in most databases, and takes the quote along in some.
@@ -69,13 +108,22 @@ function tokensOf(sql: string): Token[] {
 			if (end < 0) add("odd", sql.length);
 			else add("quoted", end + 1, sql.slice(at + 1, end), ch);
 		} else if (/\d/.test(ch) || (ch === "." && /\d/.test(next ?? "") && !["word", "quoted"].includes(out.at(-1)?.kind ?? ""))) add("value", at + take(NUMBER)!.length);
-		else if ("?@:#".includes(ch)) {
+		else if (ch === "?") {
+			const end = at + (take(VALUE)?.length ?? 0);
+			const to = end > at ? end : markEnd(sql, at);
+			add(to === null ? "odd" : "value", to ?? at + 1);
+		} else if ("@:#".includes(ch)) {
 			const found = ch === "#" ? take(TEMP) : take(VALUE);
 			// "EMP@LINK" is a table of another database, and "a::text" a type.
-			const joined = ch !== "?" && out.at(-1)?.to === at && out.at(-1)!.kind !== "op";
+			const joined = out.at(-1)?.to === at && out.at(-1)!.kind !== "op";
 			add(found && !joined ? (ch === "#" ? "temp" : "value") : "odd", at + (found?.length ?? 1));
 		} else {
 			const word = take(WORD);
+			const remark = word && /^[pr]/i.test(word) ? remarkEnd(sql, at, () => !out.length || out.at(-1)!.up === ";") : null;
+			if (remark !== null) {
+				at = remark;
+				continue;
+			}
 			const sign = word || take(OUTER) ? undefined : take(OPERATOR);
 			if (word && sql[at + word.length] === "'") {
 				// N'…' is a string; what stands in E'…' or q'[…]' has rules of its own.
@@ -137,6 +185,8 @@ const EVERYWHERE = setOf(`
 const CLAUSES = setOf("SELECT FROM WHERE GROUP HAVING ORDER UNION EXCEPT INTERSECT MINUS INTO FOR OPTION LIMIT OFFSET FETCH START CONNECT WINDOW QUALIFY");
 /** Of a statement that is another one: in the middle of a query it has no place, so there the end of the one before was not seen. */
 const OTHER_STATEMENT = setOf("INSERT UPDATE DELETE MERGE CREATE ALTER DROP TRUNCATE EXEC EXECUTE DECLARE GRANT REVOKE PIVOT UNPIVOT MODEL MATCH_RECOGNIZE BEGIN COMMIT ROLLBACK IF WHILE PRINT USE GO");
+/** Some databases let a column be called so. */
+const MAY_BE_COLUMN = /^(?:LIMIT|OFFSET|FETCH|WINDOW|QUALIFY|OPTION)$/;
 const JOINS = setOf("INNER LEFT RIGHT FULL OUTER CROSS NATURAL JOIN APPLY");
 const HINTS = setOf("NOLOCK ROWLOCK UPDLOCK HOLDLOCK READPAST TABLOCK TABLOCKX PAGLOCK XLOCK READUNCOMMITTED READCOMMITTED REPEATABLEREAD SERIALIZABLE NOWAIT NOEXPAND");
 /** Their first argument is a part of a date, or a type. */
@@ -172,7 +222,18 @@ function closing(tokens: readonly Token[], at: number): number {
 const NO_WORDS: ReadonlySet<string> = new Set();
 const wordsOf = (tokens: readonly Token[]) => new Set(tokens.filter(isName).map((t) => t.text.toLowerCase()));
 
-function saidIn(tokens: readonly Token[]): TableSaid[] {
+const CHANGES_TABLE = /\b(?:(?:create|alter)\s+table|sp_rename)\b/i;
+const unsureOf = (name: string): TableSaid => ({ schema: "", name, words: NO_WORDS, says: "unsure" });
+/** The words that open the making or changing of a table, or of what may stand for one, up to its name. */
+const OPENING = "\\b(?:alter|create)\\b(?:\\s+\\w+){0,6}?\\s+(?:table|view|synonym)";
+const ONLY_IF = "(?:\\s+(?:only|if(?:\\s+not)?\\s+exists))?";
+/** In front of a name: its owner. A sign of a name must not stand there. */
+const OWNER = '(?:[\\w$#"`[\\]]+\\s*\\.\\s*)*["`[]?';
+/** The tables that a text changes or makes, by its words alone. */
+const NAMED = new RegExp(`${OPENING}${ONLY_IF}\\s+${OWNER}([\\p{L}_][\\p{L}\\p{M}\\p{Nd}_$#]*)`, "giu");
+
+/** `goesOn` has the places of the comments that say of a list that it goes on. */
+function saidIn(tokens: readonly Token[], goesOn: readonly number[] = []): TableSaid[] {
 	const out: TableSaid[] = [];
 	const say = (parts: readonly Token[], says: TableSaid["says"], words = NO_WORDS) => {
 		const name = parts.at(-1)?.text;
@@ -180,12 +241,16 @@ function saidIn(tokens: readonly Token[]): TableSaid[] {
 	};
 	for (let i = 0; i < tokens.length; i++) {
 		const { kind, up, text } = tokens[i]!;
-		if (kind === "string" && /\b(?:create|alter)\s+table\b/i.test(text)) {
-			// A statement that a script runs as a text. What it makes is not said to be all there is.
-			for (const each of saidIn(tokensOf(text.slice(text.indexOf("'") + 1, -1).replaceAll("''", "'")))) out.push(each.says === "whole" ? { ...each, says: "more" } : each);
+		if (kind !== "word" && CHANGES_TABLE.test(text)) {
+			// A statement that a script runs as a text. What it makes is not said to be all there is. Of one with more joined
+			// to it, and of one that is not read to its end, only the table is known.
+			const joined = /^(?:\|\||\+)$/.test(tokens[i - 1]?.up ?? "") || /^(?:\|\||\+)$/.test(tokens[i + 1]?.up ?? "");
+			const inside = kind === "odd" || joined ? [] : saidIn(tokensOf(kind === "quoted" ? text : text.slice(text.indexOf("'") + 1, -1).replaceAll("''", "'")));
+			for (const each of inside) out.push(each.says === "whole" ? { ...each, says: "more" } : each);
+			for (const [, name] of text.matchAll(NAMED)) if (!inside.some((each) => each.name.toLowerCase() === name!.toLowerCase())) out.push(unsureOf(name!));
 		} else if (kind !== "word") continue;
 		else if (up === "SP_RENAME") {
-			for (const old of (tokens.slice(i, i + 6).find((t) => t.kind === "string")?.text ?? "").split(/[^\p{L}\p{M}\p{Nd}_$#]+/u)) if (old) out.push({ schema: "", name: old, words: NO_WORDS, says: "unsure" });
+			for (const old of (tokens.slice(i, i + 6).find((t) => t.kind === "string")?.text ?? "").split(/[^\p{L}\p{M}\p{Nd}_$#]+/u)) if (old) out.push(unsureOf(old));
 		} else if (up === "INTO" && tokens[i - 1]?.up !== "INSERT") say(chainAt(tokens, i + 1).parts, "unsure");
 		else if (up === "CREATE" || up === "ALTER") {
 			const what = tokens.slice(i + 1, i + 7).findIndex((t) => /^(?:TABLE|VIEW|SYNONYM)$/.test(t.up));
@@ -211,8 +276,11 @@ function saidIn(tokens: readonly Token[]): TableSaid[] {
 					return n === 0 || (!depth && body[n - 1]!.up === "," && body[n - 1]!.kind === "op");
 				});
 				const sound = begins.length > 0 && begins.every((t) => isName(t) && t.up !== "LIKE") && !body.some((t) => t.kind === "odd") && body.length < rest.length - 1 && !rest.slice(body.length).some((t) => t.up === "INHERITS" || t.up === "OF");
+				// Its own comment may say that there are more, as a row of a document does.
+				const over = tokens[tokens[stop]?.up === ";" ? stop + 1 : stop]?.from ?? Infinity;
+				const more = goesOn.some((at) => at > tokens[i]!.from && at < over);
 				// What an item begins with is a column's name, or the word of a constraint, which does no harm among them.
-				say(parts, sound ? "whole" : "unsure", wordsOf(begins));
+				say(parts, sound && !more ? "whole" : "unsure", wordsOf(begins));
 			}
 			i = Math.max(i, end - 1);
 		}
@@ -221,7 +289,33 @@ function saidIn(tokens: readonly Token[]): TableSaid[] {
 }
 
 /** What a file of SQL says of the tables it makes and changes. */
-export const tablesSaidIn = (sql: string): TableSaid[] => (/\b(?:create|alter|into|sp_rename)\b/i.test(sql) ? saidIn(tokensOf(sql)) : []);
+export function tablesSaidIn(sql: string): TableSaid[] {
+	if (!/\b(?:create|alter|into|sp_rename)\b/i.test(sql)) return [];
+	const goesOn: number[] = [];
+	return saidIn(tokensOf(sql, goesOn), goesOn);
+}
+
+/** Where one of these tables is changed or made anew. A name after REFERENCES is only what another table's key goes by. */
+const changing = (names: readonly string[]) => {
+	const any = `(?:${names.map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\w$#])`;
+	return `(?:\\balter\\s+table\\b|\\bsp_rename\\b)(?:(?!\\breferences\\b).)*(?<![\\w$#])${any}|${OPENING}${ONLY_IF}\\s+${OWNER}(?<![\\w$#])${any}`;
+};
+
+/** What to look for in a project, line by line, to find where one of these tables is changed or made anew: its name may stand on the next line. */
+export const changesSought = (names: readonly string[]) => `${changing(names)}|\\balter\\s*$|${OPENING}${ONLY_IF}\\s*$`;
+
+/**
+ * What a file that was found by `changesSought` changes of these tables. `said` is what was read in it, and nothing in a
+ * script. None is taken for the whole table here. Where the file changes one and that was not understood, nothing is to
+ * be said of that one.
+ */
+export function changesIn(names: readonly string[], text: string, said: readonly TableSaid[]): TableSaid[] {
+	return names.flatMap((name) => {
+		const here = said.filter((each) => each.name.toLowerCase() === name.toLowerCase());
+		if (here.length) return here.map((each) => (each.says === "whole" ? { ...each, says: "more" as const } : each));
+		return new RegExp(changing([name]), "i").test(text) ? [unsureOf(name)] : [];
+	});
+}
 
 /**
  * What a document of the schema folder says of its tables. Only `CREATE TABLE` names all the columns of one. A table
@@ -301,10 +395,13 @@ class Statement {
 	private up(i: number, end = this.tokens.length) {
 		return i < end ? (this.tokens[i]?.up ?? "") : "";
 	}
-	/** Whether the brackets at `i` hold a query, itself in brackets or not. */
+	/** Whether the brackets at `i` hold a query, itself in brackets or not. In "((SELECT …), 0)" they hold values, and one of them is a query. */
 	private query(i: number): boolean {
 		let at = i + 1;
-		while (this.up(at) === "(") at++;
+		for (; this.up(at) === "("; at++) {
+			const after = this.pair[at]! + 1;
+			if (after !== this.pair[at - 1] && !/^(?:UNION|EXCEPT|INTERSECT|MINUS|ORDER|LIMIT|OFFSET|FETCH)$/.test(this.up(after))) return false;
+		}
 		return this.up(at) === "SELECT" || this.up(at) === "WITH";
 	}
 	private scope = (parent: Scope | null): Scope => ({ parent, sources: [], aliases: new Set() });
@@ -317,9 +414,15 @@ class Statement {
 		}
 		return end;
 	}
+	/** Whether a word that may begin a clause is a column here: a clause begins after a value, and goes on with one. */
+	private isColumn(at: number): boolean {
+		const [before, next] = [this.tokens[at - 1], this.tokens[at + 1]];
+		if (!MAY_BE_COLUMN.test(this.up(at))) return false;
+		return !before || !next || (before.kind === "op" && before.up !== ")") || JOINING.has(before.up) || (next.kind === "op" && !"(+-".includes(next.up)) || next.up === "FROM" || next.up === "AS";
+	}
 	private readonly clause = (up: string, at: number): boolean => {
 		if (OTHER_STATEMENT.has(up) && this.up(at + 1) !== "(" && this.up(at - 1) !== "FOR" && this.up(at - 1) !== ".") throw NOT_PLAIN;
-		if (!CLAUSES.has(up) || this.up(at - 1) === "." || this.up(at + 1) === ".") return false;
+		if (!CLAUSES.has(up) || this.up(at - 1) === "." || this.up(at + 1) === "." || this.isColumn(at)) return false;
 		const next = this.up(at + 1);
 		return up === "START" ? next === "WITH" : up === "CONNECT" || up === "GROUP" ? next === "BY" : up === "ORDER" ? next === "BY" || next === "SIBLINGS" : true;
 	};
@@ -342,7 +445,9 @@ class Statement {
 		const { parts, end: after } = chainAt(this.tokens, at);
 		if (!parts.length || JOINING.has(parts[0]!.up)) throw NOT_PLAIN;
 		at = this.up(after) === "(" && !this.query(after) ? this.pair[after]! + 1 : after;
-		if (/^(?:SELECT|WITH)$/.test(this.up(at)) || (this.up(at) === "(" && this.query(at))) this.queries(at, end, null);
+		// What comes after the query is of the table that is filled, and not of those it reads.
+		const over = this.seek(at, end, (up, i) => up === "RETURNING" || `${up} ${this.up(i + 1)}` === "ON CONFLICT" || `${up} ${this.up(i + 1)}` === "LOG ERRORS");
+		if (/^(?:SELECT|WITH)$/.test(this.up(at)) || (this.up(at) === "(" && this.query(at))) this.queries(at, over, null);
 	}
 
 	/** UPDATE and DELETE: the rows that are meant are looked at (WHERE, and the tables joined for it). What is SET is not. */
@@ -365,7 +470,7 @@ class Statement {
 		const { prefix } = target.sources[0]!;
 		if (!scope.sources.some((s) => s.prefix === prefix || s.names.at(-1)?.text.toLowerCase() === prefix)) scope.sources.push(target.sources[0]!);
 		if (where >= end) return;
-		const until = this.seek(where + 1, end, (up) => /^(?:RETURNING|OPTION|ORDER|LIMIT)$/.test(up));
+		const until = this.seek(where + 1, end, (up, i) => /^(?:RETURNING|OPTION|ORDER|LIMIT)$/.test(up) && !this.isColumn(i));
 		this.seek(where + 1, until, (up, i) => (this.clause(up, i) ? fail() : false));
 		this.expression(where + 1, until, scope);
 	}
@@ -461,7 +566,8 @@ class Statement {
 			} else if (up === "LATERAL") beside = true, at++;
 			else if (up === "ONLY") at++;
 			else if (up === "ON" && !wanted) {
-				const until = this.seek(at + 1, end, (word, i) => word === "," || (JOINS.has(word) && this.up(i + 1) !== "("));
+				// LEFT(…) and RIGHT(…) are functions, and "JOIN (" is not one.
+				const until = this.seek(at + 1, end, (word, i) => word === "," || (JOINS.has(word) && !(/^(?:LEFT|RIGHT)$/.test(word) && this.up(i + 1) === "(")));
 				this.expression(at + 1, until, scope);
 				at = until;
 			} else if (up === "USING" && !wanted && this.up(at + 1) === "(") at = this.pair[at + 1]! + 1;
@@ -498,6 +604,22 @@ class Statement {
 		return HINTS.has(this.up(at + 1)) || (this.up(at + 1) === "INDEX" && this.up(at + 2) !== ")");
 	}
 
+	/** What a value may be said to be is no column: JSON, NAN, EMPTY, OF a type. NULL, a truth and DISTINCT FROM are read on as they are. */
+	private afterIs(at: number, end: number, scope: Scope): number {
+		if (this.up(at, end) === "OF") {
+			at += this.up(at + 1) === "TYPE" ? 2 : 1;
+			return this.up(at, end) === "(" ? this.pair[at]! + 1 : at;
+		}
+		const isWord = () => at < end && this.tokens[at]!.kind === "word" && (this.up(at) === "WITH" || !JOINING.has(this.up(at))) && this.up(at) !== "END";
+		if (/^(?:NULL|TRUE|FALSE|UNKNOWN)$/.test(this.up(at, end))) return at;
+		while (isWord()) {
+			// It may be the name that the whole is given: "NOTE IS JSON OK".
+			scope.aliases.add(this.tokens[at++]!.text.toLowerCase());
+			if (this.up(at, end) === "(") at = this.pair[at]! + 1;
+		}
+		return at;
+	}
+
 	/** An expression, or some with commas between them. With `list` it is what a query gives, where names are given too. */
 	private expression(at: number, end: number, scope: Scope, inside = "", list = false) {
 		let had = false;
@@ -515,6 +637,12 @@ class Statement {
 					else this.expression(at + 1, close, scope);
 					at = close + 1;
 					had = true;
+					continue;
+				}
+				if (t.up === "." && this.up(at - 1) === ")") {
+					// What is asked of a value in brackets has a name of its own: "(SELECT … FOR XML PATH(''), TYPE).value('.', 'INT')".
+					at = chainAt(this.tokens, at + 1).end;
+					if (this.up(at, end) === "(") at = this.pair[at]! + 1;
 					continue;
 				}
 				if (t.up === ".") throw NOT_PLAIN;
@@ -566,6 +694,14 @@ class Statement {
 				continue;
 			}
 			if (word && t.up === "CURRENT" && next === "OF") throw NOT_PLAIN;
+			// How the rows are put together or read, and no column any more: WITH ROLLUP, WITH UR, and in LISTAGG what is done with too long a list.
+			if (word && (t.up === "WITH" || (t.up === "ON" && next === "OVERFLOW"))) return;
+			if (word && t.up === "IS") {
+				at = this.afterIs(next === "NOT" ? after + 1 : after, end, scope);
+				had = at > after + (next === "NOT" ? 1 : 0);
+				named = false;
+				continue;
+			}
 			if (word && JOINING.has(t.up)) {
 				at = after;
 				had = named = false;
@@ -641,9 +777,10 @@ export function readSql(pieces: readonly SqlPiece[], said: readonly TableSaid[] 
 	const tables = new Set<string>();
 	for (const { from, sql } of pieces) {
 		if (!/\b(?:select|update|delete)\b/i.test(sql)) continue;
-		const tokens = tokensOf(sql);
+		const goesOn: number[] = [];
+		const tokens = tokensOf(sql, goesOn);
 		if (hasNamesOfItsOwn(tokens)) continue;
-		const here = saidIn(tokens);
+		const here = saidIn(tokens, goesOn);
 		for (let at = 0; at < tokens.length; ) {
 			let end = at;
 			while (end < tokens.length && !(tokens[end]!.kind === "op" && tokens[end]!.up === ";")) end++;
@@ -702,48 +839,97 @@ const OPENS_STATEMENT = /^[\s(]*(?:SELECT|WITH|INSERT|UPDATE|DELETE)\b/i;
 const SENTENCE = /^\s*(?:Select|With|Insert|Update|Delete)\b[\s\S]*\b(?:from|into|set)\b/;
 /** What comes out of these is another text than went in. */
 const CHANGES_TEXT = "(?:StrTran|Stuff|SubStr|Replace|Left|Right|BuildString\\w*)";
+/** These give a text back as it went in. IIf gives one of two. */
+const KEEPS_TEXT = "(?:AllTrim|LTrim|RTrim|Trim|Upper|Lower)";
+/** Another procedure gets what stands in the brackets: what it makes of a statement is not known here. */
+const HANDS_ON = "(?:\\b(?:DoProc|ExecFunction|CreateUdObject)|[\\w\\])]\\s*:\\s*[A-Za-z_]\\w*)";
+/** In front of a value: it goes into a property, which any procedure may add to, or it is given back. */
+const LEAVES = "(?:[\\w\\])]\\s*:\\s*[A-Za-z_]\\w*\\s*:=|:RETURN\\b)";
+const LEAVES_HERE = new RegExp(`${LEAVES}$`, "i");
+/** In front of brackets that a text comes out of as it is, those of a call and plain ones. */
+const KEPT_BY = new RegExp(`(?:(?<![\\w:])(?:IIf|${KEEPS_TEXT})?|(?<=:RETURN))$`, "i");
+const NOT_KEPT_BY = new RegExp(`(?:\\b${CHANGES_TEXT}|${HANDS_ON})$`, "i");
 /** Goes on with a statement that stands in the text before it, in a list that is put together later. */
 const GOES_ON = /^\s*(?:,|(?:AND|OR|WHERE|SET|VALUES|FROM|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|ON|ORDER|GROUP|HAVING|UNION)\b)/i;
 
+/** Brackets in a script and the ones around them. */
+type Bracket = { from: number; to: number; sign: string; around: Bracket | null };
+
+/** The innermost brackets around each of these places, which stand in order. `code` has no strings and no comments in it. */
+function bracketsAt(code: string, places: readonly number[]): (Bracket | null)[] {
+	const out: (Bracket | null)[] = [];
+	let open: Bracket | null = null;
+	for (const { 0: sign, index } of code.matchAll(/[(){};]/g)) {
+		while (out.length < places.length && places[out.length]! < index) out.push(open);
+		if (sign === ";") open = null;
+		else if (sign === "(" || sign === "{") open = { from: index, to: code.length, sign, around: open };
+		else if (open) {
+			open.to = index + 1;
+			open = open.around;
+		}
+	}
+	while (out.length < places.length) out.push(open);
+	return out;
+}
+
 /**
- * The statements that stand whole in one string of a script. Where the strings are the language server says. One that
- * is joined to something with a `+` is left out, as is one in a variable that is added to or changed in the same
- * procedure: what the statement is in the end, only the run knows.
+ * The statements that stand whole in one string of a script. Where the strings are the language server says. What the
+ * statement is in the end only the run knows where it is joined to something with a `+`, where it is in a variable or a
+ * list that is added to or changed in the same procedure, and where another procedure gets it. Those are left out.
  */
 export function sqlInStrings(text: string, tokens: readonly LexToken[]): SqlPiece[] {
 	const starts = lineStarts(text);
-	const strings = tokens.filter((t) => t.kind === "string").map((t) => ({ from: offsetAt(text, starts, t.range.start), to: offsetAt(text, starts, t.range.end) }));
+	const strings = tokens.filter((t) => t.kind === "string").map((t, at) => ({ at, from: offsetAt(text, starts, t.range.start), to: offsetAt(text, starts, t.range.end) }));
 	const found = strings.filter(({ from, to }) => to - from > 12 && OPENS_STATEMENT.test(text.slice(from + 1, Math.min(to, from + 60))));
 	if (!found.length) return [];
 	const code = withoutTokens(text, tokens, ["comment", "string", "text"]);
 	const procedures = [0, ...tokens.filter((t) => t.kind === "keyword").map((t) => offsetAt(text, starts, t.range.start)).filter((at) => /^:?PROCEDURE\b/i.test(text.slice(at, at + 11))), text.length];
-	const grown = new Map<string, boolean>();
-	const isGrown = (name: string, at: number) => {
+	const grown = new Map<string, number>();
+	/** Whether more is put to what a name holds, or something else made of it. `own`: how often this statement itself is added to it. */
+	const isGrown = (name: string, at: number, own = 0) => {
 		const next = procedures.findIndex((p) => p > at);
 		const everywhere = new RegExp(`:PUBLIC\\b[^;]*\\b${name}\\b`, "i").test(code);
 		const [from, to] = everywhere || next < 1 ? [0, text.length] : [procedures[next - 1]!, procedures[next]!];
 		const key = `${name.toLowerCase()} ${from}`;
-		let is = grown.get(key);
-		if (is === undefined) grown.set(key, (is = new RegExp(`\\b${name}\\s*\\+|\\+\\s*${name}\\b|@\\s*${name}\\b|\\b${name}\\s*:=[^;]*\\b${name}\\b|\\b${CHANGES_TEXT}\\s*\\(\\s*${name}\\b`, "i").test(code.slice(from, to))));
-		return is;
-	};
-	return found.flatMap(({ from, to }) => {
-		const sql = text.slice(from + 1, to - 1);
-		const before = code.slice(Math.max(0, from - 200), from).trimEnd();
-		const after = code.slice(to).match(/^\s*(\S?)/)![1]!;
-		if (/[+\]]$|\+=$/.test(before) || (/:=$/.test(before) && /\]\s*:=$/.test(before)) || after === "+" || SENTENCE.test(sql)) return [];
-		if (new RegExp(`\\b${CHANGES_TEXT}\\s*\\(\\s*\\{?$`, "i").test(before)) return [];
-		const name = /([A-Za-z_]\w*)\s*:=$/.exec(before)?.[1];
-		if (name && isGrown(name, from)) return [];
-		if (after === ",") {
-			const following = strings.find((s) => s.from >= to);
-			if (following && !code.slice(to, following.from).replace(",", "").trim() && GOES_ON.test(text.slice(following.from + 1, following.to - 1))) return [];
+		let times = grown.get(key);
+		if (times === undefined) {
+			const here = code.slice(from, to);
+			const changed = `\\b${name}\\s*\\+|\\+\\s*${name}\\b|(?<!\\w)${KEEPS_TEXT}?\\(\\s*${name}\\s*\\)\\s*\\+|\\+\\s*${KEEPS_TEXT}?\\(\\s*${name}\\s*\\)|@\\s*${name}\\b|\\b${name}\\s*:=[^;]*\\b${name}\\b|\\b${CHANGES_TEXT}\\s*\\(\\s*${name}\\b|\\b${name}\\s*\\[[^;\\]]*\\]\\s*:=`;
+			const elsewhere = `${HANDS_ON}\\s*\\([^;]*\\b${name}\\b|${LEAVES}\\s*\\(?\\s*${name}\\b|\\bAAdd\\s*\\([^;]*,\\s*${name}\\b|\\{[^;{}]*\\b${name}\\b`;
+			times = new RegExp(`${changed}|${elsewhere}`, "i").test(here) ? Infinity : [...here.matchAll(new RegExp(`\\bAAdd\\s*\\(\\s*${name}\\b`, "gi"))].length;
+			grown.set(key, times);
 		}
+		return times > own;
+	};
+	const around = bracketsAt(code, found.map(({ from }) => from));
+	const nextSign = /\s*(\S?)/y;
+	/** Whether the text that stands here goes as it is to what runs it. */
+	const goesAsItIs = (from: number, to: number, within: Bracket | null): boolean => {
+		const before = code.slice(Math.max(0, from - 200), from).trimEnd();
+		nextSign.lastIndex = to;
+		if (/[+\]]$|\+=$|\]\s*:=$/.test(before) || nextSign.exec(code)?.[1] === "+") return false;
+		if (within && /[({,]$/.test(before)) {
+			if (within.sign === "{") return goesAsItIs(within.from, within.to, within.around);
+			const start = Math.max(0, within.from - 80);
+			const front = code.slice(start, within.from).trimEnd();
+			const kept = KEPT_BY.exec(front);
+			if (kept) return goesAsItIs(start + kept.index, within.to, within.around);
+			if (!/\bAAdd$/i.test(front)) return !NOT_KEPT_BY.test(front);
+			const list = /^\s*([A-Za-z_]\w*)\s*,/.exec(code.slice(within.from + 1, from))?.[1];
+			return list !== undefined && !isGrown(list, from, 1);
+		}
+		if (LEAVES_HERE.test(before)) return false;
+		const name = /(?:([A-Za-z_]\w*)\s*:=|:DEFAULT\s+([A-Za-z_]\w*)\s*,)$/i.exec(before);
+		return !name || !isGrown(name[1] ?? name[2]!, from);
+	};
+	return found.flatMap(({ at, from, to }, n) => {
+		const sql = text.slice(from + 1, to - 1);
+		if (SENTENCE.test(sql) || !goesAsItIs(from, to, around[n]!)) return [];
+		const following = strings[at + 1];
+		if (following && /^\s*,\s*$/.test(code.slice(to, following.from)) && GOES_ON.test(text.slice(following.from + 1, following.to - 1))) return [];
 		return [{ from: from + 1, sql }];
 	});
 }
-
-const CHANGES_TABLE = /\b(?:(?:create|alter)\s+table|sp_rename)\b/i;
 
 /** The tables that a script makes or changes itself, in its strings. What they are like then is not to be said. */
 export function tablesChangedIn(text: string, tokens: readonly LexToken[]): TableSaid[] {

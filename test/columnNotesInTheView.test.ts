@@ -4,21 +4,28 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { createRoot, flush, snapshot } from "solid-js";
 import { lineStarts } from "../src/shared/lexicalTokens";
-import type { DocFile, SearchHit } from "../src/shared/protocol";
-import { asked, connectTestRpc, disconnectTestRpc, documents, files, first, handshake, lsp, openFile, resetAll, type Sent, serverRuns, session, setState, sleep, typeInto } from "./viewWithFakeServer";
+import { createFileFilter } from "../src/shared/fileGlob";
+import type { DocFile } from "../src/shared/protocol";
+import { searchPattern, type SearchOptions } from "../src/shared/searchPattern";
+import { asked, connectTestRpc, disconnectTestRpc, documents, files, first, handshake, lsp, openFile, resetAll, SILENT, type Sent, serverRuns, session, setState, sleep, typeInto } from "./viewWithFakeServer";
 
 const { useProject } = await import("../src/view/project");
 const { diagnostics } = await import("../src/view/lsp/session");
-const { changes, newProblems, runEditorTool, setChanges } = await import("../src/view/agent/editorTools");
+const { changes, newProblems, runEditorTool, setChanges, waits } = await import("../src/view/agent/editorTools");
 
 const TABLES = "CREATE TABLE GAUGES (GAUGE_ID INT, RIVER VARCHAR(40), ZERO_M REAL);\nCREATE TABLE LEVELS (GAUGE_ID INT, LEVEL_CM INT);\n";
 const SCHEMA = "/ws/schema/tables.sql";
 const table = (over: Partial<DocFile> = {}): DocFile => ({ path: SCHEMA, name: "tables.sql", group: "schema", kind: "", exists: true, title: "tables", mtime: files.disk.get(SCHEMA)?.mtime, schemaObjects: ["GAUGES", "LEVELS"], ...over });
 
 let documentsThere: () => DocFile[];
-let elsewhere: SearchHit[];
 let calls: string[];
 let stop: (() => void) | undefined;
+
+/** What the project's search finds, line by line as it does, in the files it is told to look in. */
+function hitsOf(query: string, options: SearchOptions) {
+	const [takes, sought] = [createFileFilter(options.include), searchPattern(query, options)];
+	return [...files.disk].flatMap(([path, { text }]) => (takes(path.slice("/ws/".length)) ? text.split(/\r?\n/).flatMap((line, at) => ((sought.lastIndex = 0), sought.test(line) ? [{ path, line: at + 1, column: 1, length: 1, text: line }] : [])) : []));
+}
 
 /** What the server read as SSL in a text: its strings. Of an SQL data source only the directive above the SQL. */
 function lexicalOf(text: string) {
@@ -72,13 +79,12 @@ beforeEach(async () => {
 	resetAll();
 	open.clear();
 	calls = [];
-	elsewhere = [];
 	documentsThere = () => [table()];
 	files.disk.set(SCHEMA, { text: TABLES, mtime: 1 });
 	first.answers = (method, args) => {
 		calls.push(method === "read" ? `read ${args[0]}` : method);
 		if (method === "docs") return documentsThere();
-		if (method === "searchScan") return { hits: elsewhere, timedOut: false };
+		if (method === "searchScan") return { hits: hitsOf(String(args[0]), args[1] as SearchOptions), timedOut: false };
 		return undefined;
 	};
 	setState((s) => {
@@ -134,7 +140,7 @@ describe("in an open file", () => {
 	});
 
 	test("nothing is said of a table that a script elsewhere in the project changes, or that cannot be read", async () => {
-		elsewhere = [{ path: "/ws/src/Update7.ssl", line: 3, column: 9, length: 18, text: 'RunSQL("ALTER TABLE GAUGES ADD STATION INT");' }];
+		files.disk.set("/ws/src/Update7.ssl", { text: 'RunSQL("ALTER TABLE GAUGES ADD STATION INT");', mtime: 1 });
 		await put("/ws/src/Report.ssl", `${SCRIPT}LSelect("SELECT STATION FROM LEVELS");\n`);
 		await soon(() => said("/ws/src/Report.ssl"), ["3:17 LEVELS has no column STATION."]);
 		files.disk.delete(SCHEMA);
@@ -143,6 +149,27 @@ describe("in an open file", () => {
 		flush();
 		await soon(() => said("/ws/src/Report.ssl"), []);
 	});
+
+	test("a change of the table counts wherever a script or a file of SQL makes it, also where it is not understood", async () => {
+		const changed: [string, string][] = [
+			["src/Update7.ssl.txt", 'RunSQL("ALTER TABLE GAUGES ADD STATION INT");'],
+			["src/Update8.ds.txt", 'RunSQL("ALTER TABLE\r\n\tGAUGES\r\nADD STATION INT");'],
+			["db/07.sql", "PROMPT The gauge's station\r\nALTER TABLE\r\n  GAUGES\r\nADD STATION INT;"],
+			["db/08.sql", "BEGIN\n  EXECUTE IMMEDIATE q'[ALTER TABLE GAUGES ADD (STATION NUMBER)]';\nEND;"],
+			["db/oracle.sql", "CREATE TABLE GAUGES (GAUGE_ID NUMBER, STATION NUMBER);"],
+			["db/names.sql", "CREATE OR REPLACE SYNONYM GAUGES FOR ARCHIVE.STATIONS;"],
+			["schema/09.sql", "PROMPT The gauge's station\nALTER TABLE GAUGES ADD STATION INT;"],
+		];
+		await put("/ws/src/Report.ssl", SCRIPT);
+		for (const [path, text] of changed) {
+			await soon(() => [path, said("/ws/src/Report.ssl")], [path, ["2:34 GAUGES has no column STATION."]]);
+			savedElsewhere(`/ws/${path}`, text);
+			await soon(() => [path, said("/ws/src/Report.ssl")], [path, []]);
+			files.disk.delete(`/ws/${path}`);
+			setState((s) => void (s.treeVersion += 1));
+			flush();
+		}
+	}, 20_000);
 
 	test("where the project describes no table nothing is asked or read for it", async () => {
 		documentsThere = () => [table({ path: "/ws/docs/a.md", name: "a.md", group: "docs", schemaObjects: undefined })];
@@ -166,7 +193,7 @@ describe("the agent is told", () => {
 			Object.assign(session, { analyze, findingsNow });
 		}
 	};
-	const edit = (old_text: string, new_text: string) => runEditorTool({ name: "edit", args: { path: "src/Report.ssl", old_text, new_text } });
+	const edit = (old_text: string, new_text: string, path = "src/Report.ssl") => runEditorTool({ name: "edit", args: { path, old_text, new_text } });
 
 	test("of a missing column by its check, which said nothing was wrong", async () => {
 		await put("/ws/src/Report.ssl", SCRIPT);
@@ -195,4 +222,47 @@ describe("the agent is told", () => {
 			await soon(() => newProblems(change()).map((d) => d.message), ["LEVELS has no column LEVEL_M."]);
 		});
 	});
+
+	test("nothing of it by a server that has fallen silent, and its edit is made and answered all the same", async () => {
+		await put("/ws/src/Flow.ssl", SCRIPT);
+		await soon(() => said("/ws/src/Flow.ssl").length, 1);
+		(documents.get("/ws/src/Flow.ssl")!.model as any).deltaDecorations = () => [];
+		const usual = { ...waits };
+		Object.assign(waits, { server: 200, moment: 100 });
+		lsp.answers = () => SILENT;
+		try {
+			const answer = await Promise.race([edit("x := 1;", 'x := LSearch("SELECT LEVEL_M FROM LEVELS", 0);', "src/Flow.ssl"), sleep(4000).then(() => null)]);
+			expect(documents.get("/ws/src/Flow.ssl")!.model.getValue()).toStartWith("x := LSearch(");
+			expect(answer?.text).toBe("Changed src/Flow.ssl.\nThe language server did not answer, so this is not checked.");
+			// What the columns were before is not known, so none that is noted later is called new.
+			lsp.answers = answers;
+			typeInto("/ws/src/Flow.ssl", "\n");
+			await soon(() => said("/ws/src/Flow.ssl").length, 2);
+			expect(newProblems(snapshot(changes).list[0]!)).toEqual([]);
+		} finally {
+			Object.assign(waits, usual);
+		}
+	}, 20_000);
+
+	test("nor is a column called new that was there before, where the tables were not looked through in time", async () => {
+		// The project's tables are known by now, and what changes this one is not.
+		await put("/ws/src/Report.ssl", SCRIPT);
+		await soon(() => said("/ws/src/Report.ssl").length, 1);
+		const answer = first.answers;
+		first.answers = async (method, args) => {
+			if (method === "searchScan") await sleep(600);
+			return answer(method, args);
+		};
+		const usual = waits.moment;
+		waits.moment = 100;
+		try {
+			await put("/ws/queries/slow.sql", "SELECT LEVEL_M FROM LEVELS;\n");
+			(documents.get("/ws/queries/slow.sql")!.model as any).deltaDecorations = () => [];
+			expect((await edit("LEVELS;", "LEVELS;\nSELECT RIVER FROM GAUGES;", "queries/slow.sql")).text).toBe("Changed queries/slow.sql.");
+			await soon(() => said("/ws/queries/slow.sql"), ["1:8 LEVELS has no column LEVEL_M."]);
+			expect(newProblems(snapshot(changes).list[0]!)).toEqual([]);
+		} finally {
+			waits.moment = usual;
+		}
+	}, 20_000);
 });

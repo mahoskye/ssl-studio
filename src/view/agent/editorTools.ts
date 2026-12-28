@@ -14,9 +14,10 @@ import { closeReview, currentReviewSync, openReview } from "../editor/Review";
 import { languageFor } from "../editor/languages";
 import { monaco } from "../editor/monaco";
 import { changedRanges } from "../lsp/edits";
-import { diagnostics, session, type Diagnostic } from "../lsp/session";
+import { diagnostics, lspAnswering, session, type Diagnostic } from "../lsp/session";
 import { analyzeStrictly } from "../lsp/strict";
 import { isAllowedContextPath } from "../plan/assist";
+import { isPlanPath } from "../plan/model";
 import { referenceSaid } from "../panels/Reference";
 import { createFileWithText } from "../project";
 import { applyText, canonical, closeTab, commitPendingEdits, documents, fileRemoved, folderForPath, historyChanged, settleTyping, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openAtName, openFile, pathChanges, pathInWorkspace, relativeInWorkspace, save, scriptsCameTo, setState, snapshotUnsavedPaths, state, workspaceKey } from "../state";
@@ -44,23 +45,36 @@ onWorkspaceFullReset(() => {
 	takenBack.clear();
 	notWritten.clear();
 	lastWritten.clear();
+	unstored = false;
 	setChanges((s) => void (s.list = []));
 });
 
 /** They are kept past a reload, as the unsaved text itself is: without them there would be no way back from it. */
 const storedAt = (workspace: string) => `agent.changes.v1:${workspace}`;
 const MAX_STORED = 1_000_000;
+/** Is stored in place of a list that is too long: it says nothing of what was kept. */
+const NOT_STORED = '"not stored"';
+/** Whether the list here has changes that are not in the one that is stored: what another tab stores says nothing of those. */
+let unstored = false;
 
 function store() {
 	const workspace = workspaceKey();
 	if (!workspace) return;
 	const { list } = snapshot(changes);
+	unstored = false;
 	try {
+		if (!list.length) return localStorage.removeItem(storedAt(workspace));
 		const text = JSON.stringify(list);
-		if (list.length && text.length <= MAX_STORED) localStorage.setItem(storedAt(workspace), text);
-		else localStorage.removeItem(storedAt(workspace));
+		if (text.length <= MAX_STORED) return localStorage.setItem(storedAt(workspace), text);
 	} catch {
-		// No room for them: they last as long as the window does.
+		// There is no room for them.
+	}
+	// They last as long as the window does.
+	unstored = true;
+	try {
+		localStorage.setItem(storedAt(workspace), NOT_STORED);
+	} catch {
+		// Nothing can be stored.
 	}
 }
 
@@ -68,31 +82,40 @@ function store() {
 export function restoreChanges() {
 	const workspace = workspaceKey();
 	if (!workspace || snapshot(changes).list.length) return;
-	readStored(() => localStorage.getItem(storedAt(workspace)));
+	const kept = readStored(() => localStorage.getItem(storedAt(workspace)));
+	if (kept.length) setChanges((s) => void (s.list = kept));
 }
 
 /**
  * The same project in another tab of the browser has kept or undone a change, or its agent has made one: that is so here
- * too. A tab that went on with its own list wrote it back over the other's, and offered to undo what was committed.
+ * too. A tab that went on with its own list wrote it back over the other's, and offered to undo what was committed. Where
+ * the list here could not be stored the other tab knows only a part of it, and what it stores comes beside it.
  */
 export function followStoredChanges(): () => void {
 	const told = (e: StorageEvent) => {
 		const workspace = workspaceKey();
 		if (!workspace || e.key !== storedAt(workspace)) return;
-		setChanges((s) => void (s.list = []));
-		readStored(() => e.newValue);
+		const here = snapshot(changes).list;
+		if (e.newValue === NOT_STORED) return void (unstored = here.length > 0);
+		const theirs = readStored(() => e.newValue);
+		const list = unstored ? [...here, ...theirs.filter(({ path }) => !here.some((c) => c.path === path))] : theirs;
+		setChanges((s) => void (s.list = list));
+		flush();
+		// The marks on the agent's lines go with what was kept, and come with what was made.
+		for (const path of new Set([...here, ...list].map((c) => c.path))) mark(path, list.find((c) => c.path === path));
 	};
 	window.addEventListener("storage", told);
 	return () => window.removeEventListener("storage", told);
 }
 
-function readStored(stored: () => string | null) {
+function readStored(stored: () => string | null): AgentChange[] {
 	try {
-		const kept = JSON.parse(stored() ?? "[]") as AgentChange[];
-		const sound = kept.filter((c) => typeof c?.path === "string" && typeof c.after === "string" && (c.before === null || typeof c.before === "string"));
-		if (sound.length) setChanges((s) => void (s.list = sound.map((c) => ({ path: c.path, before: c.before, after: c.after, ...(c.typed ? { typed: true as const } : {}), ...(c.saved ? { saved: true as const } : {}), ...(Array.isArray(c.had) ? { had: c.had.map(String) } : {}), ...(typeof c.by === "string" ? { by: c.by } : {}), ...lineCounts(c.before ?? "", c.after) }))));
+		const kept: unknown = JSON.parse(stored() ?? "[]");
+		const sound = (Array.isArray(kept) ? (kept as AgentChange[]) : []).filter((c) => typeof c?.path === "string" && typeof c.after === "string" && (c.before === null || typeof c.before === "string"));
+		return sound.map((c) => ({ path: c.path, before: c.before, after: c.after, ...(c.typed ? { typed: true as const } : {}), ...(c.saved ? { saved: true as const } : {}), ...(Array.isArray(c.had) ? { had: c.had.map(String) } : {}), ...(typeof c.by === "string" ? { by: c.by } : {}), ...lineCounts(c.before ?? "", c.after) }));
 	} catch {
 		// What is stored cannot be read.
+		return [];
 	}
 }
 
@@ -185,24 +208,51 @@ export async function textOf(path: string): Promise<string | null> {
 
 /** A problem by what it says and not by its line, which moves with each edit. */
 const problemKey = (d: { code?: string; message: string }) => `${d.code}|${d.message}`;
+/** Stands among what was wrong in a file where the columns could not be looked at: then none of them is called new. */
+const COLUMNS_NOT_KNOWN = { code: "unknown-column", message: "" };
+
+/**
+ * How long an edit of the agent's waits, in milliseconds: for a language server that works, whose own check gives up after
+ * eight seconds, and for one that has fallen silent or for an extra like the columns. A server that ran and read nothing
+ * kept the edit from being made at all. (An object, so that a test can shorten the wait.)
+ */
+export const waits = { server: 9_000, moment: 2_000 };
+async function within<T>(ms: number, work: Promise<T>): Promise<T | null> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const late = new Promise<null>((done) => void (timer = setTimeout(() => done(null), ms)));
+	return Promise.race([work.catch(() => null), late]).finally(() => clearTimeout(timer));
+}
+const fromServer = <T>(work: Promise<T>) => within(lspAnswering() ? waits.server : waits.moment, work);
+const columnsIn = (text: string, path: string) => within(waits.moment, columnFindings(text, path));
+
 /** What the language server says of a file that is open here: errors and warnings. Null when it does not say. */
 async function findingsIn(path: string): Promise<Diagnostic[] | null> {
 	const model = documents.get(path)?.model;
 	if (!model || model.isDisposed() || !isSsl(path)) return null;
-	return ((await session.findingsNow(model).catch(() => null)) ?? null)?.filter((d) => d.severity <= 2) ?? null;
+	return (await fromServer(session.findingsNow(model)))?.filter((d) => d.severity <= 2) ?? null;
+}
+/** What stands in Problems of a file that is no script. Null where that is not known yet. */
+async function problemsOf(path: string): Promise<readonly Diagnostic[] | null> {
+	const uri = documents.get(path)?.model.uri.toString() ?? "";
+	// Of these two the check comes a moment after they are opened.
+	const later = languageFor(path) === "toml" || isPlanPath(path);
+	for (const until = performance.now() + waits.moment; later && !diagnostics[uri] && performance.now() < until; ) await new Promise((done) => setTimeout(done, 20));
+	flush();
+	return diagnostics[uri] ? snapshot(diagnostics)[uri]!.filter((d) => d.severity <= 2) : later ? null : [];
 }
 
 /** What is wrong in a file before the agent changes it, as `problemKey` names it: also the columns that its tables do not have. */
 async function wrongIn(path: string, text: string): Promise<string[] | undefined> {
-	const [found, columns] = await Promise.all([findingsIn(path), columnFindings(text, path)]);
-	return found || !isSsl(path) ? [...(found ?? []), ...columns].map(problemKey) : undefined;
+	const [found, columns] = await Promise.all([isSsl(path) ? findingsIn(path) : problemsOf(path), columnsIn(text, path)]);
+	return found ? [...found, ...(columns ?? [COLUMNS_NOT_KNOWN])].map(problemKey) : undefined;
 }
 
 /** The problems a file has now and did not have before the agent changed it. */
 export function newProblems(change: AgentChange): readonly Diagnostic[] {
 	if (!change.had) return [];
 	const had = new Set(change.had);
-	return (diagnostics[monaco.Uri.file(change.path).toString()] ?? []).filter((d) => d.severity <= 2 && !had.has(problemKey(d))).toSorted((a, b) => a.severity - b.severity || a.line - b.line);
+	const known = (d: Diagnostic) => d.code !== COLUMNS_NOT_KNOWN.code || !had.has(problemKey(COLUMNS_NOT_KNOWN));
+	return (diagnostics[monaco.Uri.file(change.path).toString()] ?? []).filter((d) => d.severity <= 2 && !had.has(problemKey(d)) && known(d)).toSorted((a, b) => a.severity - b.severity || a.line - b.line);
 }
 
 /** Opens a file at the first problem that came with the agent's change. */
@@ -219,18 +269,19 @@ export async function seeProblem(change: AgentChange) {
 async function findingsSaid(path: string, text: string, before?: string, had?: readonly string[]): Promise<string> {
 	const ssl = isSsl(path);
 	const [now, was, columns, columnsBefore] = await Promise.all([
-		ssl ? analyzeStrictly(text, baseName(path), before).catch(() => null) : null,
-		!ssl || before === undefined || !before.trim() ? null : analyzeStrictly(before, baseName(path)).catch(() => null),
-		columnFindings(text, path),
-		before === undefined ? [] : columnFindings(before, path),
+		ssl ? fromServer(analyzeStrictly(text, baseName(path), before)) : null,
+		!ssl || before === undefined || !before.trim() ? null : fromServer(analyzeStrictly(before, baseName(path))),
+		columnsIn(text, path),
+		before === undefined ? [] : columnsIn(before, path),
 	]);
 	const silent = ssl && (!now || now.timedOut);
-	const old = new Set([...(was?.diagnostics ?? []), ...columnsBefore].map(problemKey).concat(before === undefined ? [] : (had ?? [])));
+	const old = new Set([...(was?.diagnostics ?? []), ...(columnsBefore ?? [])].map(problemKey).concat(before === undefined ? [] : (had ?? [])));
 	const own = silent ? [] : (now?.diagnostics ?? []);
 	// Which calls name nothing in the project is only said of the file itself: the text above is checked by itself.
 	const alone = new Set(own.map(problemKey));
 	const inProject = (silent || (before !== undefined && !had) ? [] : ((await findingsIn(path)) ?? [])).filter((d) => !alone.has(problemKey(d)));
-	const missing = columns.filter((d) => !old.has(problemKey(d)));
+	// Where either text could not be looked at in time, which of them are new is not known.
+	const missing = !columns || !columnsBefore ? [] : columns.filter((d) => !old.has(problemKey(d)));
 	const found = [...own, ...inProject, ...missing].filter((d) => d.severity <= 2 && !old.has(problemKey(d))).toSorted((a, b) => a.severity - b.severity || a.line - b.line);
 	const unanswered = "The language server did not answer, so this is not checked.";
 	if (!found.length) return silent ? unanswered : !ssl ? "" : before === undefined ? "The language server finds nothing wrong." : "The language server finds nothing new.";

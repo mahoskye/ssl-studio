@@ -1712,6 +1712,19 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 		}
 	});
 
+	test("a server that runs and says nothing of a text is not waited for without end", async () => {
+		const { s, own } = await realSession();
+		const { request } = (s as any).client;
+		(s as any).answersWithin = 20;
+		(s as any).client.request = (method: string, params: any) => (method === "textDocument/documentSymbol" ? new Promise(() => {}) : request.call((s as any).client, method, params));
+		try {
+			const answer = await Promise.race([s.analyze(":RETURN 1;\n"), new Promise((done) => setTimeout(() => done("still waiting"), 1000))]);
+			expect(answer).toEqual({ diagnostics: [], symbols: [], timedOut: true });
+		} finally {
+			own.stop();
+		}
+	});
+
 	test("a line that ends a block, or goes on with one, is put where the formatter has it, in every example script", async () => {
 		const { asCode, levelWith } = await import("../src/shared/blockIndent");
 		const { s, own } = await realSession();

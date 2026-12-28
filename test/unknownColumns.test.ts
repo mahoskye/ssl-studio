@@ -4,7 +4,8 @@
 import { describe, expect, test } from "bun:test";
 import { lineStarts, type LexToken } from "../src/shared/lexicalTokens";
 import type { DocFile } from "../src/shared/protocol";
-import { KnownTables, readSql, sqlInStrings, tablesChangedIn, tablesDescribedIn, tablesSaidIn } from "../src/shared/unknownColumns";
+import { extractSqlObjects } from "../src/shared/sqlSchema";
+import { changesIn, changesSought, KnownTables, readSql, sqlInStrings, tablesChangedIn, tablesDescribedIn, tablesSaidIn } from "../src/shared/unknownColumns";
 
 const TABLES = `
 CREATE TABLE GAUGES (
@@ -73,8 +74,35 @@ describe("a column that its table does not have", () => {
 			["SELECT TOP 5 STATION FROM GAUGES WITH (NOLOCK)", ["GAUGES has no column STATION."]],
 			["SELECT 1 FROM WELLS;\nSELECT STATION FROM GAUGES", ["GAUGES has no column STATION."]],
 			["CREATE VIEW HIGH AS SELECT STATION FROM GAUGES", ["GAUGES has no column STATION."]],
+			["SELECT RIVER FROM GAUGES G JOIN LEVELS L ON LEFT(L.NOTE, 3) = G.STATION", ["GAUGES has no column STATION."]],
+			["SELECT RIVER FROM GAUGES WHERE GAUGE_ID IS NOT NULL AND STATION IS NULL", ["GAUGES has no column STATION."]],
+			["SELECT RIVER FROM GAUGES WHERE ZERO_M IS NOT NAN AND STATION = 1", ["GAUGES has no column STATION."]],
+			["SELECT RIVER FROM GAUGES ORDER BY STATION LIMIT 5 OFFSET 2", ["GAUGES has no column STATION."]],
 		];
 		expect(wrong.map(([sql]) => [sql, said(sql)])).toEqual(wrong);
+	});
+
+	test("is found beside a query that stands in a function's brackets, and in that query", () => {
+		const wrong: [string, string[]][] = [
+			["SELECT STATION, ISNULL((SELECT MAX(LEVEL_CM) FROM LEVELS), 0) FROM GAUGES", ["GAUGES has no column STATION."]],
+			["SELECT RIVER, NVL((SELECT MAX(LEVEL_M) FROM LEVELS L WHERE L.GAUGE_ID = G.GAUGE_ID), 0) FROM GAUGES G", ["Neither LEVELS nor GAUGES has a column LEVEL_M."]],
+			["SELECT STUFF((SELECT ', ' + NOTE FROM LEVELS L WHERE L.STATION = G.GAUGE_ID FOR XML PATH('')), 1, 2, '') AS NOTES FROM GAUGES G ORDER BY NOTES", ["LEVELS has no column STATION."]],
+			["SELECT STUFF((SELECT ', ' + NOTE FROM LEVELS FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 2, '') AS NOTES, STATION FROM GAUGES ORDER BY NOTES", ["GAUGES has no column STATION."]],
+			["((SELECT RIVER FROM GAUGES) UNION (SELECT STATION FROM WELLS)) ORDER BY 1", ["WELLS has no column STATION."]],
+		];
+		expect(wrong.map(([sql]) => [sql, said(sql)])).toEqual(wrong);
+	});
+
+	test("is found after a question mark that stands alone, however many there are", () => {
+		const alone = [
+			"SELECT RIVER FROM GAUGES WHERE GAUGE_ID = ? AND STATION = ?",
+			"SELECT RIVER FROM GAUGES WHERE GAUGE_ID=?and STATION=?",
+			"SELECT RIVER FROM GAUGES WHERE GAUGE_ID IN (?, ?, ?) AND ZERO_M BETWEEN ? AND ? OR STATION LIKE ?",
+			"SELECT ? KM, RIVER FROM GAUGES WHERE RIVER <> 'what?' AND STATION = ? -- why?",
+			"SELECT TOP (?) RIVER FROM GAUGES WHERE STATION = ? ORDER BY RIVER OFFSET ? ROWS FETCH NEXT ? ROWS ONLY",
+			"SELECT RIVER FROM GAUGES WHERE GAUGE_ID = ?nId? AND STATION = ?sRiver? AND ZERO_M > ?",
+		];
+		expect(alone.map((sql) => [sql, said(sql)])).toEqual(alone.map((sql) => [sql, ["GAUGES has no column STATION."]]));
 	});
 });
 
@@ -105,6 +133,44 @@ describe("nothing is said", () => {
 			"SELECT *, G.*, COUNT(*) FROM GAUGES G",
 			"SELECT RIVER FROM GAUGES G, LEVELS L WHERE G.GAUGE_ID = L.GAUGE_ID (+)",
 			"SELECT GAUGE_SEQ.NEXTVAL FROM GAUGES",
+		]);
+	});
+
+	test("of a variable of the script between two question marks, whatever is done with it there", () => {
+		silent([
+			"SELECT RIVER FROM GAUGES WHERE GAUGE_ID = ?Val(sId)? AND ZERO_M > ?nMin?",
+			"SELECT RIVER FROM GAUGES WHERE RIVER = ?AllTrim(sRiver)?",
+			"SELECT RIVER FROM GAUGES WHERE RIVER = ?IIf(bAll .and. nCount > 1, sAny, sRiver)? AND GAUGE_ID = ?",
+			"SELECT RIVER FROM GAUGES WHERE RIVER = ?sPrefix + sSuffix? OR RIVER = ? sRiver ?",
+			"SELECT RIVER FROM GAUGES WHERE RIVER = ?StrTran(sRiver, 'who?', 'x')?",
+			"SELECT RIVER FROM GAUGES WHERE GAUGE_ID = ? AND ZERO_M > ?-nLow * nStep?",
+			"SELECT RIVER FROM GAUGES WHERE GAUGE_ID = ?aRow[nRow + 1]:nId? AND ZERO_M > ?Left(sZero, nPlaces)?",
+			"UPDATE GAUGES SET RIVER = 'Isar' WHERE GAUGE_ID = ?Val(sId)?",
+			// It cannot be told which mark is the partner of which.
+			"SELECT RIVER FROM GAUGES WHERE GAUGE_ID = ? AND RIVER = sRiver ?",
+		]);
+	});
+
+	test("of the columns of a query that is joined after another table, nor of an alias that is made beside a column called LIMIT", () => {
+		silent([
+			"SELECT RIVER, HIGH FROM GAUGES G JOIN LEVELS L ON L.GAUGE_ID = G.GAUGE_ID JOIN (SELECT GAUGE_ID GID, MAX(LEVEL_CM) HIGH FROM LEVELS GROUP BY GAUGE_ID) X ON GID = G.GAUGE_ID WHERE HIGH > 5",
+			"UPDATE G SET RIVER = L.NOTE FROM GAUGES G JOIN LEVELS L ON L.GAUGE_ID = G.GAUGE_ID JOIN (SELECT GAUGE_ID GID, MAX(LEVEL_CM) HIGH FROM LEVELS GROUP BY GAUGE_ID) X ON GID = G.GAUGE_ID WHERE HIGH > 5",
+			"SELECT RIVER, LIMIT, ZERO_M AS HEIGHT FROM GAUGES ORDER BY HEIGHT",
+			"SELECT TOP 5 LIMIT, OFFSET, RIVER NAME FROM GAUGES ORDER BY NAME",
+			"SELECT RIVER AS LIMIT, ZERO_M HEIGHT FROM GAUGES ORDER BY LIMIT, HEIGHT",
+		]);
+	});
+
+	test("of a word that says how something is asked or kept, and of what comes back from the table an INSERT fills", () => {
+		silent([
+			"SELECT RIVER FROM GAUGES WHERE ZERO_M IS NOT NAN AND RIVER IS NOT EMPTY OR ZERO_M IS INFINITE",
+			"SELECT NOTE FROM LEVELS WHERE NOTE IS JSON OR NOTE IS NOT JSON (STRICT WITH UNIQUE KEYS)",
+			"SELECT NOTE FROM LEVELS WHERE NOTE IS JSON OBJECT WITH UNIQUE KEYS AND NOTE IS OF TYPE (ONLY NOTE_T)",
+			"SELECT NOTE IS JSON OK, NOTE IS NULL MISSING FROM LEVELS ORDER BY OK, MISSING",
+			"SELECT LISTAGG(RIVER, ', ' ON OVERFLOW TRUNCATE '...' WITH COUNT) WITHIN GROUP (ORDER BY RIVER) FROM GAUGES",
+			"SELECT RIVER FROM GAUGES WHERE ZERO_M > 1 WITH UR",
+			"INSERT INTO WELLS (WELL_NO) SELECT GAUGE_ID FROM GAUGES WHERE ZERO_M > 5 RETURNING WELL_NO, DEPTH_M",
+			"INSERT INTO WELLS (WELL_NO) SELECT GAUGE_ID FROM GAUGES WHERE ZERO_M > 5 ON CONFLICT (WELL_NO) DO UPDATE SET DEPTH_M = excluded.DEPTH_M",
 		]);
 	});
 
@@ -167,6 +233,60 @@ describe("nothing is said", () => {
 	});
 });
 
+describe("nothing is said of a statement in a script that is not whole yet", () => {
+	const J = '" JOIN STATIONS S ON S.G = G.GAUGE_ID"';
+	const Q = '"SELECT STATION FROM GAUGES G"';
+	const noted = (scripts: string[]) => scripts.filter((text) => saidOfScript(text).length);
+
+	test("where more is put to the list that it is added to", () => {
+		expect(noted([
+			`aSql := {};\nAAdd(aSql, ${Q});\nAAdd(aSql, "INNER JOIN STATIONS S ON S.G = G.GAUGE_ID");\nSQLExecute(BuildString(aSql, " "));`,
+			`aSql := {${Q}};\nAAdd(aSql, sWhere);\nSQLExecute(BuildString(aSql));`,
+			`aSql := {sStart, ${Q}};\naSql[3] := sWhere;`,
+			`SQLExecute(BuildString({${Q}, sWhere}, " "));`,
+			// Only that more is added says it here.
+			`AAdd(aSql, ${Q});\nAAdd(aSql, sWhere);\nLSelect(WholeOf(aSql));`,
+		])).toEqual([]);
+		// Added to a list of its own it is what it is.
+		expect(noted([`AAdd(aQueries, ${Q});\nAAdd(aNames, "stations");`])).toHaveLength(1);
+	});
+
+	test("where it is one of two, or stands in for one that was not given, and is added to further down", () => {
+		const grows = `sSql := sSql + ${J};\nLSelect(sSql);`;
+		expect(noted([
+			`sSql := IIf(bAll, ${Q}, "SELECT STATION, RIVER FROM GAUGES G");\n${grows}`,
+			`sSql := IIf(Empty(sRiver), ${Q}, IIf(bAll, "SELECT STATION, RIVER FROM GAUGES G", ""));\n${grows}`,
+			`:PROCEDURE A;\n:PARAMETERS sSql;\n:DEFAULT sSql, ${Q};\n${grows}\n:ENDPROC;`,
+			`sSql := ${Q};\nsAll := AllTrim(sSql) + ${J};`,
+			`LSelect(IIf(bAll, ${Q}, "SELECT STATION, RIVER FROM GAUGES G") + ${J});`,
+		])).toEqual([]);
+		expect(noted([
+			`sSql := IIf(bAll, ${Q}, "");\nLSelect(sSql);`,
+			`:PROCEDURE A;\n:PARAMETERS sSql;\n:DEFAULT sSql, ${Q};\nLSelect(sSql);\n:ENDPROC;`,
+			// What grows here is the number that the statement gives, and not the statement.
+			`nHigh := LSearch(${Q}, 0);\nnHigh := nHigh + 1;`,
+		])).toHaveLength(3);
+	});
+
+	test("where another procedure gets it, or may: in a property, as an argument, or given back", () => {
+		expect(noted([
+			`:PROCEDURE Constructor;\nMe:sSql := ${Q};\n:ENDPROC;\n:PROCEDURE WithStations;\nMe:sSql := Me:sSql + ${J};\n:ENDPROC;`,
+			`sSql := ${Q};\nMe:sSql := sSql;`,
+			`sSql := ${Q};\naRows := DoProc("WithStations", {sSql});`,
+			`aRows := DoProc("WithStations", {nId, ${Q}});`,
+			`sSql := ${Q};\naRows := ExecFunction("Rivers.Lists.WithStations", {{nId}, sSql});`,
+			`sSql := ${Q};\naRows := Me:WithStations(sSql, nId);`,
+			`:PROCEDURE A;\nsSql := ${Q};\n:RETURN sSql;\n:ENDPROC;`,
+			`:PROCEDURE A;\n:RETURN ${Q};\n:ENDPROC;`,
+		])).toEqual([]);
+		expect(noted([
+			`:PROCEDURE A;\nsSql := ${Q};\naRows := LSelect(sSql,, {nId});\n:RETURN aRows;\n:ENDPROC;`,
+			`:PROCEDURE A;\n:RETURN LSelect(${Q});\n:ENDPROC;`,
+			`aRows := DoProc("Rows", {nId});\naMore := LSelect(${Q});`,
+		])).toHaveLength(3);
+	});
+});
+
 describe("which tables are known to the last column", () => {
 	const wrong = "SELECT STATION FROM GAUGES";
 	const from = (...said: string[]) => new KnownTables([TABLES, ...said].flatMap(tablesSaidIn));
@@ -181,6 +301,45 @@ describe("which tables are known to the last column", () => {
 	test("not one whose list goes on, or is taken from elsewhere", () => {
 		const parts = ["CREATE TABLE GAUGES (RIVER INT, ...);", "CREATE TABLE GAUGES (LIKE STATIONS);", "CREATE TABLE GAUGES (RIVER INT) INHERITS (STATIONS);", "CREATE TABLE GAUGES AS SELECT * FROM STATIONS;", "CREATE TABLE GAUGES (RIVER INT", "CREATE TABLE GAUGES (RIVER INT, $MORE);"];
 		expect(parts.filter((sql) => said(wrong, new KnownTables(tablesSaidIn(sql))).length)).toEqual([]);
+	});
+
+	test("nor one whose own comment says that there are more", () => {
+		const parts = ["CREATE TABLE GAUGES (\n\tRIVER INT\n\t-- ... and others, see the database\n);", "CREATE TABLE GAUGES (RIVER INT /* … */);", "CREATE TABLE GAUGES (\n\tRIVER INT, -- the name\n\t-- etc.\n\tKM INT);", "CREATE TABLE GAUGES (\n\tRIVER INT\n\t/* and so on */\n);", "CREATE TABLE GAUGES (RIVER INT); -- more columns in the database"];
+		expect(parts.filter((sql) => said(wrong, new KnownTables(tablesSaidIn(sql))).length)).toEqual([]);
+		const whole = ["CREATE TABLE GAUGES (\n\tRIVER INT, -- Isar, Inn, ...\n\tKM INT -- from the mouth\n);", "CREATE TABLE GAUGES (RIVER INT);\nCREATE TABLE WELLS (WELL_NO INT /* ... */);"];
+		expect(whole.map((sql) => said(wrong, new KnownTables(tablesSaidIn(sql))).length)).toEqual([1, 1]);
+	});
+
+	test("a line that is said to whoever runs the script is no SQL: an apostrophe in it opens no string", () => {
+		const added = ["PROMPT The gauge's station\nALTER TABLE GAUGES ADD STATION INT;", "SET DEFINE OFF\nprompt The gauge's station\r\nALTER TABLE GAUGES ADD STATION INT;", "REM Adds the gauge's station\nREM and no more\nALTER TABLE GAUGES ADD (STATION INT);"];
+		expect(added.filter((sql) => said(wrong, from(sql)).length)).toEqual([]);
+		expect(added.map((sql) => extractSqlObjects(sql, { includeAlter: true }).map((o) => o.name))).toEqual([["GAUGES"], ["GAUGES"], ["GAUGES"]]);
+		// It makes no table either, and a column may have the name of such a line.
+		expect(said(wrong, from("PROMPT Create table GAUGES\nSELECT 1 FROM WELLS;"))).toHaveLength(1);
+		expect(said("SELECT RIVER,\n\tPROMPT\nFROM GAUGES")).toEqual(["GAUGES has no column PROMPT."]);
+	});
+
+	test("where a change of one stands in a text that cannot be read through, nothing is said of it", () => {
+		const hidden = ["BEGIN EXECUTE IMMEDIATE q'[ALTER TABLE GAUGES ADD (STATION NUMBER)]'; END;", "BEGIN EXECUTE IMMEDIATE 'ALTER TABLE GAUGES ADD ' || c || ' NUMBER'; END;", "SELECT 'open FROM WELLS;\nALTER TABLE dbo.GAUGES ADD STATION INT;", 'EXEC("ALTER TABLE GAUGES ADD STATION INT")'];
+		expect(hidden.filter((sql) => said(wrong, from(sql)).length)).toEqual([]);
+	});
+
+	test("of what a search finds in the project, only what is understood counts as read", () => {
+		const sought = new RegExp(changesSought(["gauges"]), "i");
+		const found = (text: string) => text.split("\n").some((line) => sought.test(line));
+		const says = (text: string, sql = true) => (found(text) ? changesIn(["gauges"], text, sql ? tablesSaidIn(text) : []) : []);
+		const silent = (text: string, sql = true) => said(wrong, new KnownTables([...tablesSaidIn(TABLES), ...says(text, sql)])).length === 0;
+		const changed = [
+			"ALTER TABLE GAUGES ADD STATION INT;", "ALTER TABLE\n  dbo.GAUGES\nADD STATION INT;", "ALTER\n  TABLE GAUGES ADD STATION INT;", "alter table [dbo].[gauges] add STATION INT",
+			"CREATE TABLE GAUGES (GAUGE_ID INT, STATION INT);", "CREATE OR REPLACE PUBLIC SYNONYM GAUGES FOR ARCHIVE.STATIONS;", "EXEC sp_rename 'GAUGES.RIVER', 'STATION'", "EXEC('ALTER TABLE ' + @owner + '.GAUGES ADD STATION INT')",
+		];
+		expect(changed.filter((text) => !silent(text))).toEqual([]);
+		const scripts = ['RunSQL("ALTER TABLE GAUGES ADD STATION INT");', 'RunSQL("ALTER TABLE\n  GAUGES\nADD STATION INT");', 'RunSQL("ALTER TABLE " + sOwner + ".GAUGES ADD STATION INT");', 'RunSQL("CREATE TABLE GAUGES (STATION INT)");'];
+		expect(scripts.filter((text) => !silent(text, false))).toEqual([]);
+		// Only named there, or another table's.
+		const others = ["ALTER TABLE LEVELS ADD CONSTRAINT L_G FOREIGN KEY (GAUGE_ID) REFERENCES GAUGES (GAUGE_ID);", "CREATE TABLE GAUGES_OLD (STATION INT);", "CREATE VIEW HIGH AS SELECT RIVER FROM GAUGES;", "CREATE TABLE GAUGES (GAUGE_ID INT, RIVER INT);", "SELECT RIVER FROM GAUGES;"];
+		expect(others.filter((text) => silent(text))).toEqual([]);
+		expect(silent('RunSQL("ALTER TABLE LEVELS ADD CONSTRAINT L_G FOREIGN KEY (GAUGE_ID) REFERENCES GAUGES (GAUGE_ID)");', false)).toBe(false);
 	});
 
 	test("nor one that only a document describes: it adds what it names, and where its table goes on there is no end to it", () => {

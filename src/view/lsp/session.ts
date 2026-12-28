@@ -672,6 +672,8 @@ export class LspSession {
 
 	private scratchWaiters = new Map<string, (diagnostics: any[] | null) => void>();
 	private scratchCount = 0;
+	/** How long the server has to say something of a text, in milliseconds. */
+	private answersWithin = 8000;
 
 	/**
 	 * Diagnostics and symbols for text that is not in any editor (a proposed change).
@@ -687,7 +689,7 @@ export class LspSession {
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const published = new Promise<any[] | null>((resolve) => {
 			this.scratchWaiters.set(uri, resolve);
-			timer = setTimeout(() => resolve(null), 8000);
+			timer = setTimeout(() => resolve(null), this.answersWithin);
 		});
 		this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text } });
 		try {
@@ -696,7 +698,8 @@ export class LspSession {
 			if (this.epoch !== myEpoch || !this.readyFlag) {
 				return { diagnostics: [], symbols: [], timedOut: true };
 			}
-			const raw = answer ?? [];
+			// One that has said nothing until now is not asked for more: without an answer to that the whole would never end.
+			if (!answer) return { diagnostics: [], symbols: [], timedOut: true };
 			const symbols = ((await this.client.request("textDocument/documentSymbol", { textDocument: { uri } })) ?? []).map(function convert(s: any): monaco.languages.DocumentSymbol {
 				return { name: s.name, detail: s.detail ?? "", kind: s.kind - 1, tags: [], range: toRange(s.range ?? s.location.range), selectionRange: toRange(s.selectionRange ?? s.range ?? s.location.range), children: (s.children ?? []).map(convert) };
 			});
@@ -704,9 +707,9 @@ export class LspSession {
 				return { diagnostics: [], symbols: [], timedOut: true };
 			}
 			return {
-				diagnostics: raw.map((d) => ({ code: d.code == null ? undefined : String(typeof d.code === "object" ? d.code.value : d.code), severity: d.severity ?? 1, message: d.message, line: d.range.start.line + 1 })),
+				diagnostics: answer.map((d) => ({ code: d.code == null ? undefined : String(typeof d.code === "object" ? d.code.value : d.code), severity: d.severity ?? 1, message: d.message, line: d.range.start.line + 1 })),
 				symbols,
-				timedOut: answer === null,
+				timedOut: false,
 			};
 		} finally {
 			clearTimeout(timer);

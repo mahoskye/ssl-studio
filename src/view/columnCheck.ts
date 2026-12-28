@@ -8,7 +8,7 @@ import type { DocFile } from "../shared/protocol";
 import { hasSchemaTables, schemaDocKeys } from "../shared/schemaIndex";
 import { SEARCH_LIMIT } from "../shared/searchPattern";
 import { sqlBodyStart } from "../shared/sqlDataSource";
-import { KnownTables, readSql, sqlInStrings, tablesChangedIn, tablesDescribedIn, tablesSaidIn, type ColumnNote, type SqlRead, type TableSaid } from "../shared/unknownColumns";
+import { changesIn, changesSought, KnownTables, readSql, sqlInStrings, tablesChangedIn, tablesDescribedIn, tablesSaidIn, type ColumnNote, type SqlRead, type TableSaid } from "../shared/unknownColumns";
 import { backend } from "./backend";
 import { monaco } from "./editor/monaco";
 import { sslFacts } from "./lsp/facts";
@@ -64,19 +64,19 @@ function listedFrom(files: readonly DocFile[]): Listed {
 	return made;
 }
 
-/** What the project's scripts and SQL outside the schema folder change of these tables: an update that adds a column often lies there alone. */
+/** Files that may change a table: scripts, also as they are exported ("Update7.ssl.txt"), and SQL. */
+const MAY_CHANGE = ["ssl", "srvscr", "ds"].flatMap((end) => [`*.${end}`, `*.${end}.txt`]).concat("*.sql", "*.ddl", "*.pks", "*.pkb", "*.pls").join(", ");
+/** What the project's scripts and SQL change of these tables: an update that adds a column often lies outside the schema folder alone. */
 async function changesOf(names: readonly string[]): Promise<TableSaid[]> {
-	const any = names.map((name) => name.replace(/\$/g, "\\$")).join("|");
-	const scan = await backend
-		.searchScan(`(?:\\balter\\s+table\\b|\\bsp_rename\\b).*(?<![\\w$#])(?:${any})(?![\\w$#])`, { regex: true, caseSensitive: false, include: "*.ssl, *.srvscr, *.ds, *.sql, *.ddl, *.pks, *.pkb, *.pls" })
-		.catch(() => null);
+	const scan = await backend.searchScan(changesSought(names), { regex: true, caseSensitive: false, include: MAY_CHANGE }).catch(() => null);
 	if (!scan || scan.timedOut || scan.hits.length >= SEARCH_LIMIT) return names.map(unsure);
 	const found = await Promise.all(
 		[...new Set(scan.hits.map((hit) => hit.path))].map(async (path) => {
-			const text = languageFor(path) === "sql" ? await textAt(path) : null;
-			if (text !== null) return tablesSaidIn(text).map((each) => (each.says === "whole" ? { ...each, says: "more" as const } : each));
-			const lines = scan.hits.filter((hit) => hit.path === path).map((hit) => hit.text.toLowerCase());
-			return names.filter((name) => lines.some((line) => line.includes(name))).map(unsure);
+			const text = await textAt(path);
+			if (text === null) return names.map(unsure);
+			// One of the schema folder has been read already.
+			const doc = untrack(docs).find((each) => each.group === "schema" && canonical(each.path) === canonical(path));
+			return changesIn(names, text, languageFor(path) !== "sql" ? [] : doc ? await saidBy(doc) : tablesSaidIn(text));
 		}),
 	);
 	return found.flat();
