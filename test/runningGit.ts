@@ -22,8 +22,11 @@ export async function row(app: RunningApp, part: Part, name: string): Promise<st
 	});
 	return at!;
 }
-/** Presses a button that a row shows under the pointer. */
+/** Presses a button that a row shows under the pointer. Where the list is drawn anew under it, the row is pointed at again. */
 export async function onRow(app: RunningApp, part: Part, name: string, button: string) {
-	await app.hover(await row(app, part, name));
+	await app.until(`${name} under ${part} shows "${button}"`, async () => {
+		await app.hover(await row(app, part, name));
+		return (await app.look("[data-panel=git]")).includes(`button "${button}"`);
+	});
 	await app.click(button);
 }

@@ -98,7 +98,6 @@ const ask = async (app: RunningApp, question: string) => {
 };
 
 test("a question is sent with Enter and answered below it, and what a model writes as HTML is shown as words where it would run or ask for something", inApp(wells({ files: { ".ssl-studio/settings.json": '{ "agentServerUrl": "http://127.0.0.1:9" }' } }), async (app) => {
-	// The style sheet has lines of its own: within a line its address would become a link, and it would be left out for that alone.
 	agent.answers = async (turn) => {
 		turn.think("It is read once.");
 		await turn.use("read", { path: "src/Wells/Depths.ssl" });
@@ -107,7 +106,7 @@ test("a question is sent with Enter and answered below it, and what a model writ
 	await app.open("Depths.ssl");
 	await app.sees("Depths of the water");
 	await ask(app, "When is a well dry?");
-	await app.sees(/When is a well dry\?\nWith src\/Wells\/Depths\.ssl[^]*summary "Thoughts"\nRead Wells\/Depths\.ssl\nIsDry tells it\.\n<img src="\n[^]*bold[^]*<iframe [^]*\nlow\n/, panel);
+	await app.sees(/When is a well dry\?\nWith src\/Wells\/Depths\.ssl[^]*summary "Thoughts"\nRead Wells\/Depths\.ssl\nIsDry tells it\.\n<img src="\n[^]*bold[^]*<iframe [^]*\nlow\n<style>body \{ background: url\(/, panel);
 	await app.sees(/button "Send"/, panel);
 	expect(agent.asked.length).toBe(1);
 	expect(agent.asked[0]!.split("THE QUESTION:")[1]).toStartWith(`\nWhen is a well dry?\n\nAbout this code from src/Wells/Depths.ssl, the whole script, lines 1-21:\n\`\`\`ssl\n${DEPTHS}`);

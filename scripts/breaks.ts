@@ -16,6 +16,7 @@ import { availableParallelism, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { breaks, broken, type Break } from "../test/breaks";
+import { LONGEST } from "./testTime";
 
 const root = resolve(import.meta.dir, "..");
 /** A test that presses the running app (test/runningApp.ts). */
@@ -95,11 +96,12 @@ const pages = join(copies, "pages");
 const pagesOf = (copy: string) => `${copy}-pages`;
 mkdirSync(pages);
 
-type Outcome = { failed: boolean; loads: boolean; passed: number; skipped: boolean; ended: boolean; memory: number };
-async function run(copy: string, each: Break, places: string): Promise<Outcome> {
+type Outcome = { failed: boolean; loads: boolean; passed: number; skipped: boolean; ended: boolean; memory: number; said: string };
+/** With `more` in its surroundings beside what they are. */
+async function run(copy: string, each: Break, places: string, more: Record<string, string> = {}): Promise<Outcome> {
 	const { test, name } = each;
 	const pattern = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	const run = Bun.spawn([process.execPath, "test", test, "-t", pattern], { cwd: copy, env: { ...process.env, SSL_STUDIO_PAGES: places, SSL_STUDIO_PATIENCE: "10000" }, stdout: "pipe", stderr: "pipe" });
+	const run = Bun.spawn([process.execPath, "test", ...LONGEST, test, "-t", pattern], { cwd: copy, env: { ...process.env, ...more, SSL_STUDIO_PAGES: places }, stdout: "pipe", stderr: "pipe" });
 	let ended = true;
 	const stop = setTimeout(() => {
 		ended = false;
@@ -116,6 +118,7 @@ async function run(copy: string, each: Break, places: string): Promise<Outcome> 
 		skipped: /^\s*[1-9]\d* skip$/m.test(said),
 		ended,
 		memory: run.resourceUsage()?.maxRSS ?? 0,
+		said,
 	};
 }
 
@@ -132,7 +135,8 @@ async function tryOut(each: Break, copy: string) {
 		const path = join(copy, each.file);
 		const whole = readFileSync(path, "utf8");
 		writeFileSync(path, broken(whole, each));
-		const after = await run(copy, each, [pagesOf(copy), pages].join(delimiter));
+		// Most of these wait in vain for what they look at, and to their end. Unbroken a test waits as long as in any other run.
+		const after = await run(copy, each, [pagesOf(copy), pages].join(delimiter), { SSL_STUDIO_PATIENCE: "10000" });
 		writeFileSync(path, whole);
 		if (!after.ended) why = "the test never ended";
 		else if (after.memory > LARGEST) why = `the test took ${(after.memory / 1024 ** 3).toFixed(1)} GB to say it: let it compare words and numbers, not elements of the page`;
@@ -141,6 +145,8 @@ async function tryOut(each: Break, copy: string) {
 	}
 	if (why) missed.push(`${each.what}: ${why} (${each.test}, “${each.name}”)`);
 	console.log(`${why ? "MISSED " : "noticed"}  ${each.task.padEnd(12)} ${each.what}${why ? `  <- ${why}` : ""}`);
+	// Why it fails on this machine is known to this run alone.
+	if (before.failed) console.log(before.said.replace(/^\((?:pass|skip|todo)\) .*\n/gm, "").trim());
 }
 await Promise.all(
 	Array.from({ length: Math.min(4, availableParallelism(), waiting.length) }, async (_, at) => {

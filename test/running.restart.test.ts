@@ -18,10 +18,10 @@ test("with two sides open the keyboard comes back to the one in use, and a save 
 	await app.keys("mod+s");
 	await app.saved("Dry.ssl", "/* Seen; /* Dry;\n");
 	expect(app.disk("a.txt")).toBe("Old wells\n");
-	expect(await app.look()).not.toContain("unsaved changes");
+	await app.seesNo("unsaved changes");
 	// The other way round: the first side in use.
 	await app.click({ x: 500, y: 300 });
-	await app.keys("mod+home");
+	await app.toStart();
 	await app.type("Newer. ");
 	await app.keys("mod+s");
 	await app.saved("a.txt", "Newer. Old wells\n");

@@ -328,6 +328,8 @@ class Chromium {
 			...["Page", "Runtime", "Inspector"].map((domain) => send(`${domain}.enable`)),
 			send("Emulation.setFocusEmulationEnabled", { enabled: true }),
 			window.size(width, height),
+			// The desktop of whoever runs the tests can be a dark one.
+			window.theme("light"),
 			...(mac && process.platform !== "darwin" ? [send("Emulation.setUserAgentOverride", { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36", platform: "MacIntel" })] : []),
 			this.send("Browser.grantPermissions", { permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] }),
 			// What the app exports from a browser is a download: it lands in the test's own folder, to be read.
@@ -369,6 +371,8 @@ type How = { button?: "left" | "right"; count?: number; modifiers?: number; paus
 export const RIGHT: How = { button: "right" };
 export const DOUBLE: How = { count: 2 };
 export const SHIFT: How = { modifiers: 8 };
+/** The line end of a file that is new: the system's, as in VS Code. A file that was there keeps its own. */
+export const NEW_LINE = process.platform === "win32" ? "\r\n" : "\n";
 export const CTRL: How = { modifiers: MAC ? 4 : 2 };
 
 /** A cell of a table, both counted from 1 and the row as the file has it: to click, and to look in. */
@@ -569,8 +573,10 @@ export class RunningApp {
 		await this.browser.evaluate(`navigator.clipboard.writeText(${JSON.stringify(text)})`);
 		await this.keys("mod+v");
 	}
-	clipboard(): Promise<string> {
-		return this.browser.evaluate<string>("navigator.clipboard.readText()");
+	/** What is copied. Windows gives every line end in it as CR and LF, whoever wrote it: they are as the app wrote them here. */
+	async clipboard(): Promise<string> {
+		const text = await this.browser.evaluate<string>("navigator.clipboard.readText()");
+		return process.platform === "win32" ? text.replaceAll("\r\n", "\n") : text;
 	}
 	/** Where to press: the words on a thing (whole, else in part), a selector that begins with `.`, `#`, `[` or `name[`, or a place. */
 	private async at(what: string | Point): Promise<Point> {
@@ -668,8 +674,12 @@ export class RunningApp {
 		});
 		await this.browser.settle(1500);
 	}
+	/** Turns the wheel, and waits until the page has heard of it: a busy browser is told long before it scrolls. */
 	async wheel(by: number, over: string | Point) {
-		await this.browser.wheel(by, await this.at(over));
+		const at = await this.at(over);
+		await this.browser.evaluate("void (window.wheelHeard = new Promise((heard) => addEventListener('wheel', () => requestAnimationFrame(() => requestAnimationFrame(() => heard(true))), { once: true, capture: true, passive: true })))");
+		await this.browser.wheel(by, at);
+		await this.browser.evaluate("window.wheelHeard");
 		await this.browser.settle(1500);
 	}
 	async size(width: number, height: number) {
@@ -766,7 +776,8 @@ export class RunningApp {
 			return !(typeof words === "string" ? text.includes(words) : words.test(text));
 		});
 	}
-	private async told(): Promise<string> {
+	/** What stands in the window, for whoever reads why a test failed. */
+	async told(): Promise<string> {
 		const file = join(tmpdir(), `ssl-studio-running-${basename(this.base).slice(-6)}.png`);
 		writeFileSync(file, await this.browser.shot());
 		const front = await this.front();
@@ -810,12 +821,33 @@ export class RunningApp {
 	}
 }
 
+/** When a test says where it stands, a little before Bun ends it without a word of that. */
+const LAST_WORD = Number(process.env.SSL_STUDIO_LAST_WORD) || 112_000;
+/** Does the work, and fails with what was asked of the app last where that has not come to an end. */
+async function within(app: RunningApp, begun: number, work: (app: RunningApp) => Promise<void>) {
+	let last = "nothing yet";
+	const watched = new Proxy(app, {
+		get: (it, name) => {
+			const value = Reflect.get(it, name, it);
+			if (typeof value !== "function") return value;
+			return (...asked: unknown[]) => ((last = `${String(name)}(${asked.map((one) => (typeof one === "string" ? JSON.stringify(one) : typeof one === "function" ? "…" : String(one instanceof RegExp ? one : JSON.stringify(one)))).join(", ").slice(0, 300)})`), value.apply(it, asked));
+		},
+	});
+	let clock: Timer | undefined;
+	const say = async (no: (why: Error) => void) => no(new Error(`The time of this test is nearly up, and it is still at ${last}.\n${await Promise.race([app.told(), sleep(5000).then(() => "The page does not answer.")])}`));
+	try {
+		await Promise.race([work(watched), new Promise<never>((_, no) => (clock = setTimeout(say, Math.max(0, LAST_WORD - (Date.now() - begun)), no)))]);
+	} finally {
+		clearTimeout(clock);
+	}
+}
 /** A test's work in the running app: started for it, looked after, and gone at its end. */
 export const inApp = (setUp: SetUp, work: (app: RunningApp) => Promise<void>) => async () => {
+	const begun = Date.now();
 	let app: RunningApp | undefined;
 	try {
 		app = await RunningApp.start(setUp);
-		await work(app);
+		await within(app, begun, work);
 		if (app.thrown.length) throw new Error(`The page threw: ${app.thrown.join("\n")}`);
 	} catch (why) {
 		await app?.failed();

@@ -148,6 +148,8 @@ test("a chart is brought nearer about the pointer, looked over with its map, fou
 	const map = await app.measure<Point>(`(() => { const map = document.querySelector(".picture-map").getBoundingClientRect(); return { x: map.x + map.width / 2, y: map.bottom - 4 }; })()`);
 	await app.click(map);
 	expect([await inSight("End"), await inSight("Start"), await scale()]).toEqual([true, false, nearer]);
+	// What is seen then has the place that was pressed in its middle, at any scale.
+	near(await middle(app, `document.querySelector(".mm-view")`), map);
 	const end = await middle(app, named("End"));
 	await app.open("AGENTS.md");
 	await app.keys("mod+w");

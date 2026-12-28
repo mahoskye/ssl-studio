@@ -2,7 +2,7 @@
 // text, a change of it from outside, a long one and an empty one.
 import { expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
-import { cell, inApp, type RunningApp } from "./runningApp";
+import { cell, inApp, NEW_LINE, type RunningApp } from "./runningApp";
 
 /** The rows on the screen from top to bottom, each as its cells with a stroke between. */
 const rows = (app: RunningApp) => app.measure<string[]>(`[...document.querySelectorAll(".table-view tbody tr[data-row]")].map((row) => [...row.querySelectorAll("td[data-col]")].map((cell) => cell.innerText.trim()).join("|"))`);
@@ -110,10 +110,11 @@ test("in a table of 4,000 rows what is typed goes into the chosen row, also when
 	await app.sees("R-10");
 	// Only the rows about the ones in sight are drawn.
 	expect((await rows(app)).length).toBeLessThan(200);
-	await app.keys("mod+end");
+	await app.toEnd();
 	expect([await at(app), await inSight(4000)]).toEqual(["4000 3", true]);
 	await app.type("41.5");
-	await app.keys("enter", "up", "mod+home");
+	await app.keys("enter", "up");
+	await app.toStart();
 	expect([await at(app), await inSight(1)]).toEqual(["1 1", true]);
 	await app.keys("pagedown", "pagedown", "pageup", "end");
 	const [row] = (await at(app)).split(" ").map(Number) as [number];
@@ -138,7 +139,7 @@ test("an empty file takes a table that is pasted, or the names of its columns, a
 	await app.paste('Well\tName\r\nW-01\tMill, north\r\nW-02\t"two\nlines"\r\n');
 	expect(await at(app)).toBe("1 1");
 	await app.keys("mod+s");
-	await app.saved("registry/new.csv", 'Well,Name\nW-01,"Mill, north"\nW-02,"two\nlines"\n');
+	await app.saved("registry/new.csv", 'Well,Name\nW-01,"Mill, north"\nW-02,"two\nlines"\n'.replaceAll("\n", NEW_LINE));
 	await app.open("new.tsv");
 	await app.sees("Nothing is in this file yet.");
 	await app.click("name its columns…");
@@ -149,5 +150,5 @@ test("an empty file takes a table that is pasted, or the names of its columns, a
 	await app.keys("tab", "tab");
 	await app.type("a, b");
 	await app.keys("enter", "mod+s");
-	await app.saved("registry/new.tsv", "Well\tName\tDepth\nW-1\t\ta, b\n");
+	await app.saved("registry/new.tsv", "Well\tName\tDepth\nW-1\t\ta, b\n".replaceAll("\n", NEW_LINE));
 }));

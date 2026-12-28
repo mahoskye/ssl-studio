@@ -10,13 +10,13 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { findChrome } from "../tools/workday/browser";
+import { findChrome, WITH_A_MOUSE } from "../tools/workday/browser";
 
 const [what, ...given] = process.argv.slice(2);
 
-/** Windows lets go of the files of a program that has ended a moment later. */
+/** Windows lets go of the files of a program that has ended a moment later, and a busy machine much later. What is given up on stays. */
 async function clear(folder: string) {
-	for (let tries = 0; tries < 40; tries++) {
+	for (const from = Date.now(); Date.now() - from < 60_000; ) {
 		try {
 			return rmSync(folder, { recursive: true, force: true });
 		} catch {
@@ -91,7 +91,7 @@ async function browser() {
 	const said = join(profile, "said.txt");
 	const program = Bun.spawn(
 		[
-			chrome, "--headless", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars=false",
+			chrome, "--headless", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars=false", WITH_A_MOUSE,
 			// Nothing that a browser does by itself, for its maker or for the person whose browser it is.
 			"--disable-extensions", "--disable-background-networking", "--disable-component-update", "--disable-default-apps", "--disable-sync", "--disable-breakpad", "--mute-audio", "--password-store=basic", "--use-mock-keychain", "--process-per-site",
 			"about:blank",

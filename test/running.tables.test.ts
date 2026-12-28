@@ -49,7 +49,8 @@ test("cells typed over, opened with F2, left with Escape and still open at savin
 
 test("rows typed below the last one are added to the file, each value in its column", inApp({ files: FILES }, async (app) => {
 	await begin(app);
-	await app.keys("mod+end", "down", "home");
+	await app.toEnd();
+	await app.keys("down", "home");
 	expect(await at(app)).toBe("new row, Well");
 	await app.type("W-04");
 	await app.keys("tab");

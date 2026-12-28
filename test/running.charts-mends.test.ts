@@ -87,7 +87,9 @@ test("the name of a stage just made is free to be pressed, and a chart that cann
 
 	// The comma behind a line is taken away, somewhere else is worked on, and the way back is the one the chart offers.
 	await app.click("Source");
-	await app.keys("mod+home", "down", "down", "down", "down", "down", "end", "backspace", "mod+home");
+	await app.toStart();
+	await app.keys("down", "down", "down", "down", "down", "end", "backspace");
+	await app.toStart();
 	await app.click("Chart");
 	await app.sees("Not valid JSON: line 7, column 3: A comma or } is expected here.");
 	await app.click("Fix it in the source");
@@ -203,7 +205,8 @@ test("the impact of a whole script tells two scripts of one name apart, in the p
 
 test("a flowchart that is selected in a text becomes a plan, and a line that was not understood is named by its place in the text", inApp({ files: { "docs/gauge.mmd": "%% The upper river\r\nflowchart LR\r\n  a --> b\r\n\r\nflowchart TD\r\n  read[Read the gauge; wet --> note[Note]\r\n  read -- yes; now --> tell[Tell]\r\n  tell -- re-read --> wet\r\n" } }, async (app) => {
 	await app.open("docs/gauge.mmd");
-	await app.keys("mod+end", "shift+up", "shift+up", "shift+up", "shift+up");
+	await app.toEnd();
+	await app.keys("shift+up", "shift+up", "shift+up", "shift+up");
 	await app.command("Import Mermaid Flowchart");
 	await app.sees('option "Selected text in gauge.mmd');
 	await app.keys("enter");

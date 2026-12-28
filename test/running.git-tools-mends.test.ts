@@ -294,7 +294,7 @@ test("the name of a tab says that its text is not saved for as long as its dot i
 	await app.open("Depths.ssl");
 	await app.command("Pin or unpin tab");
 	await app.open("Weekly.ssl");
-	await app.keys("mod+end");
+	await app.toEnd();
 	await app.type("/* Of last week;");
 	await says("Depths.ssl, pinned", "Snow.ssl, read-only", "Weekly.ssl, unsaved changes");
 	await app.keys("mod+,");

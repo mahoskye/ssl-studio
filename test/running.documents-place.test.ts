@@ -2,7 +2,7 @@
 // table, a picture or a line is that is not drawn yet is only guessed there.
 import { expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
-import { inApp, type RunningApp } from "./runningApp";
+import { inApp, MAC, type RunningApp } from "./runningApp";
 
 const OUTLINE = "[aria-label='Outline of this document']";
 const picture = (height: number) => `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="${height}"><rect width="300" height="${height}" fill="#69c"/></svg>`;
@@ -107,17 +107,29 @@ test("a line that was scrolled to in the source is at the top of the page, and s
 	}
 	await app.click("Source");
 	await app.until("the source is shown", () => app.measure<boolean>("!!document.querySelector('.monaco-editor .view-line')"));
+	/** The line at the top of the source and how much of it is above the edge: a line can be cut there. */
+	const place = () => app.measure<{ line: number; down: number }>(`(() => {
+		const code = document.querySelector(".monaco-editor"), edge = code.getBoundingClientRect().top;
+		const rows = [...code.querySelectorAll(".margin-view-overlays > div")].map((row) => ({ line: Number(row.textContent), box: row.getBoundingClientRect() })).filter(({ box }) => box.bottom > edge + 6);
+		const { line, box } = rows.sort((a, b) => a.box.top - b.box.top)[0] ?? { line: 0, box: { top: 0 } };
+		return { line, down: box.top - edge };
+	})()`);
 	let line = await topOfSource(app, 4);
 	for (const [down, view] of [[0.3, "Read"], [0.6, "Live"], [0.2, "Read"]] as [number, string][]) {
 		// By a press on the small picture of the file beside it: a turn of the wheel is a few lines.
 		await app.click(await app.measure<{ x: number; y: number }>(`(() => { const map = document.querySelector(".monaco-editor .minimap").getBoundingClientRect(); return { x: map.left + 20, y: map.top + map.height * ${down} }; })()`));
 		const before = line;
 		await app.until("the source is scrolled", async () => Math.abs((line = await topOfSource(app, 4)) - before) > 9);
+		const [left, back] = [await place(), { line: 0, down: 0 }];
 		await app.click(view);
 		let now: Top | null = null;
 		await app.until(() => `${view} has ${line} at its top: ${JSON.stringify(now)}`, async () => Math.abs(((now = await topOfPage(app))?.no ?? -9) - line) < 2, 5000);
 		await app.click("Source");
-		await app.until("the source is as it was left", async () => (await topOfSource(app, 4)) === line, 5000);
+		await app.until(
+			() => `the source is as it was left, ${JSON.stringify(left)}: ${JSON.stringify(back)}`,
+			async () => (await app.measure<boolean>("!document.querySelector('.cm-md-host') && !!document.querySelector('.monaco-editor .view-line')")) && Object.assign(back, await place()).line === left.line && Math.abs(back.down - left.down) < 4,
+			5000,
+		);
 	}
 }));
 
@@ -195,12 +207,15 @@ test("a cursor that was in sight stays in sight where high pictures are drawn ab
 	expect(await lineInSight(app, "After no. 4.", 0)).not.toBeNull();
 	expect(await cursorLine(app)).toBe(STAFFS.split("\n").indexOf("After no. 4.") + 1);
 
-	// A key that scrolls, at once: three lines are three lines.
+	// A key that scrolls, at once: a page further down is where it stays. On a Mac the one that takes the cursor along.
 	await app.click("Source");
 	await inSource();
 	const from = await first();
-	await app.keys("ctrl+down", "ctrl+down", "ctrl+down");
-	await app.until("three lines further down", async () => (await first()) === from + 3, 4000);
+	await app.keys(MAC ? "pagedown" : "alt+pagedown");
+	const frames = () => app.measure("new Promise((done) => { let frames = 5; const next = () => (frames-- ? requestAnimationFrame(next) : done(true)); next(); })");
+	await app.until("a page further down", async () => (await first()) > from + 10, 4000);
+	await frames();
+	expect(await first()).toBeGreaterThan(from + 10);
 
 	// The heading that the cursor is at already, gone to again.
 	await app.click(`${OUTLINE} [title^='H2: The mill']`);
@@ -215,7 +230,7 @@ test("a cursor that was in sight stays in sight where high pictures are drawn ab
 	expect(await lineInSight(app, "## The mill", 0)).toBeNull();
 	await app.click(`${OUTLINE} [title^='H2: The mill']`);
 	await app.until("the heading is in sight again", async () => (await lineInSight(app, "## The mill", 0)) !== null, 4000);
-	await app.measure("new Promise((done) => { let frames = 5; const next = () => (frames-- ? requestAnimationFrame(next) : done(true)); next(); })");
+	await frames();
 	expect(await lineInSight(app, "## The mill", 0)).not.toBeNull();
 	expect(await cursorLine(app)).toBe(mill);
 	expect(app.disk("docs/staffs.md")).toBe(STAFFS);
@@ -248,11 +263,15 @@ test("where another program takes a long line out above the page, or puts it bac
 		return first();
 	};
 	await app.open("rain.md");
-	await app.sees("Station no. 1.");
-	await app.wheel(1000, ".cm-md-host");
+	await app.sees("hour0 rain");
+	// Until the long line is above the page: how many rows it takes is the font's.
+	await app.until("a few stations are above the page too", async () => {
+		if ((await first()) > 5) return true;
+		await app.wheel(300, ".cm-md-host");
+		return false;
+	});
 	await still(app);
 	const station = await first();
-	expect(station).toBeGreaterThan(4);
 	await goesTo("Source", station);
 	await goesTo("Live", station);
 	await still(app);

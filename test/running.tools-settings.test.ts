@@ -199,6 +199,13 @@ test("Reset All Defaults gives the shortcuts back after a question, and leaves t
 }));
 
 test("a style profile that is set for the project alone is what Format does there, and one's own stays as it was", inApp({ ...TWO, settings: { ssl: { format: { indentSize: 8 } } } }, async (app) => {
+	// On a busy machine the language server is late to hear what its question for the settings of a folder is answered with.
+	await app.measure(`(() => {
+		const send = WebSocket.prototype.send;
+		WebSocket.prototype.send = function (said) {
+			return /"result.*"keywordCase\\\\":\\\\"lower/.test(said) ? void setTimeout(() => send.call(this, said), 900) : send.call(this, said);
+		};
+	})()`);
 	await app.keys("mod+,");
 	await app.click("Style Profile");
 	await app.choose("Whose profile this is", "For a folder");
@@ -212,6 +219,8 @@ test("a style profile that is set for the project alone is what Format does ther
 	await written(app, ofFolder(app, "gauges"), '{\n  "ssl": {\n    "format": {\n      "indentStyle": "space",\n      "indentSize": 3\n    }\n  }\n}\n');
 	// The sample is laid out by it, by the language server.
 	await app.until("the sample has three spaces", () => app.measure<boolean>("/\\n\\s{3}:DECLARE\\saRows/.test(document.querySelector('section[aria-label=Preview] pre').innerText)"));
+	await app.choose("SQL keyword case", "lower");
+	await app.sees("select SAMPLE_ID", "section[aria-label=Preview]");
 	await app.click("Done");
 	await app.open("Level.ssl");
 	await app.sees("The level of the river");

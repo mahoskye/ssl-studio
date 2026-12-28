@@ -111,7 +111,7 @@ test("the list of links opens at what leads nowhere, and a skill whose file is g
 	await app.sees(/tab "Backlinks \(1\)" \(selected\)/, LINKS);
 	// That one leads nowhere is known when it is saved, and the list is open by then.
 	await app.click(".cm-md-host .cm-line:last-child");
-	await app.keys("mod+end");
+	await app.toEnd();
 	await app.type("And [the weir](weir.md).");
 	await app.keys("mod+s");
 	await app.sees(/tab "Outgoing \(2\) 1" \(selected\)/, LINKS);
@@ -119,7 +119,7 @@ test("the list of links opens at what leads nowhere, and a skill whose file is g
 	// Somebody chose the others: the list stays there, whatever else is found.
 	await app.click(`${LINKS} [role='tab']:nth-child(1)`);
 	await app.click(".cm-md-host .cm-line:last-child");
-	await app.keys("mod+end");
+	await app.toEnd();
 	await app.type(" And [the snow](snow.md).");
 	await app.keys("mod+s");
 	await app.sees(/tab "Outgoing \(3\) 2"/, LINKS);

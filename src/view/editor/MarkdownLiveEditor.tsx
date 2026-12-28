@@ -2224,9 +2224,6 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			aria-label={`${baseName(props.path)}, ${isRead() ? "rendered" : "live preview"}`}
 			aria-haspopup="menu"
 			onScroll={() => {
-				// The editor follows a scroll only once the browser has told it that it is in sight, and that is after it was put where
-				// it was left: it went on drawing the start of the document, far above the page.
-				cmView?.requestMeasure();
 				setSelBubble(null);
 				updateOutlineScrollspy();
 				scheduleReadAssist();

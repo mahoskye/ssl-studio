@@ -1221,6 +1221,8 @@ describe("Phase 2 Regressions (View, LSP Session & Editor): B2-B9, B12, Q2-Q6", 
 			expect(await after(() => {})).toBe(false);
 			const locked = (readOnly: boolean) => setState((s) => void (s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly }] }));
 			expect(await after(() => locked(true))).toBe(true);
+			// The same folders read again change no tab, and whoever has scrolled the strip stays where they are.
+			expect(await after(() => locked(true))).toBe(false);
 			expect(await after(() => locked(false))).toBe(true);
 			// And when it is gone to, by its name in the Explorer or by Ctrl+Tab: no tab changes with that.
 			expect(await after(() => openFile("/ws/a/Wide.ssl"))).toBe(false);

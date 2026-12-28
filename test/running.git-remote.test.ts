@@ -52,8 +52,10 @@ test("a push that is refused pulls first when told to, merges when told to, and 
 	expect(onRemote(app, "main")).toBe(theirs);
 	await app.click("Push 2");
 	await app.until("the remote has both", () => onRemote(app, "main") === app.git("rev-parse", "main"));
-	await app.seesNo("Push 2");
-	expect([app.git("status", "--porcelain", "--branch"), (await app.front()).notices]).toEqual(["## main...origin/main", []]);
+	// The remote has them before git here writes down that it does, which is the end of the push.
+	await app.until("nothing is left to push", () => app.git("status", "--porcelain", "--branch") === "## main...origin/main");
+	await app.seesNo(/Push(ing…| 2)/);
+	expect((await app.front()).notices).toEqual([]);
 }));
 
 test("what a colleague pushed is found by a fetch and pulled into the open file, but never over a change that is not committed", inApp({ files: WELLS, git: true, before: shared }, async (app) => {
@@ -141,6 +143,8 @@ test("a second folder that is locked and behind is pulled after a question of it
 	await app.click("Pull 1");
 	await app.click("Pull");
 	await app.sees("2 | Two", "main");
+	// The text is there before the pull is through.
+	await app.seesNo("Pulling…", section);
 	expect([stations("rev-parse", "HEAD") === stations("rev-parse", "origin/main"), app.disk("../stations/Rain v1.2.txt")]).toEqual([true, "One\nTwo\n"]);
 
 	// It is still locked: a change made outside is shown, and there is no way to stage, discard or commit it.

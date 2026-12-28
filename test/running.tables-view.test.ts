@@ -92,7 +92,7 @@ test("the rows are copied and exported as they are seen: sorted, filtered, in th
 	await app.click("Hide “Level”");
 	expect(await rows(app)).toEqual(["G-3|Hall, Dale|Mill | upper", "G-2|Reed|Brook", "G-10|Reed|Alder"]);
 	await seen("As Markdown table");
-	await app.until("it is copied", async () => (await app.clipboard()).replace(/\r/g, "") === "| Gauge | Seen by | River |\n| --- | --- | --- |\n| G-3 | Hall, Dale | Mill \\| upper |\n| G-2 | Reed | Brook |\n| G-10 | Reed | Alder |");
+	await app.until("it is copied", async () => (await app.clipboard()) === "| Gauge | Seen by | River |\n| --- | --- | --- |\n| G-3 | Hall, Dale | Mill \\| upper |\n| G-2 | Reed | Brook |\n| G-10 | Reed | Alder |");
 	await seen("Export visible rows as CSV file…");
 	await app.until("the place is asked for", async () => (await app.keyboard()) === 'combobox "File name"');
 	await app.sees("Export 3 visible rows as CSV");
@@ -101,7 +101,7 @@ test("the rows are copied and exported as they are seen: sorted, filtered, in th
 	// The rows that are ticked are copied alone.
 	await app.click("Select row 2");
 	await app.click("Copy CSV");
-	await app.until("it is copied", async () => (await app.clipboard()).replace(/\r/g, "") === "Gauge,Seen by,River\nG-2,Reed,Brook");
+	await app.until("it is copied", async () => (await app.clipboard()) === "Gauge,Seen by,River\nG-2,Reed,Brook");
 	expect(app.disk("registry/gauges.csv")).toBe(GAUGES);
 }));
 

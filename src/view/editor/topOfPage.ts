@@ -42,8 +42,19 @@ function linesIn(view: EditorView, block: BlockInfo) {
 	return { first, many, above, of };
 }
 
+/**
+ * Has the editor measure what is drawn now. It passes over what changes its height just after it was drawn, such as a
+ * picture that comes at once, and it follows a scroll only once the browser has told it that it is in sight, which is
+ * after the page was put where it was left.
+ */
+function measured(view: EditorView) {
+	view.requestMeasure();
+	view.lineBlockAtHeight(0);
+}
+
 /** What is at the top of the page in a document that is drawn. */
 export function topOfText(page: HTMLElement, view: EditorView): PageTop {
+	measured(view);
 	const edge = page.getBoundingClientRect().top - view.documentTop;
 	if (edge < 0) return { topLine: 1, above: page.scrollTop };
 	const lines = linesIn(view, view.lineBlockAtHeight(edge + SLIVER));
@@ -56,8 +67,7 @@ export function scrollToText(page: HTMLElement, view: EditorView, { topLine, int
 	if (above !== undefined) return above;
 	const { doc } = view.state;
 	// Where the page was scrolled to is drawn first.
-	view.requestMeasure();
-	view.lineBlockAtHeight(0);
+	measured(view);
 	const line = Math.max(1, Math.min(topLine, doc.lines));
 	const lines = linesIn(view, view.lineBlockAt(doc.line(line).from));
 	const { at, next } = lines.of(Math.min(line - lines.first, lines.many - 1));
@@ -72,13 +82,19 @@ const lineInSource = (editor: Source, line: number) => {
 
 /** The same in the source. Nothing where none of it is in sight. */
 export function topOfSource(editor: Source): PageTop | undefined {
+	const [whole] = editor.getVisibleRanges();
+	if (!whole) return undefined;
 	const edge = editor.getScrollTop();
-	for (const { startLineNumber, endLineNumber } of editor.getVisibleRanges())
-		for (let line = startLineNumber; line <= endLineNumber; line++) {
-			const { at, height } = lineInSource(editor, line);
-			if (at + height > edge + SLIVER) return { topLine: line, into: Math.max(0, edge - at) / height };
-		}
-	return undefined;
+	let line = whole.startLineNumber;
+	// The editor names only the lines that are whole in sight. The one above them can have most of itself there, and with every
+	// look at the drawn page the source stood that much lower.
+	if (line > 1) {
+		const { at, height } = lineInSource(editor, line - 1);
+		// What is folded away stands where the line does that it is folded into.
+		if (at + height > edge + SLIVER) while (line > 1 && editor.getTopForLineNumber(line - 1) === at) line--;
+	}
+	const { at, height } = lineInSource(editor, line);
+	return { topLine: line, into: Math.max(0, edge - at) / height };
 }
 
 export function scrollToSource(editor: Source & { getModel(): { getLineCount(): number } | null }, { topLine, into = 0 }: PageTop): number {

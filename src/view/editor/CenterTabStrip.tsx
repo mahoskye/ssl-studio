@@ -61,7 +61,9 @@ export const tabsDrawn = (group: { tabs: string[]; pinned?: string[] }, labels: 
 
 /** Keeps the tab in front in sight when what is in the strip changes: another tab beside it, a longer name, or a mark on one. */
 export function useFrontTabInSight(what: () => string, front: () => HTMLElement | null | undefined, after: () => void): void {
-	createEffect(what, () => {
+	// Once more only when that is something else: a workspace that is read anew takes nobody back who has scrolled the strip.
+	const drawn = createMemo(what);
+	createEffect(drawn, () => {
 		// Once the tabs are drawn.
 		queueMicrotask(() => {
 			front()?.scrollIntoView({ block: "nearest", inline: "nearest" });
