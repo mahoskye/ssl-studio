@@ -42,6 +42,25 @@ export async function afterLastConflict(path: string) {
 }
 
 const WORDS: Record<Side, string> = { current: "Accept current", incoming: "Accept incoming", both: "Accept both" };
+/**
+ * Where the conflicts of a file begin, as the editor follows them while lines above them come and go. A conflict has the same
+ * place as long as it is there: the editor draws words that it asked for earlier until it has asked again, over a conflict
+ * that comes into sight for a quarter of a second, and these are pressed as well.
+ */
+const known = new WeakMap<monaco.editor.ITextModel, readonly string[]>();
+function placesOf(model: monaco.editor.ITextModel, open: readonly Conflict[]): readonly string[] {
+	const before = known.get(model) ?? [];
+	const at = new Map(before.flatMap((place) => {
+		const range = model.getDecorationRange(place);
+		return range && !monaco.Range.isEmpty(range) ? [[range.startLineNumber, place] as const] : [];
+	}));
+	// The whole first line of each: with that line gone the words over it do nothing any more.
+	const options = { stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges };
+	const places = open.map(({ start }) => at.get(start) ?? model.deltaDecorations([], [{ range: new monaco.Range(start, 1, start, model.getLineMaxColumn(start)), options }])[0]!);
+	model.deltaDecorations(before.filter((place) => !places.includes(place)), []);
+	known.set(model, places);
+	return places;
+}
 /** Says to the editors that the words over the conflicts are to be asked for again. */
 const lensesDue = new monaco.Emitter<monaco.languages.CodeLensProvider>();
 const lenses: monaco.languages.CodeLensProvider = {
@@ -50,19 +69,16 @@ const lenses: monaco.languages.CodeLensProvider = {
 		// Where nothing can be taken nothing is offered.
 		if (model.uri.scheme !== "file" || isPathReadOnly(canonical(model.uri.fsPath))) return null;
 		const open = conflictsOf(model).filter((each) => !each.unclear);
-		// The whole first line of each: with that line gone the words over it go at once. The editor keeps the places while
-		// lines above them come and go, and the words are asked for again only a moment after that.
-		const ranges = open.map(({ start }) => new monaco.Range(start, 1, start, model.getLineMaxColumn(start)));
-		const places = model.deltaDecorations([], ranges.map((range) => ({ range, options: { stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges } })));
-		const lenses = open.flatMap(({ current, incoming }, at) => {
-			const lens = (side: Side, tooltip: string) => ({ range: ranges[at]!, command: { id: TAKE, title: WORDS[side], tooltip, arguments: [model.uri.toString(), places[at], side] } });
+		const places = placesOf(model, open);
+		const lenses = open.flatMap(({ start, current, incoming }, at) => {
+			const lens = (side: Side, tooltip: string) => ({ range: new monaco.Range(start, 1, start, model.getLineMaxColumn(start)), command: { id: TAKE, title: WORDS[side], tooltip, arguments: [model.uri.toString(), places[at], side] } });
 			return [
 				lens("current", `Keep what is here${current && current !== "HEAD" ? ` (${current})` : ""}`),
 				lens("incoming", `Take what comes in${incoming ? ` (${incoming})` : ""}`),
 				lens("both", "Keep both, what is here first"),
 			];
 		});
-		return { lenses, dispose: () => void (model.isDisposed() || model.deltaDecorations(places, [])) };
+		return { lenses, dispose() {} };
 	},
 };
 

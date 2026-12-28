@@ -1,14 +1,12 @@
 // The everyday task `registry` (docs/qa/README.md), in the running app: several cells marked, copied, pasted, filled and
 // emptied, and what the foot of the table says of them.
 import { expect, test } from "bun:test";
-import { inApp, SHIFT, type RunningApp } from "./runningApp";
+import { cell, inApp, type RunningApp, SHIFT } from "./runningApp";
 
 // The third row is short of one cell, the fourth has the first one only.
 const LEVELS = 'Gauge,Read on,Level,Flow\nG-1,2026-05-01,12,"3,5"\nG-2,2026-05-08,"1,234",\nG-3,2026-05-15,dry\nG-4\nG-5,2026-05-29,8,7\n';
 const FILES = { "registry/levels.csv": LEVELS };
 
-/** A cell by its row's number and its column's place, as they are counted on the screen. */
-const cell = (row: number, column: number) => `[data-row="${row - 1}"] > [data-col="${column - 1}"]`;
 const foot = async (app: RunningApp) => (await app.look(".table-footer")).split("\n").slice(3).join(", ");
 /** What is on the clipboard, with the line ends that Windows makes of all of them put back. */
 const copied = async (app: RunningApp) => (await app.clipboard()).replace(/\r\n/g, "\n");
@@ -110,6 +108,12 @@ test("the corner of a cell is dragged on as a series: names and dates count on, 
 	await app.sees("4 × 2 cells", ".table-footer");
 	const counted = LEVELS.replace("2026-05-08", "2026-05-02").replace("2026-05-15", "2026-05-03").replace("G-4", "G-4,2026-05-04");
 	await saves(app, counted);
+	await app.keys("mod+z");
+	// Two that are marked say how far it is from one to the next.
+	await app.click(cell(2, 2));
+	await app.click(cell(3, 2), SHIFT);
+	await corner(cell(4, 2));
+	await saves(app, LEVELS.replace("G-4", "G-4,2026-05-22"));
 	await app.keys("mod+z");
 	// Upwards it counts back.
 	await app.click(cell(5, 2));

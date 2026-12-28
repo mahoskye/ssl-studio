@@ -4,20 +4,8 @@ import { expect, test } from "bun:test";
 import { appendFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { inApp, RIGHT, type RunningApp } from "./runningApp";
+import { onRow } from "./runningGit";
 import { REPORT, WELLS } from "./runningProject";
-
-/** Until Source control lists just this, as `Staged Changes: a.md M | Changes: b.md U`. */
-const lists = (app: RunningApp, wanted: string) => {
-	let now = "";
-	return app.until(() => `Source control lists ${wanted || "nothing"}. It lists ${now}`, async () => {
-		const sections: string[] = [];
-		for (const [, head, row] of (await app.look("[data-panel=git]")).matchAll(/^\[\d+\] (?:button "(Merge Changes|Staged Changes|Changes)"|option "([^"]*)")/gm)) {
-			if (head) sections.push(`${head}: `);
-			else sections.push(`${sections.pop() ?? ""}${row}, `);
-		}
-		return (now = sections.map((each) => each.replace(/, $/, "")).join(" | ")) === wanted;
-	});
-};
 
 type Git = (...args: string[]) => string;
 /** Makes `origin.git` beside a folder with a repository, which follows it, and a colleague's clone of it. */
@@ -79,14 +67,14 @@ test("what a colleague pushed is found by a fetch and pulled into the open file,
 	await app.sees("Pull 1");
 	expect(app.disk("src/Reports/Weekly.ssl")).toBe(REPORT);
 	appendFileSync(app.path("AGENTS.md"), "Mine\n");
-	await lists(app, "Changes: AGENTS.md M");
+	await app.lists("Changes: AGENTS.md M");
 	await app.click("Pull 1");
 	await app.sees("1 | /* One;");
 	expect([app.git("rev-parse", "HEAD"), app.git("status", "--porcelain"), app.disk("AGENTS.md")]).toEqual([first, " M AGENTS.md", `${WELLS["AGENTS.md"]}Mine\n`]);
 
 	const second = colleague(app.folder, git, "WL-8 Two", "AGENTS.md", "# Two\n");
 	await app.command("Git: Pull");
-	await app.sees("Could not pull. It would change files you have uncommitted changes in. Commit or stash them, then pull again.");
+	await app.sees("Could not pull. AGENTS.md has changes that are not committed. Commit or stash them, then pull again.");
 	expect([app.git("rev-parse", "HEAD"), app.git("rev-parse", "origin/main"), app.disk("AGENTS.md")]).toEqual([first, second, `${WELLS["AGENTS.md"]}Mine\n`]);
 }));
 
@@ -104,7 +92,8 @@ test("a new branch is published after a question, and a tag goes to the remote w
 	await app.command("Git: Push");
 	await app.click("Publish branch");
 	await app.until("it is there", () => onRemote(app, "WL-7-dry") === tip);
-	expect(app.git("status", "--porcelain", "--branch")).toBe("## WL-7-dry...origin/WL-7-dry");
+	// The remote has it a moment before git writes down here that the branch follows it.
+	await app.until("the branch follows it", () => app.git("status", "--porcelain", "--branch") === "## WL-7-dry...origin/WL-7-dry");
 
 	await app.command("Git: Create Tag…");
 	await app.sees("Name of the new tag, at the last commit");
@@ -159,6 +148,13 @@ test("a second folder that is locked and behind is pulled after a question of it
 	await app.sees("Rain v1.2.txt M", section);
 	await app.hover("Rain v1.2.txt M");
 	expect((await app.look(section)).split("\n").filter((line) => /textbox|button "(?!stations|main)/.test(line)).map((line) => line.replace(/^\[\d+\] /, ""))).toEqual(['button "Changes" (expanded)', 'button "Open Rain v1.2.txt" {Open File}']);
+	// The menu has what looks and what takes in, and nothing else can be pressed.
+	await app.click(await app.in("[aria-label='Source Control Repositories']", "stations"));
+	await app.click("More Source Control actions");
+	const entries = [...(await app.look("[role=menu]")).matchAll(/^\[\d+\] menuitem\w* "(.*?)"(.*)$/gm)];
+	expect(entries.filter(([, , more]) => !more!.includes("(disabled)")).map(([, name]) => name)).toEqual(["Fetch", "Pull", "Switch Branch…", "Review Branch…", "Show Line Commit & Ticket (Blame)", "Files Changed Since…", "Show Repositories", "View as Tree", "Show Graph"]);
+	expect(entries.map(([, name]) => name)).toContain("Stash…");
+	await app.keys("escape");
 	await app.command("Git: Stage All Changes");
 	await app.sees("Nothing is changed.");
 	expect(stations("status", "--porcelain")).toBe(' M "Rain v1.2.txt"');
@@ -169,18 +165,17 @@ test("a folder without a repository gets one from its button and its first commi
 	await app.sees("The folder currently open doesn't have a Git repository. Initialize a local repository to track changes, stage files, and commit directly from SSL Studio.");
 	expect(await app.look(".git-empty-repo")).toContain('button "Initialize Repository" {Initialize a local Git repository}');
 	await app.click("Initialize Repository");
-	await lists(app, "Changes: AGENTS.md U, Größe v1.2.md docs U");
+	await app.lists("Changes: AGENTS.md U, Größe v1.2.md docs U");
 	expect(app.there(".git/HEAD")).toBe(true);
 	await app.sees("No commits yet on this branch.");
 	await app.command("Git: Stage All Changes");
-	await lists(app, "Staged Changes: AGENTS.md A, Größe v1.2.md docs A");
-	await app.hover("AGENTS.md A");
-	await app.click("Unstage AGENTS.md");
-	await lists(app, "Staged Changes: Größe v1.2.md docs A | Changes: AGENTS.md U");
+	await app.lists("Staged Changes: AGENTS.md A, Größe v1.2.md docs A");
+	await onRow(app, "Staged Changes", "AGENTS.md", "Unstage AGENTS.md");
+	await app.lists("Staged Changes: Größe v1.2.md docs A | Changes: AGENTS.md U");
 	await app.click("Commit message");
 	await app.type("The sizes");
 	await app.keys("mod+enter");
-	await lists(app, "Changes: AGENTS.md U");
+	await app.lists("Changes: AGENTS.md U");
 	expect([app.git("-c", "core.quotePath=false", "log", "--format=%s", "--name-only"), app.git("branch", "--show-current"), app.disk("AGENTS.md")]).toEqual(["The sizes\n\ndocs/Größe v1.2.md", "main", "# Wells\n"]);
 	expect((await app.front()).notices).toEqual([]);
 }));

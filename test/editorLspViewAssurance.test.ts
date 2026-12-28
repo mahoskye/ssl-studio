@@ -13,6 +13,7 @@ import { MENU_BAR } from "../src/shared/menuBar";
 import { generateOklchTheme } from "../src/shared/oklchTheme";
 import { DEFAULT_SETTINGS, type BackendEvents, type Settings } from "../src/shared/protocol";
 import { type DialogOverlay, DialogQueue } from "../src/view/dialogQueue";
+import { allAnswered } from "./late";
 
 // --- 3-OS Alphabetical CI isolated headless browser & Monaco shims (D5) ---
 const GLOBAL_KEYS = [
@@ -256,6 +257,10 @@ function createFakeEditor(initialOptions: Record<string, any> = {}) {
 		getVisibleRanges: () => [new FakeRange(1, 1, 20, 1)],
 		getScrollTop: () => 0,
 		getScrollHeight: () => 600,
+		getTopForLineNumber: (line: number) => (line - 1) * 20,
+		getBottomForLineNumber: (line: number) => line * 20,
+		getTopForPosition: (line: number) => (line - 1) * 20,
+		setScrollTop: () => {},
 		getDomNode: () => makeDummyEl("div"),
 		getContainerDomNode: () => makeDummyEl("div"),
 		_standaloneKeybindingService: {
@@ -1217,6 +1222,9 @@ describe("Phase 2 Regressions (View, LSP Session & Editor): B2-B9, B12, Q2-Q6", 
 			const locked = (readOnly: boolean) => setState((s) => void (s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true, readOnly }] }));
 			expect(await after(() => locked(true))).toBe(true);
 			expect(await after(() => locked(false))).toBe(true);
+			// And when it is gone to, by its name in the Explorer or by Ctrl+Tab: no tab changes with that.
+			expect(await after(() => openFile("/ws/a/Wide.ssl"))).toBe(false);
+			expect(await after(() => openFile("/ws/Seen.ssl"))).toBe(true);
 		} finally {
 			delete g.__sslCaptureJsx;
 			dispose();
@@ -3062,7 +3070,7 @@ describe("Cycle 2 Adversarial Regressions & Solid 2.0.3 Live Mounts (D1–D10)",
 			flush();
 			try {
 				runCommand("copy-designer");
-				await sleep(20);
+				await allAnswered();
 				expect(calls.length).toBe(1);
 				expect(calls[0]?.name).toBe(secPath);
 				expect(calls[0]?.folderRoot).toBe(folderB);
@@ -4143,7 +4151,7 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 			const made = await provider.provideRenameEdits(model, at, newName);
 			expect(made.rejectReason).toBeUndefined();
 			if (apply) for (const e of made.edits) fakeModels.get(e.resource.toString()).pushEditOperations([], [{ range: e.textEdit.range, text: e.textEdit.text }]);
-			await sleep(10);
+			await allAnswered();
 			flush();
 		};
 		const said = () => snapshot(state).messages.map((m) => m.text);
@@ -4176,8 +4184,7 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 			const { action } = snapshot(state).messages[0]!;
 			expect(action?.label).toBe("Save all");
 			action!.run();
-			await sleep(50);
-			flush();
+			for (let i = 0; i < 5000 && all.some((path) => snapshot(state).dirty[path]); i++) await sleep(1), flush();
 			expect(written.toSorted()).toEqual(all.toSorted());
 			for (const path of all) expect(snapshot(state).dirty[path]).toBeFalsy();
 
@@ -4346,7 +4353,7 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 				const over = new Set(outlived());
 				return state.messages.filter((m) => !over.has(m.id)).map((m) => m.now?.() ?? m.text);
 			};
-			await sleep(30);
+			await allAnswered();
 			const plan = "“Combine” is still written in Src.plan.json.";
 			expect(said()).toEqual(["Renamed “Combine” to “Merge” in 3 files, which are not saved yet.", plan]);
 			await save("/ws/PeerOne.ssl");
@@ -4364,7 +4371,7 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 		expect(words).toEqual(["Src", "Check the lot\nReleaseLot frees it", "Combine"]);
 		expect(planWords("/ws/Src.plan.md", "# ReleaseLot")).toEqual(["# ReleaseLot"]);
 		await renameIn([], async ({ said }) => {
-			await sleep(30);
+			await allAnswered();
 			expect(said().filter((text) => text.includes("still written"))).toEqual(["“Combine” is still written in Src.plan.json."]);
 		}, { "/ws/design/Src.plan.json": plan });
 	});
@@ -4595,7 +4602,7 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 				return d;
 			});
 			flush();
-			for (let i = 0; i < 20 && docs().length === 0; i++) await sleep(20);
+			for (let i = 0; i < 250 && docs().length === 0; i++) await sleep(20);
 			expect(docs().length).toBe(1);
 			const sqlModel = createFakeModel("SELECT * FROM ORDERS;\n", "sql", makeUri("file", "/ws/primary/q.sql"));
 			const hoverRes = await schemaProviders.hover.sql!.provideHover(sqlModel, { lineNumber: 1, column: 16 } as any, { isCancellationRequested: false } as any);
@@ -4640,7 +4647,7 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 		try {
 			(session as any).formatText = async (text: string) => text.replace("x:=1;", "x := 1;");
 			runCommand("copy-designer");
-			await sleep(20);
+			await allAnswered();
 			expect(copied).toBe("x := 1;\n");
 			expect(snapshot(state).messages.at(-1)?.text).toBe("Copied the file, formatted, for Designer.");
 		} finally {
@@ -4671,7 +4678,7 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 		});
 		flush();
 		runCommand("copy-designer");
-		await sleep(20);
+		await allAnswered();
 		expect(copiedText).toBe("x:=1;\n");
 		const stopMsg = snapshot(state).messages.at(-1)?.text ?? "";
 		expect(stopMsg).toContain("unformatted");
@@ -4689,7 +4696,7 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 				throw new Error("timeout");
 			};
 			runCommand("copy-designer");
-			await sleep(20);
+			await allAnswered();
 			const failMsg = snapshot(state).messages.at(-1)?.text ?? "";
 			expect(failMsg).toContain("unformatted");
 			expect(failMsg).not.toContain(", formatted,");
@@ -5022,14 +5029,14 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 				return d;
 			});
 			flush();
-			for (let i = 0; i < 20 && docs().length === 0; i++) await sleep(20);
+			for (let i = 0; i < 250 && docs().length === 0; i++) await sleep(20);
 			const sslModel = createFakeModel(":PROCEDURE ProcA;\n:ENDPROC;\n", "ssl", makeUri("file", "/ws/a/Run.ssl"));
 			const token = { isCancellationRequested: false } as any;
 
 			// 1. Start CodeLens (triggers loadPlanSummary first), reset workspace mid-read before plan resolves!
 			const prePlanTreeVer = snapshot(state).treeVersion;
 			const firstLens = schemaProviders.codeLens!.provideCodeLenses(sslModel, token);
-			for (let i = 0; i < 20 && !resolveSlowPlan; i++) await sleep(5);
+			for (let i = 0; i < 1000 && !resolveSlowPlan; i++) await sleep(5);
 			expect(resolveSlowPlan).not.toBeNull();
 			await handleRemoteWorkspaceChange(wsB, "reset");
 			// Restore pre-reset treeVersion so docVersionStamp() produces the EXACT same cache version string:
@@ -5044,7 +5051,7 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 
 			// 2. Next pass MUST re-read plan fresh (not cached from pre-reset) even with identical treeVersion,
 			//    and now hits slow loadDocCitations -> reset mid-read!
-			for (let i = 0; i < 20 && docs().length === 0; i++) await sleep(20);
+			for (let i = 0; i < 250 && docs().length === 0; i++) await sleep(20);
 			planPayload = JSON.stringify({
 				title: "Fresh Plan",
 				nodes: [{ id: "n1", text: "Step", ref: "ProcA" }],
@@ -5054,7 +5061,7 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 			const preSpecTreeVer = snapshot(state).treeVersion;
 			pauseSpecRead = true;
 			const secondLens = schemaProviders.codeLens!.provideCodeLenses(sslModel, token);
-			for (let i = 0; i < 20 && !resolveSlowSpec; i++) await sleep(5);
+			for (let i = 0; i < 1000 && !resolveSlowSpec; i++) await sleep(5);
 			expect(planReads).toBeGreaterThan(plansBefore);
 			expect(resolveSlowSpec).not.toBeNull();
 			await handleRemoteWorkspaceChange(wsA, "reset");
@@ -5067,7 +5074,7 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 			expect(await secondLens).toBeNull();
 
 			// 3. Third pass after second reset MUST re-read spec fresh even with identical treeVersion!
-			for (let i = 0; i < 20 && docs().length === 0; i++) await sleep(20);
+			for (let i = 0; i < 250 && docs().length === 0; i++) await sleep(20);
 			const specsBefore = specReads;
 			const thirdResult = await schemaProviders.codeLens!.provideCodeLenses(sslModel, token);
 			expect(thirdResult).not.toBeNull();

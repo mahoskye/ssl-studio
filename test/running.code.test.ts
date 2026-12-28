@@ -1,44 +1,16 @@
 // The everyday tasks `write`, `save` and `designer` (docs/qa/README.md), in the running app: what helps while a script
 // is typed, what formats it, and what takes it to STARLIMS.
 import { expect, test } from "bun:test";
-import { inApp, type RunningApp } from "./runningApp";
+import { inApp } from "./runningApp";
 import { REPORT, WELLS } from "./runningProject";
 
 const crlf = (text: string) => text.replaceAll("\n", "\r\n");
 
-/** The cursor at a line and column, as with Ctrl+G. */
-const goTo = async (app: RunningApp, line: number, column: number) => {
-	await app.keys("ctrl+g");
-	await app.type(`${line}:${column}`);
-	await app.keys("enter");
-	await app.sees(`Line ${line}, column ${column}.`);
-};
-/** Where a piece of the code stands, for the mouse. */
-const inCode = async (app: RunningApp, text: string) => {
-	let at: { x: number; y: number } | null = null;
-	const find = `(() => {
-		for (const line of document.querySelectorAll(".view-lines .view-line")) {
-			const texts = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
-			for (let node; (node = texts.nextNode()); ) {
-				const from = node.data.indexOf(${JSON.stringify(text)});
-				if (from < 0) continue;
-				const range = document.createRange();
-				range.setStart(node, from);
-				range.setEnd(node, from + ${text.length});
-				const { left, top, width, height } = range.getBoundingClientRect();
-				return { x: left + width / 2, y: top + height / 2 };
-			}
-		}
-		return null;
-	})()`;
-	await app.until(`${text} is in the code`, async () => Boolean((at = await app.measure(find))));
-	return at!;
-};
 
 test("a call is typed with the box that names its arguments and the list of names, and each line of a block stands where it belongs", inApp({ files: { ...WELLS, "src/Reports/Weekly.ssl": crlf(REPORT) } }, async (app) => {
 	await app.open("Weekly.ssl");
 	await app.sees("PROCEDURE Weekly");
-	await goTo(app, 8, 1);
+	await app.goTo(8, 1);
 	await app.keys("end", "enter");
 	await app.type("aAdd(", 40);
 	await app.sees(/box: AAdd\(aTarget, vElement\).*Existing array to modify/);
@@ -60,13 +32,13 @@ test("a call is typed with the box that names its arguments and the list of name
 test("the pointer over a name says what it is: a built-in function, a procedure of another script, a table with its columns", inApp({ files: WELLS }, async (app) => {
 	await app.open("Weekly.ssl");
 	await app.sees("PROCEDURE Weekly");
-	await app.hover(await inCode(app, "LimsString"));
+	await app.hover(await app.written("LimsString"));
 	await app.sees(/box: LimsString\(\[vSource\]\).*Converts a value to a string/);
-	await app.hover(await inCode(app, "DepthOf"));
+	await app.hover(await app.written("DepthOf"));
 	await app.sees(/box: DepthOf.*defined in Depths.*sWell.*Line 6-11/);
 	await app.open("Depths.ssl");
 	await app.sees("PROCEDURE IsDry");
-	await app.hover(await inCode(app, "WELLS"));
+	await app.hover(await app.written("WELLS"));
 	await app.sees(/box: .*tables\.sql.*WELL VARCHAR\(10\) NOT NULL PRIMARY KEY.*DEPTH NUMERIC\(8,2\)/);
 }));
 
@@ -76,9 +48,9 @@ const TIDY = ["/* The gauges;", ":PROCEDURE Level;", "\t:DECLARE nLevel, aRows;"
 test("with format on save only the lines that were changed are formatted, and Format does the whole file in one step back", inApp({ files: { ...WELLS, "src/Wells/Gauges.v2.ssl": ROUGH.join("\r\n") }, settings: { formatOnSave: true } }, async (app) => {
 	await app.open("Gauges.v2.ssl");
 	await app.sees("PROCEDURE Level");
-	await goTo(app, 6, 17);
+	await app.goTo(6, 17);
 	await app.type("+1");
-	await goTo(app, 13, 10);
+	await app.goTo(13, 10);
 	await app.type("\nnFlow:=nFlow*2;");
 	await app.keys("mod+s");
 	const saved = ROUGH.with(5, "\t\tnLevel := nLevel * 2 + 1;").toSpliced(13, 0, "\tnFlow := nFlow * 2;", "").join("\r\n");
@@ -97,16 +69,16 @@ test("with format on save only the lines that were changed are formatted, and Fo
 test("Copy for Designer takes what is chosen, else the procedure with the cursor, else the file, formatted, and leaves the file as it is", inApp({ files: { ...WELLS, "src/Wells/Gauges.v2.ssl": ROUGH.join("\r\n") } }, async (app) => {
 	await app.open("Gauges.v2.ssl");
 	await app.sees("PROCEDURE Level");
-	await goTo(app, 14, 3);
+	await app.goTo(14, 3);
 	await app.keys("mod+shift+c");
 	await app.sees("Copied the procedure Flow, formatted, for Designer.");
 	const copied = async () => (await app.clipboard()).replaceAll("\r\n", "\n");
 	expect(await copied()).toBe(":PROCEDURE Flow;\n\t:DECLARE nFlow;\n\n\tnFlow := 3;\n\n\t:RETURN nFlow;\n:ENDPROC;\n");
-	await goTo(app, 3, 1);
+	await app.goTo(3, 1);
 	await app.keys("shift+end", "mod+shift+c");
 	await app.sees("Copied the selection, formatted, for Designer.");
 	expect((await copied()).trim()).toBe(":DECLARE nLevel, aRows;");
-	await goTo(app, 10, 1);
+	await app.goTo(10, 1);
 	await app.command("copy for designer");
 	await app.sees("Copied the file, formatted, for Designer.");
 	expect(await copied()).toBe(TIDY.join("\n").replace(" * 2 + 1", " * 2").replace("\tnFlow := nFlow * 2;\n", ""));

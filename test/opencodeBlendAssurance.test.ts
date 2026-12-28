@@ -27,6 +27,7 @@ import { Agent, buildSessionPermissions, readLocalOpencodeServiceFile } from "..
 import { CustomizationsStore } from "../src/bun/customizations";
 import { dirs } from "../src/bun/paths";
 import { canLink, linkFolder } from "./machine";
+import { growth, LINEAR } from "./growth";
 
 const FAKE = join(import.meta.dir, "fake-opencode.ts");
 const tempDirs: string[] = [];
@@ -130,12 +131,11 @@ describe("ADR 0057 shared pure contracts", () => {
 		expect(matchesApplyToGlob("anything.ssl", undefined)).toBe(true);
 		expect(matchesApplyToGlob("", "**/*.ssl")).toBe(false);
 
-		// Linear-time anti-ReDoS check: pathological repeated wildcards must finish quickly
+		// Anti-ReDoS check: pathological repeated wildcards take the time of the path's length. Longer and longer paths
+		// first: one way after another would not come to an end with the three hundred letters below.
 		const evilPattern = `${"*a".repeat(60)}*b`;
-		const evilSegment = `${"a".repeat(300)}c`;
-		const t0 = performance.now();
-		expect(matchesApplyToGlob(`dir/${evilSegment}`, `dir/${evilPattern}`)).toBe(false);
-		expect(performance.now() - t0).toBeLessThan(25);
+		expect(growth((n) => `dir/${"a".repeat(n)}c`, (path) => matchesApplyToGlob(path, `dir/${evilPattern}`))).toBeLessThan(LINEAR);
+		expect(matchesApplyToGlob(`dir/${"a".repeat(300)}c`, `dir/${evilPattern}`)).toBe(false);
 	});
 
 	test("[REQ-08] substitutePromptArguments expands $ARGUMENTS, positional $1..$9, quoted args, and appends when absent", () => {

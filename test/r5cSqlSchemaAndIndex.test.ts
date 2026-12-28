@@ -24,6 +24,7 @@ import {
 	schemaMarkdownToSql,
 	sqlTablesToMarkdown,
 } from "../src/shared/sqlSchema";
+import { growth, LINEAR } from "./growth";
 
 describe("R5C P0-1 — Composite PKs & Composite FKs round-trip", () => {
 	test("parses, formats, diffs, and regenerates composite PKs and composite FKs with ON DELETE cleanly", () => {
@@ -603,7 +604,7 @@ COMMENT ON COLUMN AUDIT_EVENTS.LABEL IS '${"Detailed audit description ".repeat(
 });
 
 describe("R5C P0-6, P1-5 & P2-3 — schemaIndex & schemaList repairs", () => {
-	test("referencedSchemaTables runs in <50ms on 300 docs x 50KB, avoids $/\# boundary collisions, handles 2-char tables vs stop words, and searches the text as it is given", () => {
+	test("referencedSchemaTables looks each name up once, however many documents there are, avoids $/# boundary collisions, handles 2-char tables vs stop words, and searches the text as it is given", () => {
 		const docs: DocFile[] = [
 			{ path: "/ws/schema/database/ORDERS.md", name: "database/ORDERS.md", group: "schema", kind: "database", exists: true, title: "ORDERS" },
 			{ path: "/ws/schema/database/QC.md", name: "database/QC.md", group: "schema", kind: "database", exists: true, title: "QC" },
@@ -623,11 +624,9 @@ describe("R5C P0-6, P1-5 & P2-3 — schemaIndex & schemaList repairs", () => {
 		const bigCode = `${padding}\nSQLExecute("SELECT * FROM dbo.QC JOIN [dbo].[TBL_250] ON 1=1");\n`;
 		expect(bigCode.length).toBeGreaterThan(50_000);
 
-		const t0 = performance.now();
 		const hits = referencedSchemaTables(bigCode, docs);
-		const elapsed = performance.now() - t0;
-
-		expect(elapsed).toBeLessThan(50);
+		// Twice the documents are not twice the readings of the code, and sixteen times the code is sixteen times the work.
+		expect(growth((n) => `${padding.slice(0, 500).repeat(n)}\n${bigCode.slice(-80)}`, (code) => referencedSchemaTables(code, docs), 4)).toBeLessThan(LINEAR);
 		expect(hits.map((d) => d.title)).toEqual(["QC", "TBL_250"]);
 		// ORDERS$1 / ORDERS#2 must NOT match ORDERS; stop words IF/ID excluded
 		expect(hits.some((d) => d.title === "ORDERS")).toBe(false);

@@ -1130,22 +1130,25 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 			const open: OpenText[] = [];
 			const dirtyFilter = createMultiRootFileFilter(effectiveInclude, effectiveExclude);
 			const pathAllowSet = effectivePaths !== undefined ? new Set(effectivePaths.map((p) => canonical(p))) : null;
+			/** Whether an open file is one of those that are asked for. */
+			const isAskedFor = (at: string): boolean => {
+				if (allowedDocSet && !allowedDocSet.has(at)) return false;
+				if (openTabSet && !openTabSet.has(at)) return false;
+				if (isUntitled(at)) return !(openTabSet ? baseInclude.trim() || hasDocMetaFilters || hasHeadingFilter || hasTaskFilter : effectiveInclude.trim() || pathAllowSet !== null);
+				if (!isInsideWorkspace(at) || (pathAllowSet !== null && !pathAllowSet.has(at))) return false;
+				return dirtyFilter(folderRelFor(at), relativeInWorkspace(at).replace(/\\/g, "/"));
+			};
+			const versions = new Map<Parameters<Followed["pathOf"]>[0], number>();
 			for (const [docPath, doc] of documents) {
+				versions.set(doc.model, doc.model.getVersionId());
 				const at = canonical(docPath);
-				if ((!state.dirty[at] && !(openTabSet && isUntitled(at) && openTabSet.has(at))) || doc.binary) continue;
-				if (allowedDocSet && !allowedDocSet.has(at)) continue;
-				if (openTabSet && !openTabSet.has(at)) continue;
-				if (isUntitled(at)) {
-					if (openTabSet ? Boolean(baseInclude.trim()) || hasDocMetaFilters || hasHeadingFilter || hasTaskFilter : Boolean(effectiveInclude.trim()) || pathAllowSet !== null) continue;
-				} else if (isInsideWorkspace(at)) {
-					const relPath = relativeInWorkspace(at).replace(/\\/g, "/");
-					if (pathAllowSet !== null && !pathAllowSet.has(at)) continue;
-					if (!dirtyFilter(folderRelFor(at), relPath)) continue;
-				} else {
-					continue;
-				}
+				if ((!state.dirty[at] && !(openTabSet && isUntitled(at) && openTabSet.has(at))) || doc.binary || !isAskedFor(at)) continue;
 				open.push({ path: docPath, text: doc.model.getValue() });
 			}
+			const pathOf: Followed["pathOf"] = (model) => {
+				for (const [docPath, doc] of documents) if (doc.model === model) return isAskedFor(canonical(docPath)) ? docPath : undefined;
+				return undefined;
+			};
 
 			let merged: SearchHit[] = [];
 			let ranOutOfTime = false;
@@ -1183,7 +1186,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 			setTruncated(wasTruncated);
 			setTimedOut(ranOutOfTime);
 			setIgnoredFiles(ignored);
-			listFound(merged, { key: JSON.stringify([rawQuery, backendOptions, curOpenOnly]), marks: found, look, found: listFoundIn });
+			listFound(merged, { key: JSON.stringify([rawQuery, backendOptions, curOpenOnly]), marks: found, look, open: versions, pathOf, found: listFoundIn });
 			setStatus("done");
 		} catch (e: any) {
 			if (mine !== latest || !sameWorkspace()) return;

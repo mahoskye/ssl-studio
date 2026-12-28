@@ -21,13 +21,14 @@ const handOf = (app: RunningApp, folders: Record<string, string>): Driver => ({
 });
 const said = (work: Promise<string>) => work.catch((e: Error) => `FAILED: ${e.message}`);
 
-test("files are written, staged, committed and pushed by the pieces of work of a day, and a question stops them", inApp({ files: { ...WELLS, "docs/other/weekly-list.md": "# Another of that name\n" }, git: true, before: (folder, git) => {
-	git("init", "-q", "--bare", join(folder, "..", "origin.git"));
-	git("remote", "add", "origin", join(folder, "..", "origin.git"));
-	git("push", "-q", "-u", "origin", "main");
-} }, async (app) => {
+/** One line of a day's script. */
+const working = (app: RunningApp) => {
 	const hand = handOf(app, { wells: app.folder });
-	const work = (line: string) => WORK[linesOfWork(line)[0]![0]!]!.do(hand, linesOfWork(line)[0]!.slice(1));
+	return (line: string) => WORK[linesOfWork(line)[0]![0]!]!.do(hand, linesOfWork(line)[0]!.slice(1));
+};
+
+test("files are written, staged and committed by the pieces of work of a day", inApp({ files: { ...WELLS, "docs/other/weekly-list.md": "# Another of that name\n" }, git: true }, async (app) => {
+	const work = working(app);
 	const given = (name: string, text: string) => (writeFileSync(join(app.base, name), text), join(app.base, name));
 
 	// The second of two files with one name, a table, and a script in a folder that is not there yet.
@@ -44,12 +45,21 @@ test("files are written, staged, committed and pushed by the pieces of work of a
 	expect(app.git("diff", "--cached", "--name-only")).toBe("registry/wells.csv\nsrc/Dry/Dry.ssl");
 	expect(await work('commit "WL-7 The dry wells"')).toContain("WL-7 The dry wells. Left:  M docs/specs/weekly-list.md.");
 	expect(app.git("show", "--name-only", "--format=", "HEAD")).toBe("registry/wells.csv\nsrc/Dry/Dry.ssl");
+	expect((await app.front()).dialogs).toEqual([]);
+}));
 
+test("a question stops the pieces of work of a day until its own words are answered, and what is committed then is pushed", inApp({ files: WELLS, git: true, before: (folder, git) => {
+	git("init", "-q", "--bare", join(folder, "..", "origin.git"));
+	git("remote", "add", "origin", join(folder, "..", "origin.git"));
+	git("push", "-q", "-u", "origin", "main");
+	writeFileSync(join(folder, "docs/specs/weekly-list.md"), "# Agreed\n");
+} }, async (app) => {
+	const work = working(app);
 	// With nothing staged the app asks, and nothing else is pressed until the question is answered by its own words.
 	expect(await work('commit "WL-7 What was agreed"')).toContain("ASKED:");
 	expect(await said(work("open AGENTS.md"))).toContain("Nothing was pressed: this is open in front.");
 	expect(await said(work('answer "Discard" "Commit"'))).toContain("Another question is open");
-	expect(app.git("log", "--format=%s")).toBe("WL-7 The dry wells\nFirst");
+	expect(app.git("log", "--format=%s")).toBe("First");
 	await work('answer "Nothing is staged" "Stage"');
 	await app.until("the second commit", () => app.git("log", "-1", "--format=%s") === "WL-7 What was agreed");
 	await work("push");
@@ -74,9 +84,10 @@ test("a ticket is ticked and closed by the pieces of work of a day, and only tha
 }));
 
 test("a script of work is read line by line, with words in quotation marks and without its remarks", () => {
-	expect(linesOfWork('# first\nopen docs/a b.md\n\n  commit "WL-7 The \\"dry\\" wells" base\nfill a.csv \'/tmp/x y.csv\'\n')).toEqual([
+	expect(linesOfWork('# first\nopen docs/a b.md\n\n  commit "WL-7 The \\"dry\\" wells" base\ncommit "WL-7 Gauge #3" base\nfill a.csv \'/tmp/x y.csv\'\n')).toEqual([
 		["open", "docs/a", "b.md"],
 		["commit", 'WL-7 The "dry" wells', "base"],
+		["commit", "WL-7 Gauge #3", "base"],
 		["fill", "a.csv", "/tmp/x y.csv"],
 	]);
 });

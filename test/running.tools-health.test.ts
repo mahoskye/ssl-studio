@@ -106,7 +106,8 @@ test("Set up project makes the files that it names and no more, its notice waits
 	expect(app.git("diff")).toBe("");
 	const said = "Created .ssl-studio/project.toml, tests/INDEX.md, README.md.";
 	expect((await app.front()).notices).toEqual([said]);
-	await app.keys("mod+home", "down", "down", "shift+end");
+	await app.toStart();
+	await app.keys("down", "down", "shift+end");
 	await app.type("The depth of the water in six wells.");
 	await app.keys("mod+s");
 	await app.saved("README.md", (text) => text.startsWith("# wells\n\nThe depth of the water in six wells.\n\n## What is here\n"));

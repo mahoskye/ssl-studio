@@ -1,6 +1,134 @@
-// The app's own browser host with a page that was built for the tests: `bun test/runningHost.ts <page> <folder> [folder …]`.
-import { startWebHost } from "../src/bun/web";
+// What a test in the running app has beside it, each in a process of its own (test/runningApp.ts):
+//
+//   bun test/runningHost.ts host <port> <page> <folder> [folder …]   the app's own browser host, with a page built for the tests
+//   bun test/runningHost.ts browser                                  a browser that keeps nothing
+//
+// Each says its address in one line. Both are there for one process of tests, which holds the other end of their input:
+// that end closes when the process is gone, by whatever it was stopped, and then they end and clear away what they made.
+// Where these two are killed as well, as `killall -9 bun` does, nobody is left to do that: Chrome goes on running and is to be
+// ended by hand. Its folder and the project's are cleared a day later, when a page is built (test/runningApp.ts).
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { findChrome } from "../tools/workday/browser";
 
-const [page, ...folders] = process.argv.slice(2);
-const { stop } = startWebHost({ dist: page!, folder: folders.length > 1 ? folders : folders[0]! });
-for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => (stop(), process.exit(0)));
+const [what, ...given] = process.argv.slice(2);
+
+/** Windows lets go of the files of a program that has ended a moment later. */
+async function clear(folder: string) {
+	for (let tries = 0; tries < 40; tries++) {
+		try {
+			return rmSync(folder, { recursive: true, force: true });
+		} catch {
+			await Bun.sleep(100);
+		}
+	}
+}
+
+/** Reads what the tests say until they are gone. */
+async function listen(said: (line: string) => void, gone: () => void) {
+	// A key pressed in the terminal to stop the tests comes here too. What it does to the tests is what counts.
+	for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, gone);
+	for await (const text of Bun.stdin.stream().pipeThrough(new TextDecoderStream())) for (const line of text.split("\n")) if (line) said(line);
+	gone();
+}
+
+async function host() {
+	const { startWebHost } = await import("../src/bun/web");
+	const [port, page, ...folders] = given;
+	const { server, backend, stop } = startWebHost({ port: Number(port), dist: page!, folder: folders.length > 1 ? folders : folders[0]! });
+	/** What the page asked for that is not answered yet: the app is closed once what it wrote last is on the disk. */
+	let asked = 0;
+	let closing = false;
+	const api = backend.api as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+	for (const [name, call] of Object.entries(api))
+		if (typeof call === "function")
+			api[name] = async (...args) => {
+				// For a page that is loaded again the host starts the language server anew. None is loaded any more.
+				if (closing && name === "lspRestart") return;
+				asked++;
+				try {
+					return await call.apply(api, args);
+				} finally {
+					asked--;
+				}
+			};
+	console.log(`http://127.0.0.1:${server.port}/`);
+	const end = () => (stop(), process.exit(0));
+	void listen(
+		async (line) => {
+			closing = true;
+			if (line === "close") for (const from = Date.now(); (server.pendingWebSockets || asked) && Date.now() - from < 5000; ) await Bun.sleep(10);
+			end();
+		},
+		async () => {
+			if (closing) return;
+			closing = true;
+			stop();
+			process.chdir(tmpdir());
+			await clear(process.env.SSL_STUDIO_RUNNING!);
+			process.exit(0);
+		},
+	);
+}
+
+/** The browser that the machine has. Nothing is installed for the tests. */
+function installed(): string {
+	let found = "";
+	try {
+		found = findChrome();
+	} catch {
+		// Said below.
+	}
+	if (found && existsSync(found)) return found;
+	console.error(`The tests in the running app need a browser, and ${found ? `there is none at ${found}, which WORKDAY_CHROME names` : "none was found"}. Install Google Chrome, Chromium or Microsoft Edge, or name the program of one in WORKDAY_CHROME.`);
+	process.exit(1);
+}
+
+async function browser() {
+	const chrome = installed();
+	const profile = mkdtempSync(join(tmpdir(), "ssl-studio-browser-"));
+	const said = join(profile, "said.txt");
+	const program = Bun.spawn(
+		[
+			chrome, "--headless", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars=false",
+			// Nothing that a browser does by itself, for its maker or for the person whose browser it is.
+			"--disable-extensions", "--disable-background-networking", "--disable-component-update", "--disable-default-apps", "--disable-sync", "--disable-breakpad", "--mute-audio", "--password-store=basic", "--use-mock-keychain", "--process-per-site",
+			"about:blank",
+		],
+		{ stdin: "ignore", stdout: "ignore", stderr: Bun.file(said) },
+	);
+	let there = false;
+	let stopped = false;
+	const end = async () => {
+		if (stopped) return;
+		stopped = true;
+		program.kill();
+		const sure = setTimeout(() => program.kill("SIGKILL"), 2000);
+		await program.exited;
+		clearTimeout(sure);
+		await clear(profile);
+		process.exit(0);
+	};
+	void listen(() => {}, end);
+	// Half a second here, and many on a machine that has just been started.
+	const file = join(profile, "DevToolsActivePort");
+	for (const from = Date.now(); program.exitCode === null && program.signalCode === null; await Bun.sleep(20)) {
+		const [port, path] = existsSync(file) ? readFileSync(file, "utf8").split("\n") : [];
+		if (port && path) {
+			console.log(`ws://127.0.0.1:${port}${path.trim()}`);
+			there = true;
+			break;
+		}
+		if (Date.now() - from > 60_000) program.kill("SIGKILL");
+	}
+	await program.exited;
+	if (stopped) return;
+	// It ended by itself: why is in what it wrote. That has the page's console in it too, which can be long and says nothing of this.
+	const own = readFileSync(said, "utf8").split(/^(?=\[\d+[:/])/m).filter((entry) => !/^\[[^\]]*:CONSOLE\b/.test(entry)).join("");
+	console.error(`${there ? "" : "The browser did not start. "}It ended with ${program.signalCode ?? `code ${program.exitCode}`}. ${own.trim().slice(-600)}`.trim());
+	await clear(profile);
+	process.exit(1);
+}
+
+await (what === "browser" ? browser() : host());

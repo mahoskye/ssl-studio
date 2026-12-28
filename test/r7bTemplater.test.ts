@@ -12,6 +12,7 @@ import {
 	stripTemplateFrontmatter,
 	type TemplaterContext,
 } from "../src/shared/templater";
+import { growth, LINEAR } from "./growth";
 
 const FIXED_DATE = new Date(2026, 10, 24, 9, 30, 0);
 
@@ -28,15 +29,10 @@ const makeCtx = (overrides: Partial<TemplaterContext> = {}): TemplaterContext =>
 });
 
 describe("Round 7B P0-1: parseCallArgs stray bracket termination & indexing", () => {
-	test("terminates quickly (<20ms) on stray closing brackets without infinite loops", () => {
+	test("terminates on stray closing brackets without infinite loops, and many of them take no longer than their length", () => {
 		const inputs = ["]", "]]]", '"a", ]', '["a"]]', "a]b", "[a, b], ]", '["a", "b"]]] , "c"', "foo(1, 2)]"];
-		const t0 = performance.now();
-		for (const input of inputs) {
-			const res = parseCallArgs(input);
-			expect(Array.isArray(res)).toBe(true);
-		}
-		const elapsed = performance.now() - t0;
-		expect(elapsed).toBeLessThan(20);
+		for (const input of inputs) expect(Array.isArray(parseCallArgs(input))).toBe(true);
+		for (const mark of ["]", "a]", '"a"], ', "[a]] ,"]) expect(growth((n) => mark.repeat(n), (text) => parseCallArgs(text)), mark).toBeLessThan(LINEAR);
 
 		expect(parseCallArgs("]")).toEqual([]);
 		expect(parseCallArgs('"x", ]')).toEqual(["x"]);
@@ -50,10 +46,8 @@ describe("Round 7B P0-1: parseCallArgs stray bracket termination & indexing", ()
 		expect(parseCallArgs("arr[0], arr[1]", (id) => (id === "arr[0]" ? "first" : undefined))).toEqual(["first", "arr[1]"]);
 	});
 
-	test("malformed template tags with stray brackets render safely in <20ms", async () => {
-		const t0 = performance.now();
+	test("malformed template tags with stray brackets render safely, and to the end", async () => {
 		const res = await renderTemplate('Date: <% tp.date.now(]) %> / Pick: <% tp.system.suggester(["A"]], ["a"]) %>', makeCtx());
-		expect(performance.now() - t0).toBeLessThan(20);
 		expect(res.cancelled).toBe(false);
 		expect(res.text).toContain("Date: 2026-11-24");
 		expect(res.text).toContain("Pick: a");

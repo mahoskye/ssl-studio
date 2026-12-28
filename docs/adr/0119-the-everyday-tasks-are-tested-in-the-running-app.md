@@ -34,14 +34,28 @@ Extends [ADR 0061](0061-checking-starts-from-everyday-tasks.md), and does what
   do a piece of work each, not a click each. A start costs two to four seconds.
 - **They wait for what they look at,** never for a time, and a failure prints the
   screen as text and the path of a picture.
-- **The page is built once for each state of the source,** so a deliberate break in
-  a copy of the project (`scripts/breaks.ts`) has its own.
+- **The page is built once for each state of the source,** as it is released, and all
+  test files share it. A deliberate break in a copy of the project
+  (`scripts/breaks.ts`) has its own, and one that cannot be built does not count as
+  noticed.
+- **The tests of a file share a browser.** Each has the app, the folder and the home
+  to itself, and the browser's storage is emptied before it. To start a browser for
+  each test, or a new profile, cost more than most tests did. After a test that
+  failed the next one has a new browser.
+- **The browser draws the page at a fiftieth of its size** until a picture or the
+  wheel needs it whole. Drawing was two fifths of the page's work, and the page does
+  not notice.
+- **Two apps run for each processor, twelve at most,** after the other tests: they
+  wait for most of the time.
+- **What a stopped run leaves is cleared:** its helpers end when it does, and folders
+  and pages are gone a day later.
 - Rules, limits and odd inputs stay with the tests of functions, which are a
   thousand times faster. A stand-in for the page is not written anew.
 
 ## Consequences
 
-- The suite takes longer, and a machine without a Chromium cannot pass it.
+- The suite takes longer, and a machine without a Chromium cannot pass it. The four
+  jobs on GitHub that try the breaks have a quarter of them each.
 - What only the desktop app has (windows, the recycle bin, the system's dialogs)
   is still for the self-tests ([terminal and self-test](../features/integrated-terminal-and-selftest.md)).
 - A reader or a working day that finds something in the app leaves a test here.

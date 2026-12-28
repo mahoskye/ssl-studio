@@ -6,7 +6,9 @@ import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { foldable } from "@codemirror/language";
 import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
+import { Marked } from "marked";
 import type { LiveEditorHandle } from "../src/view/editor/liveBridge";
+import { growth, LINEAR } from "./growth";
 
 // Minimal headless browser & Monaco shims so editor modules load cleanly under Bun tests.
 const R4A_GLOBAL_KEYS = ["window", "document", "location", "self", "Event"] as const;
@@ -353,34 +355,51 @@ describe("Round 4A — Textarea Alt+C at offset 0 & completion boundary safety",
 		expect([press()[0], told]).toEqual(["one two three\nfour", before]);
 	});
 
-	test("computeTextareaCompletions at caret 0 of leading-newline value handles lineStart cleanly", () => {
-		const res = computeTextareaCompletions({
-			mode: "yaml",
-			value: "\nstatus: open",
-			caret: 0,
-			explicit: true,
-			filePath: "/ws/project/docs/a.md",
-			docs: [],
-			root: "/ws/project",
-		});
-		expect(res?.from).toBe(0);
-		expect(res?.to).toBe(0);
-		expect(res?.items.some((i) => i.label === "status")).toBe(true);
+	test("what is offered in a box of properties is for the line the caret stands in: an empty first one, one with another below it, the last", () => {
+		const offered = (value: string, caret = value.indexOf("|")) => {
+			const res = computeTextareaCompletions({ mode: "yaml", value: value.replace("|", ""), caret, explicit: true, filePath: "/ws/project/docs/a.md", docs: [], root: "/ws/project" });
+			return res && [res.from, res.to, ...res.items.map((i) => i.label)];
+		};
+		const first = ["status", "ticket", "tickets", "type", "summary", "tags", "parent", "related", "blocks", "blocked-by"];
+		expect(offered("|\nstatus: open")).toEqual([0, 0, ...first]);
+		expect(offered("status: open\n|\ndue: 2026-12-28")).toEqual([13, 13, ...first]);
+		// What is written so far is taken with it, and the line below is not read as part of it.
+		expect(offered("owner: Sam\ndu|\nstatus: open")).toEqual([11, 13, "due"]);
+		expect(offered("status: open\npriority: l|\nowner: Sam")).toEqual([23, 24, "low", "critical"]);
+		expect(offered("status: open\ndirection: |")).toEqual([24, 24, "in", "out", "both"]);
+		// What stands in front of it on the line stays: how far a name is indented says whose it is.
+		for (const indent of ["", "  ", "\t"]) for (const typed of ["", "du"]) {
+			const upTo = `status: open\n${indent}`;
+			expect(offered(`${upTo}${typed}|\nowner: Sam`)?.slice(0, 2), JSON.stringify(indent + typed)).toEqual([upTo.length, upTo.length + typed.length]);
+		}
+		// In front of a property that is there already none is offered.
+		expect(offered("\n|status: open")).toBeNull();
 	});
 });
 
 describe("Round 4A — Callout task regex ReDoS linearity & prefixed callout serialization", () => {
 	test("findCalloutTaskBracketOffset runs in linear time on adversarial blockquote prefixes and validates checkbox trailing boundary", () => {
-		const torture = `${"> ".repeat(5000)}- not a task`;
-		const t0 = performance.now();
-		expect(findCalloutTaskBracketOffset(torture)).toBe(-1);
-		expect(performance.now() - t0).toBeLessThan(100);
-
-		expect(findCalloutTaskBracketOffset("> - [ ] Buy reagents")).toBe(4);
-		expect(findCalloutTaskBracketOffset("> >   1. [x] Verify batch")).toBe(9);
+		expect(findCalloutTaskBracketOffset(`${"> ".repeat(5000)}- not a task`)).toBe(-1);
+		expect(findCalloutTaskBracketOffset(`${"> ".repeat(5000)}- [ ] Read the gauge`)).toBe(10002);
+		// Sixteen times the marks is sixteen times the work, not 256 times.
+		for (const [mark, end] of [["> ", "- not a task"], [">", "- [x](https://example.com)"], ["> ", "1"]] as const) {
+			expect(growth((n) => mark.repeat(n) + end, findCalloutTaskBracketOffset), JSON.stringify(mark + end)).toBeLessThan(LINEAR);
+		}
+		// It finds the box in each line for which the page draws one, and in no other: with one more or one less than are
+		// drawn, no box of the callout can be ticked.
+		const page = new Marked();
+		let drawn = 0;
+		for (const quote of ["> ", ">", "> > "]) for (const indent of ["", "  "]) for (const mark of ["-", "*", "+", "1.", "9)", "10.", "123456789.", "1234567890.", "a.", ""]) {
+			for (const box of ["[ ]", "[x]", "[X]", "[y]", "[]", "[-]"]) for (const text of [" Read the gauge", "(https://example.com)", "Read"]) {
+				const item = `${indent}${mark} ${box}${text}`;
+				const isDrawn = /type="checkbox"/.test(page.parse(item, { async: false }) as string);
+				if (isDrawn) drawn++;
+				expect(findCalloutTaskBracketOffset(quote + item), quote + item).toBe(isDrawn ? (quote + item).indexOf("[") : -1);
+			}
+		}
+		expect(drawn).toBe(3 * 2 * 7 * 3);
+		// One that has no words yet.
 		expect(findCalloutTaskBracketOffset("> - [x]")).toBe(4);
-		// Markdown link `[x](url)` after a bullet must NOT be misclassified as a task checkbox.
-		expect(findCalloutTaskBracketOffset("> - [x](https://example.com)")).toBe(-1);
 	});
 
 	test("serializePrefixedCalloutBlock preserves leading indentation on every emitted line", () => {
@@ -580,45 +599,42 @@ describe("Round 4A — liveBridge identity-checked unregistration", () => {
 
 describe("Round 4A — markdownFoldService 3,000-line performance & block widget prefix anchoring", () => {
 	test("markdownFoldService evaluates all 3,000 lines cleanly without O(N^2) slowdown", () => {
-		const lines: string[] = [];
-		for (let i = 0; i < 60; i++) {
-			lines.push(`## Section ${i + 1}`);
-			lines.push("- Parent item");
-			lines.push("  - Nested child item");
-			lines.push("```bash");
-			lines.push("# comment inside fence must not fold or break heading");
-			lines.push("echo ok");
-			lines.push("```");
-			for (let j = 0; j < 43; j++) {
-				lines.push(`Plain prose line ${i}-${j} discussing STARLIMS lab workflow details.`);
+		/** A note of so many sections, of fifty lines each. */
+		const note = (sections: number) => {
+			const lines: string[] = [];
+			for (let i = 0; i < sections; i++) {
+				lines.push(`## Section ${i + 1}`);
+				lines.push("- Parent item");
+				lines.push("  - Nested child item");
+				lines.push("```bash");
+				lines.push("# comment inside fence must not fold or break heading");
+				lines.push("echo ok");
+				lines.push("```");
+				for (let j = 0; j < 43; j++) {
+					lines.push(`Plain prose line ${i}-${j} discussing STARLIMS lab workflow details.`);
+				}
 			}
-		}
-		expect(lines.length).toBe(3000);
+			return EditorState.create({ doc: lines.join("\n"), extensions: [markdownFoldService] });
+		};
+		const st = note(60);
+		expect(st.doc.lines).toBe(3000);
 
-		const st = EditorState.create({
-			doc: lines.join("\n"),
-			extensions: [markdownFoldService],
-		});
-
-		const t0 = performance.now();
-		let headingFolds = 0;
-		let listFolds = 0;
-		for (let n = 1; n <= st.doc.lines; n++) {
-			const ln = st.doc.line(n);
-			const range = foldable(st, ln.from, ln.to);
-			if (range) {
-				if (ln.text.startsWith("## ")) headingFolds++;
-				else if (ln.text.startsWith("- ")) listFolds++;
+		const folds = (state: EditorState) => {
+			let [headings, lists] = [0, 0];
+			for (let n = 1; n <= state.doc.lines; n++) {
+				const ln = state.doc.line(n);
+				if (!foldable(state, ln.from, ln.to)) continue;
+				if (ln.text.startsWith("## ")) headings++;
+				else if (ln.text.startsWith("- ")) lists++;
 			}
-		}
-		const elapsed = performance.now() - t0;
-
-		expect(headingFolds).toBe(60);
-		expect(listFolds).toBe(60);
+			return { headings, lists };
+		};
+		expect(folds(st)).toEqual({ headings: 60, lists: 60 });
 		// Comment `# ...` on line 5 inside the bash fence must not produce a fold.
 		const commentLine = st.doc.line(5);
 		expect(foldable(st, commentLine.from, commentLine.to)).toBeNull();
-		expect(elapsed).toBeLessThan(250);
+		// A line's fold ends where the next heading stands, and is found without a look at the whole note for each line.
+		expect(growth((n) => note(Math.ceil(n / 25)), folds, 4)).toBeLessThan(LINEAR);
 	});
 
 	test("indented tables & callouts anchor widget replacement to startLine.from and skip list-marker tables", () => {

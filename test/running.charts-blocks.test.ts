@@ -1,10 +1,10 @@
 // The Blocks view of a script, in the running app: what is changed, moved, put in and taken out there is changed in the
 // text, on those lines and no others.
 import { expect, test } from "bun:test";
-import type { Browser, Point } from "../tools/workday/browser";
-import { DOUBLE, inApp, type RunningApp } from "./runningApp";
+import type { Point } from "../tools/workday/browser";
+import { but, DOUBLE, inApp, type RunningApp } from "./runningApp";
 
-/** A script as a person left it: a blank too many here and there, a semicolon in a text, a line end of two characters. */
+/** A script as a person left it: a blank too many here and there, a semicolon in a text, a statement over two lines. */
 const WET = `/* Which stations are wet;
 
 :PROCEDURE IsWet;
@@ -20,7 +20,8 @@ const WET = `/* Which stations are wet;
 	:IF nSum > 2 .AND. nRain > 1;
 		:RETURN .T.;
 	:ELSE;
-		InfoMes("dry;  " + sName);
+		InfoMes("dry;  "
+			+ sName);
 	:ENDIF;
 
 	:RETURN   .F.;
@@ -34,12 +35,6 @@ const WET = `/* Which stations are wet;
 /* endregion;
 `;
 const FILE = "src/Rain/Wet.v2.ssl";
-/** A text with some of its pieces replaced, each of which stands in it once. */
-const but = (text: string, ...changes: [string, string][]) =>
-	changes.reduce((now, [from, to]) => {
-		expect(now.split(from).length, from).toBe(2);
-		return now.replace(from, () => to);
-	}, text);
 /** The block that is chosen: how its words begin, after the number of its line. */
 const chosen = (app: RunningApp, words: string) => {
 	let now = "";
@@ -59,21 +54,6 @@ const blocks = async (app: RunningApp) => {
 	await app.sees("InfoMes", "[aria-label^='Script and procedure']");
 };
 
-/** Drags, and lets go only when the place shows that it takes what is held (`shown`): `RunningApp.drag` lets go before that. */
-const carry = async (app: RunningApp, from: string, end: Point, shown: string) => {
-	const { browser, at } = app as unknown as { browser: Browser; at(what: string): Promise<Point> };
-	const start = await at.call(app, from);
-	const mouse = (type: string, place: Point, more = {}) => browser.send("Input.dispatchMouseEvent", { type, ...place, button: "left", ...more });
-	await browser.move(start);
-	await mouse("mousePressed", start, { clickCount: 1 });
-	for (let step = 1; step <= 4; step++) await mouse("mouseMoved", { x: start.x + ((end.x - start.x) * step) / 4, y: start.y + ((end.y - start.y) * step) / 4 }, { buttons: 1 });
-	await app.until(`${shown} is there`, async () => {
-		for (const x of [end.x + 1, end.x]) await mouse("mouseMoved", { ...end, x }, { buttons: 1 });
-		return app.measure<boolean>(`Boolean(document.querySelector(${JSON.stringify(shown)}))`);
-	});
-	await mouse("mouseReleased", end, { clickCount: 1 });
-};
-
 test("a condition and a statement edited in the blocks are changed in the text on their own lines, and an empty condition is refused", inApp({ files: { [FILE]: WET.replaceAll("\n", "\r\n") } }, async (app) => {
 	await blocks(app);
 	await app.keys("down", "down", "down", "down", "down", "down", "down", "down");
@@ -89,9 +69,18 @@ test("a condition and a statement edited in the blocks are changed in the text o
 	await app.keys("mod+enter", "mod+s");
 	const wanted = but(WET, ["nRain > 1;", 'nRain > 1 .OR. sName == "Mill;";'], [":RETURN .T.;", ":RETURN nSum > 3;"]);
 	await app.saved(FILE, wanted.replaceAll("\n", "\r\n"));
-	await app.keys("up", "enter", "mod+a", "delete", "enter");
+	// All the lines of a statement are in the box, and all of them are what it was.
+	await app.keys("down", "down");
+	await chosen(app, '16 InfoMes("dry;');
+	await app.keys("enter");
+	expect(await app.measure<string>("document.activeElement.value")).toBe('\t\tInfoMes("dry;  "\n\t\t\t+ sName);');
+	await app.keys("mod+a");
+	await app.type("InfoMes(sName);");
+	await app.keys("mod+enter", "mod+s");
+	await app.saved(FILE, but(wanted, ['InfoMes("dry;  "\n\t\t\t+ sName);', "InfoMes(sName);"]).replaceAll("\n", "\r\n"));
+	await app.keys("up", "up", "up", "enter", "mod+a", "delete", "enter");
 	await app.sees("A condition cannot be empty; edit the statement in text to remove it.");
-	await app.keys("escape", "mod+z", "mod+z", "mod+s");
+	await app.keys("escape", "mod+z", "mod+z", "mod+z", "mod+s");
 	await app.saved(FILE, WET.replaceAll("\n", "\r\n"));
 }));
 
@@ -114,7 +103,7 @@ test("a statement and a whole procedure are moved past what is beside them, noth
 	await app.saved(FILE, `${head}${snow}\n${wet.trimEnd()}\n`);
 	await chosen(app, "IsWet");
 	await app.keys("mod+z");
-	await app.sees('button "4" {Line 4 ');
+	// The keys go by the blocks as they are now, however soon they are pressed.
 	await app.keys("down", "down", "down", "down");
 	await chosen(app, "8 nSum := 0;");
 	await app.keys("delete");
@@ -127,6 +116,14 @@ test("a statement and a whole procedure are moved past what is beside them, noth
 	await app.keys("mod+z", "mod+s");
 	await app.saved(FILE, WET);
 	await chosen(app, "8 nSum := 0;");
+	// After the last one it is the one before that is gone on with.
+	await app.keys(...Array(9).fill("down"));
+	await chosen(app, "20 :RETURN .F.;");
+	await app.keys("delete");
+	await app.click("Delete");
+	await chosen(app, "13 :IF");
+	await app.keys("mod+s");
+	await app.saved(FILE, but(WET, ["\t:RETURN   .F.;\n", ""]));
 }));
 
 test("a template of the Palette goes in behind the chosen block, as deep as that stands, and is filled in there and in the text", inApp({ files: { [FILE]: WET } }, async (app) => {
@@ -161,18 +158,20 @@ test("a template of the Palette goes in behind the chosen block, as deep as that
 	await app.saved(FILE, `${put("nRain > 9", "\t\t\tnSum += 1;")}\n/* region Wind;\n\n/* endregion;\n`);
 }));
 
-test("a procedure is put into a region of its own, and one dragged above it comes with its comment and out of the region it was in", inApp({ files: { [FILE]: WET } }, async (app) => {
+const TOLD = but(WET, [":PROCEDURE IsWet;", "/* It is wet from 3 mm\n   in three days;\n:PROCEDURE IsWet;"]);
+
+test("a procedure is put with its comment into a region of its own, and one dragged above it comes with its comment and out of the region it was in", inApp({ files: { [FILE]: TOLD } }, async (app) => {
 	await blocks(app);
 	await app.keys("enter");
 	await app.click("More block actions");
 	await app.click("Wrap in a region…");
 	await app.type("Rain");
 	await app.keys("enter", "mod+s");
-	const wrapped = but(WET, [":PROCEDURE IsWet;", "/* region Rain;\n:PROCEDURE IsWet;"], [":RETURN   .F.;\n:ENDPROC;\n", ":RETURN   .F.;\n:ENDPROC;\n/* endregion;\n"]);
+	const wrapped = but(TOLD, ["/* It is wet", "/* region Rain;\n/* It is wet"], [":RETURN   .F.;\n:ENDPROC;\n", ":RETURN   .F.;\n:ENDPROC;\n/* endregion;\n"]);
 	await app.saved(FILE, wrapped);
-	await app.sees("L4 · 18 lines");
+	await app.sees("1 procedure · 23 lines");
 	const over = await app.measure<Point>(`(() => { const box = document.querySelector("[aria-label='Drag IsWet']").getBoundingClientRect(); return { x: box.right + 200, y: box.y + box.height / 2 }; })()`);
-	await carry(app, "[aria-label='Drag Snow']", over, ".drop, .drop-below");
+	await app.drag("[aria-label='Drag Snow']", over, ".drop, .drop-below");
 	await app.keys("mod+s");
 	const snow = "/* How deep the snow is;\n:PROCEDURE Snow;\n:RETURN 0;\n:ENDPROC;\n";
 	await app.saved(FILE, but(wrapped, [snow, ""], ["/* region Rain;\n", `/* region Rain;\n\n${snow}\n`]));

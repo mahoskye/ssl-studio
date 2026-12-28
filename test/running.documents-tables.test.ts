@@ -12,12 +12,6 @@ const cell = async (app: RunningApp, row: number, column: number): Promise<{ x: 
 	return app.measure(find);
 };
 const rows = (...of: string[]) => DEPTHS.replace(/(?<=\n\n)\|[^]*\|(?=\n)/, () => of.join("\n"));
-/** In the end the keyboard is there, nothing stands in front, and these notices came and no other. */
-const comesTo = (app: RunningApp, keyboard: string, ...notices: string[]) =>
-	app.until(`the keyboard on ${keyboard}, and said: ${notices.join(" ") || "nothing"}`, async () => {
-		const now = await app.front();
-		return now.keyboard === keyboard && !now.dialogs.length && now.notices.sort().join("\n") === notices.sort().join("\n");
-	});
 
 test("Tab goes from cell to cell and makes a row at the end, and only what was written in changes", inApp({ files: { "docs/depths.md": DEPTHS } }, async (app) => {
 	await app.open("depths.md");
@@ -59,10 +53,14 @@ test("a column that is aligned and moved takes its cell along, and the next lett
 	await app.type(".");
 	await app.keys("mod+s");
 	await app.saved("docs/depths.md", rows("| Well | Depth | Name |", "| :--- | --- | ---: |", "| W-02 |  | Quarry!?. |", "| W-01 | 12.5 | Mill Lane |", "| W-03 | 31 | north \\| south | dry? |"));
-	await app.click("Sort rows Z to A by this column");
+	// Sorted, its row is the last one, and that is the one that goes.
+	await app.click("Sort rows A to Z by this column");
+	await app.keys("mod+s");
+	const sorted = ["| Well | Depth | Name |", "| :--- | --- | ---: |", "| W-01 | 12.5 | Mill Lane |", "| W-03 | 31 | north \\| south | dry? |"];
+	await app.saved("docs/depths.md", rows(...sorted, "| W-02 |  | Quarry!?. |"));
 	await app.click("Delete row");
 	await app.keys("mod+s");
-	await app.saved("docs/depths.md", rows("| Well | Depth | Name |", "| :--- | --- | ---: |", "| W-03 | 31 | north \\| south | dry? |", "| W-01 | 12.5 | Mill Lane |"));
+	await app.saved("docs/depths.md", rows(...sorted));
 	await app.keys(...Array(8).fill("mod+z"), "mod+s");
 	await app.saved("docs/depths.md", DEPTHS);
 }));
@@ -82,16 +80,18 @@ test("cells that are marked with the mouse are copied, emptied and pasted over, 
 	await app.saved("docs/depths.md", rows("| Well | Name | Depth | Column |", "| :--- | --- | --- | --- |", "| W-01 |  |  |", "| W-02 |  |", "| W-03 | north \\| south | 30 | Sand | dry? |", "|  |  | 28 | Clay, wet |"));
 	await app.keys("mod+z", "mod+s");
 	await app.saved("docs/depths.md", emptied);
-	await comesTo(app, "the document editor");
+	await app.comesTo("the document editor");
 }));
 
 test("cells that are copied in a spreadsheet become a table in the text, which its menu sorts and adds to", inApp({ files: { "docs/notes.md": "# Notes\r\n\r\nThe wells:\r\n" } }, async (app) => {
 	const table = (...of: string[]) => ["# Notes", "", "The wells:", "", ...of].join("\r\n");
 	await app.open("notes.md");
-	await app.keys("mod+end", "enter");
+	await app.toEnd();
+	await app.keys("enter");
 	await app.paste("Well\tDepth\tNote\nW-2\t8.1\ta|b\nW-10\t\told\nW-1\t12.5\tdry\n");
 	await app.keys("mod+s");
-	await app.saved("docs/notes.md", (text) => text.trimEnd() === table("| Well | Depth | Note |", "| --- | --- | --- |", "| W-2 | 8.1 | a\\|b |", "| W-10 |  | old |", "| W-1 | 12.5 | dry |"));
+	// Pasted at the end of the document it is the end: no line comes after it, as after words typed there.
+	await app.saved("docs/notes.md", table("| Well | Depth | Note |", "| --- | --- | --- |", "| W-2 | 8.1 | a\\|b |", "| W-10 |  | old |", "| W-1 | 12.5 | dry |"));
 	await app.click(await cell(app, 2, 0), RIGHT);
 	await app.click("Sort column");
 	await app.click("Sort ascending (A–Z)");
@@ -100,5 +100,5 @@ test("cells that are copied in a spreadsheet become a table in the text, which i
 	await app.click("Insert row below");
 	await app.type("W-1b");
 	await app.keys("mod+s");
-	await app.saved("docs/notes.md", (text) => text.trimEnd() === table("| Well | Depth | Note |", "| --- | --- | --- |", "| W-1 | 12.5 | dry |", "| W-1b |  |  |", "| W-2 | 8.1 | a\\|b |", "| W-10 |  | old |"));
+	await app.saved("docs/notes.md", table("| Well | Depth | Note |", "| --- | --- | --- |", "| W-1 | 12.5 | dry |", "| W-1b |  |  |", "| W-2 | 8.1 | a\\|b |", "| W-10 |  | old |"));
 }));

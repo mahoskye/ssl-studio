@@ -16,6 +16,7 @@ import type { TerminalInfo, TerminalProfile } from "../src/shared/terminal";
 import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
 import darkClassic from "../src/view/themes/studio-dark.json";
 import lightClassic from "../src/view/themes/studio-light.json";
+import { allAnswered } from "./late";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const readSrc = (rel: string) => readFileSync(join(REPO_ROOT, rel), "utf8").replace(/\r\n/g, "\n");
@@ -774,7 +775,7 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 		try {
 			await pending;
 			flush();
-			await Bun.sleep(20);
+			await allAnswered();
 			// Exactly ONE terminalCreate call (no mount auto-spawn double-spawn!)
 			const creates = backendCalls.filter((c) => c.method === "terminalCreate");
 			expect(creates.length).toBe(1);
@@ -793,7 +794,7 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 				listener("\r");
 				listener("\r");
 			}
-			await Bun.sleep(40);
+			await allAnswered();
 			const createsAfter = backendCalls.filter((c) => c.method === "terminalCreate");
 			expect(createsAfter.length).toBe(2);
 			expect((createsAfter[1]!.args[0] as any).cwd).toBe("/ws/secondary");
@@ -952,7 +953,7 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 		});
 		try {
 			flush();
-			await Bun.sleep(25);
+			await allAnswered();
 			flush();
 			expect(xtermRecords.length).toBe(1);
 			const rt = xtermRecords[0]!;
@@ -969,7 +970,7 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 				s.settings.themeMaterial = "moss";
 			});
 			flush();
-			await Bun.sleep(30);
+			await allAnswered();
 
 			expect(rt.options.fontFamily).toBe('"IBM Plex Mono", monospace');
 			// fontSize = clamp(round((16 - 1) * 1.25), 10, 28) = 19
@@ -1347,7 +1348,7 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 		// Paste via MenuBar calls rt.term.paste() -> PTY write
 		clipboardReadImpl = async () => "menubar-paste\r\n";
 		editNoSel.get("Paste")!.run();
-		await Bun.sleep(10);
+		await allAnswered();
 		expect(rec.pastes).toEqual(["menubar-paste\r\n"]);
 
 		// Find via MenuBar opens Terminal Find
@@ -1391,7 +1392,7 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 		}
 		async function settle() {
 			flush();
-			await Bun.sleep(20);
+			await allAnswered();
 			flush();
 			await Promise.resolve();
 		}
@@ -1535,7 +1536,7 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 				termMod.Terminal({ initialStageEl: stage as any, initialFindInputEl: findInput as any });
 			});
 			flush();
-			await Bun.sleep(35);
+			await allAnswered();
 			flush();
 			await Promise.resolve();
 			await Promise.resolve();
@@ -1656,7 +1657,7 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 				termMod.Terminal();
 			});
 			flush();
-			await Bun.sleep(25);
+			await allAnswered();
 			flush();
 			expect(termMod.terminalCount()).toBe(1);
 			const createsBeforeSwitch = backendCalls.filter((c) => c.method === "terminalCreate").length;
@@ -1668,7 +1669,7 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 				s.workspace = wsAC;
 			});
 			flush();
-			await Bun.sleep(25);
+			await allAnswered();
 			flush();
 			expect(termMod.terminalCount()).toBe(0);
 			expect(backendCalls.filter((c) => c.method === "terminalCreate").length).toBe(createsBeforeSwitch);
@@ -1733,7 +1734,7 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 				termMod.TerminalHeaderActions();
 			});
 			flush();
-			await Bun.sleep(20);
+			await allAnswered();
 			flush();
 
 			const profileItems = termMod.buildTerminalProfileMenuItems();
@@ -1795,7 +1796,7 @@ describe("Integrated Terminal — View Layer, Solid 2.0.3 Mount & Phase 1 Bug Ra
 		else delete doc.activeElement;
 
 		commandsMod.runCommand("terminal-new");
-		await Bun.sleep(25);
+		await allAnswered();
 		flush();
 		expect(stateMod.state.settings.layout.bottom).toBe(true);
 		expect(stateMod.state.bottomView).toBe("terminal");

@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { tabLabels } from "../src/view/editor/tabs";
 import { packTabs, packViews, tabsKey, unpackTabs, viewsKey } from "../src/view/editor/sessionTabs";
 import { withEdits } from "./withEdits";
+import { allAnswered } from "./late";
 
 // --- Headless browser & Monaco shims (compatible superset of markdownPowerFeatures.test.ts) ---
 const storage = new Map<string, string>();
@@ -559,7 +560,7 @@ describe("EditorGroup.tsx & opener.ts — group resolution and viewState helpers
 		const opener = registeredOpeners[registeredOpeners.length - 1]!;
 		const ok = opener.openCodeEditor(ed1, makeUri("file", "/ws/def.ssl"), { lineNumber: 2, column: 5 });
 		expect(ok).toBe(true);
-		await new Promise((r) => setTimeout(r, 15));
+		await allAnswered();
 
 		expect(state.activeGroup).toBe(1);
 		expect(state.groups[1]!.tabs).toContain("/ws/def.ssl");
@@ -643,7 +644,7 @@ describe("state.ts — lifecycle & race-condition repairs", () => {
 		const restoringA = restoreTabs();
 
 		// Wait until read("/wsA/slow.ssl") is in flight
-		await new Promise((r) => setTimeout(r, 10));
+		for (let i = 0; i < 1000 && typeof resolveSlowRead !== "function"; i++) await new Promise((r) => setTimeout(r, 5));
 		expect(typeof resolveSlowRead).toBe("function");
 
 		// Switch workspace mid-restore to /wsB (still empty before B restores)

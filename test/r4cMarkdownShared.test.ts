@@ -43,6 +43,7 @@ import {
 } from "../src/shared/markdownTables";
 import { isInside, relativeTo } from "../src/shared/paths";
 import { toggled } from "./toggled";
+import { growth, LINEAR } from "./growth";
 
 describe("Round 4C — paths.ts containment & traversal hardening", () => {
 	test("isInside collapses . and .. segments so path traversal returns false", () => {
@@ -69,18 +70,13 @@ describe("Round 4C — htmlComments.ts linear scanner & prose protection", () =>
 	});
 
 	test("handles adversarial repeated comments in linear time (no ReDoS)", () => {
-		/** The quickest of five: what else the computer is at slows some of them, a slow scanner all. */
-		const quickest = (work: () => void) =>
-			Math.min(...Array.from({ length: 5 }, () => {
-				const t0 = performance.now();
-				work();
-				return performance.now() - t0;
-			}));
-		const payload = "<!---->".repeat(100) + "x";
-		expect(quickest(() => expect(isStandaloneHtmlComment(payload)).toBe(false))).toBeLessThan(5);
+		const payload = (n: number) => `${"<!---->".repeat(n)}x`;
+		expect(growth(payload, isStandaloneHtmlComment)).toBeLessThan(LINEAR);
+		expect(isStandaloneHtmlComment(payload(100))).toBe(false);
 
-		const unclosed = "<!--".repeat(2000);
-		expect(quickest(() => expect(closedHtmlCommentSpans(unclosed)).toEqual([]))).toBeLessThan(20);
+		const unclosed = (n: number) => "<!--".repeat(n);
+		expect(growth(unclosed, closedHtmlCommentSpans)).toBeLessThan(LINEAR);
+		expect(closedHtmlCommentSpans(unclosed(2000))).toEqual([]);
 	});
 });
 
@@ -388,13 +384,13 @@ describe("Round 4C — docLinks.ts traversal, label safety, heading rewrites, co
 
 describe("Round 4C — listIndent.ts & markdownEdit.ts ReDoS, checkboxes, headings, TOC, wraps, images, and fences", () => {
 	test("linear blockquote scanning prevents ReDoS on 50 nested quotes", () => {
-		const evil = "> ".repeat(50) + "plain";
-		const t0 = performance.now();
+		const quoted = (n: number) => `${"> ".repeat(n)}plain`;
+		const evil = quoted(50);
+		for (const read of [parseListLine, toggleCheckboxLine, (line: string) => smartListIndent(line, "indent"), (line: string) => smartListBackspace(line, line.length)]) expect(growth<string>(quoted, read)).toBeLessThan(LINEAR);
 		expect(parseListLine(evil)).toBeNull();
 		expect(toggleCheckboxLine(evil)).toBe(`${"> ".repeat(50)}- [ ] plain`);
 		expect(smartListIndent(evil, "indent")).toBeNull();
 		expect(smartListBackspace(evil, evil.length)).toBeNull();
-		expect(performance.now() - t0).toBeLessThan(20);
 	});
 
 	test("- [x](url) is never misclassified or mutated as a task checkbox", () => {

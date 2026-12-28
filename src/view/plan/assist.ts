@@ -1233,9 +1233,14 @@ export const mermaidToPlan = (mermaidSource: string, title?: string): Plan | nul
  * (with optional `subgraph` stages, shapes `[step]`, `{decision}`, `((start/end))`,
  * `([call])` / `(["start/end"])`, `[[call]]`, and labeled edges `A -->|label| B`)
  * into a valid SSL Studio `Plan`. Returns `null` for non-flowchart or empty input.
- * What it could not take over is not left out in silence: `unread` has those lines.
+ * What it could not take over is not left out in silence: `unread` has those lines. `begins` is the line that says what
+ * it is: a fence and front matter may stand above it.
+ *
+ * A plan has arrows between steps alone. One to a subgraph goes to the step that the subgraph begins with, one from it
+ * comes from the step it ends with: those that no arrow within it leads to, or from. Where there is none or more than one
+ * the chart does not say which is meant, and the line is among those not understood.
  */
-export function readMermaid(mermaidSource: string, title?: string): { plan: Plan; unread: UnreadLine[] } | null {
+export function readMermaid(mermaidSource: string, title?: string): { plan: Plan; begins: string; unread: UnreadLine[] } | null {
 	if (typeof mermaidSource !== "string" || !mermaidSource.trim()) return null;
 	// Unwrap outer Markdown ```mermaid (or longer ````mermaid) fence when pasted with fences.
 	const fenceRe = /(?:^|\n)[ \t]*(`{3,})(?:mermaid)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*\1(?=[ \t]*(?:\r?\n|$))/i;
@@ -1246,10 +1251,16 @@ export function readMermaid(mermaidSource: string, title?: string): { plan: Plan
 
 	const bodyLines = body.split("\n");
 	const rawLines = bodyLines.map((l) => stripMermaidComment(l).trim());
-	const headerIdx = rawLines.findIndex((l) => l.length > 0);
-	if (headerIdx < 0) return null;
-	const headerLine = rawLines[headerIdx]!;
-	if (!/^(?:flowchart|graph)(?:\s+(?:TD|TB|LR|RL|BT))?\s*;?\s*$/i.test(headerLine)) return null;
+	let headerIdx = rawLines.findIndex((l) => l.length > 0);
+	// Front matter says how the chart looks, and what it is called.
+	if (rawLines[headerIdx] === "---") {
+		const ends = rawLines.indexOf("---", headerIdx + 1);
+		headerIdx = ends < 0 ? -1 : rawLines.findIndex((l, li) => li > ends && l.length > 0);
+	}
+	const header = /^(?:flowchart|graph)(?:\s+(?:TD|TB|LR|RL|BT))?\s*(?:;|$)/i.exec(rawLines[headerIdx] ?? "");
+	if (!header) return null;
+	// The first steps may stand on the same line.
+	rawLines[headerIdx] = rawLines[headerIdx]!.slice(header[0].length).trim();
 
 	type DraftNode = { id: string; text: string; shape: MermaidShape; group?: string; explicitGroup: boolean; hasLabel: boolean };
 	const nodeMap = new Map<string, DraftNode>();
@@ -1259,9 +1270,14 @@ export function readMermaid(mermaidSource: string, title?: string): { plan: Plan
 	const autoGroupIds = new Set<string>();
 	let nextAutoGroup = 1;
 	const groupStack: string[] = [];
-	const edges: PlanEdge[] = [];
+	/** The subgraphs by the names that arrows have for them, and those that a subgraph stands in. */
+	const stages = new Map<string, PlanGroup>();
+	const outerOf = new Map<string, string | undefined>();
+	let edges: PlanEdge[] = [];
 	const edgeLabels = new Map<string, string>();
-	const unread: UnreadLine[] = [];
+	const lineOf = new Map<PlanEdge, number>();
+	/** The lines that were not understood, by their place in the chart. */
+	const unread = new Set<number>();
 
 	const ensureNode = (atom: ParsedMermaidAtom, currentGroup: string | undefined, explicit: boolean) => {
 		let entry = nodeMap.get(atom.id);
@@ -1324,15 +1340,20 @@ export function readMermaid(mermaidSource: string, title?: string): { plan: Plan
 		return g;
 	};
 
-	/** Takes over what a statement says; false when it says more than was taken over. */
-	const take = (stmt: string): boolean => {
+	/** Takes over what a statement of a line says; false when it says more than was taken over. */
+	const take = (stmt: string, li: number): boolean => {
 		if (MERMAID_SKIP_LINE.test(stmt)) return true;
 		if (/^end$/i.test(stmt)) {
 			groupStack.pop();
 			return true;
 		}
 		if (/^subgraph\b/i.test(stmt)) {
-			groupStack.push(parseSubgraph(stmt).id);
+			const stage = parseSubgraph(stmt);
+			// With no name of its own it goes by its title, if that is one word.
+			const called = /^subgraph\s+([\w-]+)\s*(?:\[|$)/i.exec(stmt)?.[1] ?? stage.name;
+			if (!/\s/.test(called) && !stages.has(called)) stages.set(called, stage);
+			if (!outerOf.has(stage.id)) outerOf.set(stage.id, groupStack.at(-1));
+			groupStack.push(stage.id);
 			return true;
 		}
 
@@ -1360,11 +1381,9 @@ export function readMermaid(mermaidSource: string, title?: string): { plan: Plan
 						continue;
 					}
 					edgeLabels.set(key, arrow.label ?? "");
-					edges.push({
-						from: srcAtom.id,
-						to: dstAtom.id,
-						...(arrow.label ? { label: arrow.label } : {}),
-					});
+					const edge: PlanEdge = { from: srcAtom.id, to: dstAtom.id, ...(arrow.label ? { label: arrow.label } : {}) };
+					lineOf.set(edge, li);
+					edges.push(edge);
 				}
 			}
 			prevAtoms = nextGroup.atoms;
@@ -1373,11 +1392,38 @@ export function readMermaid(mermaidSource: string, title?: string): { plan: Plan
 		return whole && !stmt.slice(pos).trim();
 	};
 
-	for (let li = headerIdx + 1; li < rawLines.length; li++) {
+	for (let li = headerIdx; li < rawLines.length; li++) {
 		// A description for a screen reader may have lines of its own.
 		if (/^accDescr\s*\{/i.test(rawLines[li]!)) {
 			while (li < rawLines.length - 1 && !rawLines[li]!.includes("}")) li++;
-		} else if (!splitMermaidStatements(rawLines[li]!).map(take).every(Boolean)) unread.push({ line: above + li + 1, text: bodyLines[li]!.trim() });
+		} else if (!splitMermaidStatements(rawLines[li]!).map((stmt) => take(stmt, li)).every(Boolean)) unread.add(li);
+	}
+
+	// What goes by the name of a subgraph and has no shape of its own is no step, but that subgraph. The inner ones come first:
+	// what an arrow to one of them leads to is within the outer one as well.
+	const outerCount = (id: string | undefined): number => (id === undefined ? 0 : 1 + outerCount(outerOf.get(id)));
+	const isIn = (id: string | undefined, stage: string): boolean => id !== undefined && (id === stage || isIn(outerOf.get(id), stage));
+	const named = [...stages].filter(([name]) => nodeMap.get(name)?.shape === "bare").sort(([, a], [, b]) => outerCount(b.id) - outerCount(a.id));
+	for (const [name] of named) nodeMap.delete(name), nodeOrder.splice(nodeOrder.indexOf(name), 1);
+	for (const [name, stage] of named) {
+		const steps = nodeOrder.filter((id) => isIn(nodeMap.get(id)!.group, stage.id));
+		const within = edges.filter((edge) => steps.includes(edge.from) && steps.includes(edge.to));
+		const only = (end: "from" | "to") => {
+			const [step, ...others] = steps.filter((id) => !within.some((edge) => edge[end] === id));
+			return others.length ? undefined : step;
+		};
+		const [first, last] = [only("to"), only("from")];
+		edges = edges.flatMap((edge) => {
+			if (edge.from !== name && edge.to !== name) return [edge];
+			const [from, to] = [edge.from === name ? last : edge.from, edge.to === name ? first : edge.to];
+			const key = `${from}>${to}`;
+			if (from === undefined || to === undefined || from === to || (edgeLabels.get(key) ?? edge.label ?? "") !== (edge.label ?? "")) return unread.add(lineOf.get(edge)!), [];
+			if (edgeLabels.has(key)) return [];
+			edgeLabels.set(key, edge.label ?? "");
+			const moved = { ...edge, from, to };
+			lineOf.set(moved, lineOf.get(edge)!);
+			return [moved];
+		});
 	}
 
 	if (!nodeOrder.length) return null;
@@ -1468,7 +1514,7 @@ export function readMermaid(mermaidSource: string, title?: string): { plan: Plan
 		nodes,
 		edges,
 	};
-	return { plan, unread };
+	return { plan, begins: bodyLines[headerIdx]!.trim(), unread: [...unread].sort((a, b) => a - b).map((li) => ({ line: above + li + 1, text: bodyLines[li]!.trim() })) };
 }
 
 // --- pure Plan multi-select, align, distribute & copy/paste helpers (Wave 4.4) ---

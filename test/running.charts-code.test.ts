@@ -1,7 +1,7 @@
 // A plan and the code behind its steps, in the running app: a step is linked to a procedure, read beside the chart and
 // opened at its line; and a chart as a Mermaid flowchart, out of the plan and into one.
 import { expect, test } from "bun:test";
-import { inApp, type RunningApp } from "./runningApp";
+import { but, inApp, type RunningApp } from "./runningApp";
 import { DEPTHS, WELLS } from "./runningProject";
 
 const LEVELS = `{
@@ -25,20 +25,10 @@ const LEVELS = `{
 }
 `;
 const PLAN = "design/Levels.plan.json";
-/** A text with some of its pieces replaced, each of which stands in it once. */
-const but = (text: string, ...changes: [string, string][]) =>
-	changes.reduce((now, [from, to]) => {
-		expect(now.split(from).length, from).toBe(2);
-		return now.replace(from, () => to);
-	}, text);
 const chosen = (app: RunningApp, words: string) => app.sees(words, ".plan-live");
-const chart = async (app: RunningApp) => {
-	await app.open(PLAN);
-	await app.until("the chart has the keyboard", async () => (await app.keyboard()).startsWith('application "Plan chart'));
-};
 
 test("a step is linked to a procedure found by a part of its name, shows its code beside the chart, and opens it at its line", inApp({ files: { ...WELLS, [PLAN]: LEVELS }, size: { width: 1440, height: 1300 } }, async (app) => {
-	await chart(app);
+	await app.chart(PLAN);
 	await app.keys("down", "down");
 	await chosen(app, "Read the depth, call");
 	const beside = "[aria-label='Selected step'], [aria-label='Selected decision']";
@@ -57,7 +47,7 @@ test("a step is linked to a procedure found by a part of its name, shows its cod
 	await app.keys("g");
 	await app.sees("Line 13, column 1.");
 	await app.until("the script has the keyboard", async () => (await app.keyboard()) === "the code editor");
-	await app.keys("mod+home");
+	await app.toStart();
 	await app.type("/* Read each day;\n");
 	await app.keys("mod+s");
 	await app.saved("src/Wells/Depths.ssl", `/* Read each day;\n${DEPTHS}`);
@@ -67,8 +57,8 @@ test("a step is linked to a procedure found by a part of its name, shows its cod
 	await app.sees("Depths.ssl:14-21", beside);
 }));
 
-test("a chart copied as Mermaid has its shapes, stages and labels in Mermaid's own spelling, and comes back as the same chart", inApp({ files: { [PLAN]: LEVELS } }, async (app) => {
-	await chart(app);
+test("a chart copied as Mermaid has its shapes, stages and labels in Mermaid's own spelling, and comes back with all of them", inApp({ files: { [PLAN]: LEVELS } }, async (app) => {
+	await app.chart(PLAN);
 	await app.click("Export or sync chart");
 	await app.click("Copy chart as Mermaid");
 	await app.sees("Copied chart as Mermaid.");

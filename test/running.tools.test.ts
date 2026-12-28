@@ -16,11 +16,6 @@ const PROJECT: Record<string, string> = {
 	"src/DataSources/Wells/Numbers.sql": "WITH RECURSIVE N(I) AS (SELECT 1 UNION ALL SELECT I + 1 FROM N WHERE I < ?nLast?)\nSELECT I FROM N\n",
 };
 
-/** Takes one from a list that drops down, which the system draws and no mouse of a page reaches. */
-const choose = async (app: RunningApp, list: string, item: string) => {
-	await app.look();
-	expect(await app.measure(`window.__workday.choose(${JSON.stringify(list)}, ${JSON.stringify(item)}).error ?? ""`)).toBe("");
-};
 const fill = async (app: RunningApp, box: string, text: string) => {
 	await app.click(box);
 	await app.keys("mod+a");
@@ -37,7 +32,7 @@ test("a query is run with its two parameters, and the grid and what is copied of
 	await app.open("ReadingsOf.sql");
 	await app.click("Run and Debug");
 	await fill(app, "Value for nLeast", "9");
-	await choose(app, "Type for nLeast", "number");
+	await app.choose("Type for nLeast", "number");
 	await fill(app, "Value for sWell", "W-01");
 	await app.click("Run SQL");
 	await shows(app, '3 rows · 4 columns|#|WELL|READ_ON|DEPTH|REMARK|1|W-01|2026-11-02|12.5|the "low" one|2|W-01|2026-11-09|9|NULL|3|W-01|2026-11-23|100|cold, dry');
@@ -51,7 +46,8 @@ test("a query is run with its two parameters, and the grid and what is copied of
 
 	// What is typed and not saved is what is run. A wrong word is said, and no rows of the run before stay there.
 	await app.click(".monaco-editor .view-lines");
-	await app.keys("mod+home", "mod+right");
+	await app.toStart();
+	await app.byWord("right");
 	await app.type("S");
 	await app.keys("mod+shift+f5");
 	await app.sees('near "SELECTS": syntax error', "aside");
@@ -64,8 +60,6 @@ test("a query is run with its two parameters, and the grid and what is copied of
 
 	// The next morning the values are still there.
 	await app.again();
-	await app.open("ReadingsOf.sql");
-	await app.click("Run and Debug");
 	await app.sees('select "Type for nLeast" (= "number"', "aside");
 	await app.sees('textbox "Value for sWell" (= "W-01")', "aside");
 	await fill(app, "Value for sWell", "W-02");
@@ -104,10 +98,10 @@ test("a script that writes shows the rows it would change, and the next run find
 	for (const [path, text] of Object.entries(PROJECT)) expect([path, app.disk(path)]).toEqual([path, text]);
 }));
 
-test("two hundred rows are one page and one more is a second, and past a thousand the grid says that there is more", inApp({ files: PROJECT }, async (app) => {
+test("two hundred rows are one page and one more is a second, all of them are copied, and past a thousand the grid says that there is more", inApp({ files: PROJECT }, async (app) => {
 	await app.open("Numbers.sql");
 	await app.click("Run and Debug");
-	await choose(app, "Type for nLast", "number");
+	await app.choose("Type for nLast", "number");
 	const run = async (last: number, says: string) => {
 		await fill(app, "Value for nLast", String(last));
 		await app.keys("mod+shift+f5");
@@ -116,6 +110,10 @@ test("two hundred rows are one page and one more is a second, and past a thousan
 	await run(200, "200 rows · 1 column");
 	expect(await app.look(".debug-grid-meta")).not.toContain("Page");
 	await run(201, "201 rows · 1 column");
+	// What is copied is all of them, and not only the page in sight.
+	await app.click("Copy Result Grid as CSV");
+	await app.sees("Copied Result Grid as CSV.");
+	expect(await app.clipboard()).toBe(`I\n${Array.from({ length: 201 }, (_, at) => `${at + 1}\n`).join("")}`);
 	await app.click("Next result page");
 	await app.sees("Page 2 / 2");
 	expect((await app.look(".debug-grid-scroll")).replace(/\n/g, "|")).toBe("#|I|201|201");
@@ -150,27 +148,22 @@ afterAll(() => server.stop(true));
 const bridged = { debugServerUrl: `http://127.0.0.1:${server.port}` };
 /** The breakpoints that the panel lists, with whether they are on. */
 const breakpoints = async (app: RunningApp) => [...(await app.look("aside")).matchAll(/Enable breakpoint at (\S+ line \d+)" \((on|off)/g)].map((m) => `${m[1]} ${m[2]}`);
-const line = async (app: RunningApp, number: number) => {
-	await app.keys("mod+g");
-	await app.type(String(number));
-	await app.keys("enter");
-};
 
 test("a script's run is gone through step by step, each with its line and its values, and none is asked of a production server", inApp({ files: WELLS, settings: bridged }, async (app) => {
 	bridge.asked.length = 0;
 	bridge.production = true;
 	await app.open("Depths.ssl");
 	await app.sees("Depths of the water");
-	await line(app, 19);
+	await app.goTo(19);
 	await app.keys("mod+f9");
-	await line(app, 11);
+	await app.goTo(11);
 	await app.keys("mod+f9");
 	await app.click("Run and Debug");
 	await app.sees('select "Procedure"', "aside");
 	await app.click("Enable breakpoint at src/Wells/Depths.ssl line 11");
-	await choose(app, "Procedure", "IsDry (L13)");
+	await app.choose("Procedure", "IsDry (L13)");
 	await fill(app, "Value for sWell", "W-01");
-	await choose(app, "Type for nBottom", "number");
+	await app.choose("Type for nBottom", "number");
 	await fill(app, "Value for nBottom", "12");
 	await app.click("Run & Trace");
 	await app.sees(/production/i, "aside [role=alert]");
@@ -213,8 +206,8 @@ test("a breakpoint stays with its line while others come above it, takes a condi
 	await app.open("src/v1.2/Depths.ssl");
 	await app.sees("Depths of the water");
 	await app.click("Run and Debug");
-	for (const at of [10, 17, 19]) await line(app, at), await app.keys("mod+f9");
-	await line(app, 16);
+	for (const at of [10, 17, 19]) await app.goTo(at), await app.keys("mod+f9");
+	await app.goTo(16);
 	await app.type("/* one;\n/* two;\n");
 	const AT = "src/v1.2/Depths.ssl line";
 	const are = (wanted: string[]) => app.until(`breakpoints at ${wanted}`, async () => (await breakpoints(app)).join() === wanted.join());
@@ -231,7 +224,6 @@ test("a breakpoint stays with its line while others come above it, takes a condi
 	await app.keys("mod+s");
 	await app.saved("src/v1.2/Depths.ssl", DEPTHS.replace(":DECLARE nDepth;\n", ":DECLARE nDepth;\n/* one;\n/* two;\n"));
 	await app.again();
-	await app.click("Run and Debug");
 	await are([`${AT} 10 on`, `${AT} 19 off`]);
 	await app.click("Depths.ssl src/v1.2 :10 if");
 	await app.sees("Line 10, column 1");

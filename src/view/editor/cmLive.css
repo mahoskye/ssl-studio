@@ -2579,6 +2579,7 @@
 /* Lazy-loaded KaTeX Math widgets (Wave 3.7) */
 .cm-md-math-block,
 .md-math-display {
+	display: block;
 	margin: var(--space-3) 0;
 	padding: var(--space-3) var(--space-4);
 	border-radius: var(--radius-md);

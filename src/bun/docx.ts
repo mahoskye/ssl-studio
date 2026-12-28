@@ -15,6 +15,7 @@ import { localDay } from "../shared/dates";
 import { imageType } from "../shared/fileKind";
 import { frontMatter, one } from "../shared/frontMatter";
 import { linkAddress } from "../shared/htmlToMarkdown";
+import { exportedFence } from "../shared/markdownFences";
 import { isGitMetadataPath, isPathInsideRoot, resolveRealPath } from "./workspace";
 
 const ILLEGAL_XML_RE =
@@ -1217,16 +1218,20 @@ function paragraph(runs: string, style?: string, extraPPr = ""): string {
 
 /**
  * What a box the app writes is, in the name of the style of its first paragraph: `SSL Studio Code sql`, `SSL Studio Callout
- * warning`. Word keeps such a name, and by it the reader here knows the box again from a table of one cell.
+ * warning`, and `SSL Studio Callout warning folded` for one that folds. Word keeps such a name, and by it the reader here
+ * knows the box again from a table of one cell.
  */
-const BOX_STYLE = /^SSL Studio (Code|Callout)(?: ([\w+-]+))?$/;
-const boxStyle = (ctx: DocxContext, box: "Code" | "Callout", of: string) => {
-	const name = `SSL Studio ${box} ${of.toLowerCase()}`.trim();
+const BOX_STYLE = /^SSL Studio (Code|Callout)(?: ([\w+#.-]+))?(?: (folded|unfolded))?$/;
+const FOLDS = { "-": "folded", "+": "unfolded", "": "" };
+/** A style is named in the document by an id, in which Word itself writes neither `#` nor a dot. */
+const boxStyleId = (name: string) => name.replaceAll(" ", "").replace(/[#.]/g, (sign) => `-${sign.charCodeAt(0).toString(16)}`);
+const boxStyle = (ctx: DocxContext, box: "Code" | "Callout", of: string, fold: keyof typeof FOLDS = "") => {
+	const name = ["SSL Studio", box, of.toLowerCase(), FOLDS[fold]].filter(Boolean).join(" ");
 	ctx.boxStyles.add(name);
-	return name.replaceAll(" ", "");
+	return boxStyleId(name);
 };
 
-function calloutBox(kind: string, title: string, bodyLines: string[], ctx: DocxContext): string {
+function calloutBox(kind: string, fold: keyof typeof FOLDS, title: string, bodyLines: string[], ctx: DocxContext): string {
 	const k = kind.toLowerCase();
 	let border = "2563EB";
 	let fill = "EFF6FF";
@@ -1238,7 +1243,7 @@ function calloutBox(kind: string, title: string, bodyLines: string[], ctx: DocxC
 
 	const titleP = paragraph(
 		`<w:r><w:rPr><w:b/><w:color w:val="${border}"/></w:rPr><w:t xml:space="preserve">${xmlEsc(title || kind.toUpperCase())}</w:t></w:r>`,
-		boxStyle(ctx, "Callout", kind),
+		boxStyle(ctx, "Callout", kind, fold),
 		`<w:spacing w:before="60" w:after="60"/>`,
 	);
 	const bodyXml = renderMarkdownBlocks(bodyLines, ctx, { compact: true }).join("");
@@ -1344,7 +1349,7 @@ function tableXml(headers: string[], rows: string[][], ctx: DocxContext, compact
 					? textRun(text, { bold: true, color: "3F3F46" })
 					: inlineRuns(text, ctx),
 			undefined,
-			`<w:spacing w:before="40" w:after="40"/>${/^:-+:$/.test(dashes[colIdx] ?? "") ? '<w:jc w:val="center"/>' : /-:$/.test(dashes[colIdx] ?? "") ? '<w:jc w:val="right"/>' : ""}`,
+			`<w:spacing w:before="40" w:after="40"/>${/^:-+:$/.test(dashes[colIdx] ?? "") ? '<w:jc w:val="center"/>' : /-:$/.test(dashes[colIdx] ?? "") ? '<w:jc w:val="right"/>' : /^:-/.test(dashes[colIdx] ?? "") ? '<w:jc w:val="left"/>' : ""}`,
 		)}</w:tc>`;
 
 	const headerTr = compactMeta
@@ -1496,11 +1501,9 @@ function renderMarkdownBlocks(lines: string[], ctx: DocxContext, opts: RenderBlo
 			continue;
 		}
 		// Fenced code block (including Mermaid PNG embedding!)
-		const fence = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)(?:[ \t]+.*)?$/.exec(line);
-		if (fence && !(fence[1]![0] === "`" && line.slice(line.indexOf(fence[1]!) + fence[1]!.length).includes("`"))) {
-			const delim = fence[1]![0]!;
-			const len = fence[1]!.length;
-			const lang = fence[2]!.toLowerCase();
+		const fence = exportedFence(line);
+		if (fence) {
+			const { delim, len, lang } = fence;
 			i++;
 			const code: string[] = [];
 			while (i < lines.length) {
@@ -1522,17 +1525,17 @@ function renderMarkdownBlocks(lines: string[], ctx: DocxContext, opts: RenderBlo
 			continue;
 		}
 		// Callout block `> [!type] Title`
-		const callout = /^[ \t]{0,3}>[ \t]*\[!([A-Za-z0-9_-]+)\][+-]?[ \t]*(.*)$/.exec(line);
+		const callout = /^[ \t]{0,3}>[ \t]*\[!([A-Za-z0-9_-]+)\]([+-]?)[ \t]*(.*)$/.exec(line);
 		if (callout) {
 			const kind = callout[1]!;
-			const title = callout[2]!.trim() || kind;
+			const title = callout[3]!.trim() || kind;
 			i++;
 			const body: string[] = [];
 			while (i < lines.length && /^[ \t]{0,3}>/.test(lines[i]!)) {
 				body.push(lines[i]!.replace(/^[ \t]{0,3}>[ \t]?/, ""));
 				i++;
 			}
-			blocks.push(calloutBox(kind, title, body, ctx));
+			blocks.push(calloutBox(kind, callout[2] as keyof typeof FOLDS, title, body, ctx));
 			continue;
 		}
 		// Ordinary blockquote `> ...` (muted left-bordered, NEVER a blue "Note" callout)
@@ -1982,7 +1985,7 @@ ${blocks.join("\n")}
 <w:style w:type="paragraph" w:styleId="Heading4"><w:name w:val="heading 4"/><w:pPr><w:keepNext/><w:outlineLvl w:val="3"/><w:spacing w:before="140" w:after="40"/></w:pPr><w:rPr><w:b/><w:sz w:val="21"/><w:color w:val="3F3F46"/></w:rPr></w:style>
 <w:style w:type="paragraph" w:styleId="Heading5"><w:name w:val="heading 5"/><w:pPr><w:keepNext/><w:outlineLvl w:val="4"/><w:spacing w:before="120" w:after="40"/></w:pPr><w:rPr><w:b/><w:sz w:val="20"/><w:color w:val="52525B"/></w:rPr></w:style>
 <w:style w:type="paragraph" w:styleId="Heading6"><w:name w:val="heading 6"/><w:pPr><w:keepNext/><w:outlineLvl w:val="5"/><w:spacing w:before="100" w:after="40"/></w:pPr><w:rPr><w:b/><w:i/><w:sz w:val="20"/><w:color w:val="52525B"/></w:rPr></w:style>
-${[...ctx.boxStyles].map((name) => `<w:style w:type="paragraph" w:customStyle="1" w:styleId="${name.replaceAll(" ", "")}"><w:name w:val="${name}"/></w:style>\n`).join("")}</w:styles>`;
+${[...ctx.boxStyles].map((name) => `<w:style w:type="paragraph" w:customStyle="1" w:styleId="${boxStyleId(name)}"><w:name w:val="${name}"/></w:style>\n`).join("")}</w:styles>`;
 
 	const usedImageExts = [...new Set(ctx.mediaEntries.map((m) => m.ext))].sort();
 	const imageDefaults = usedImageExts
@@ -3494,7 +3497,7 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 	const parseBox = (cell: string, depth: number): string | null => {
 		const blocks = extractDirectElements(cell, ["w:p", "w:tbl"]);
 		const style = blocks[0]?.tag === "w:p" ? firstTag(blocks[0].inner, /<w:pStyle\b/i) : "";
-		const [, box, of = ""] = BOX_STYLE.exec((style && stylesMap.get(xmlAttr(style, "w:val").toLowerCase())?.name) || "") ?? [];
+		const [, box, of = "", folds] = BOX_STYLE.exec((style && stylesMap.get(xmlAttr(style, "w:val").toLowerCase())?.name) || "") ?? [];
 		if (!box || depth >= MAX_BOX_DEPTH || /<w:(?:ins|del|moveFrom|moveTo)\b/i.test(cell)) return null;
 		if (box === "Code") {
 			if (blocks.some((block) => block.tag !== "w:p")) return null;
@@ -3515,7 +3518,17 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 		}
 		const title = plainText(blocks[0]!.inner).replace(/\s+/g, " ").trim();
 		const body = [besideText(blocks[0]!.inner), blocksWritten(blocks.slice(1), depth + 1).join("\n")].filter(Boolean).join("\n\n");
-		return `${`[!${of || "note"}] ${title.toLowerCase() === of ? "" : title}`.trimEnd()}${body && `\n${body}`}`.replace(/^(?=.)/gm, "> ").replace(/^$/gm, ">");
+		const fold = folds ? (folds === FOLDS["-"] ? "-" : "+") : "";
+		return `${`[!${of || "note"}]${fold} ${title.toLowerCase() === of ? "" : title}`.trimEnd()}${body && `\n${body}`}`.replace(/^(?=.)/gm, "> ").replace(/^$/gm, ">");
+	};
+
+	/** LibreOffice writes a side at every paragraph: that one stands at the left is then nobody's choice. */
+	const isLeftChosen = /<w:p(?:\s[^>]*)?>(?!\s*<w:pPr>(?:(?!<\/w:pPr>|<w:p[ >])[\s\S])*<w:jc\b)/.test(bodyXml);
+	/** How a column whose words stand where those of this paragraph do is written in Markdown. */
+	const sideOf = (pInner: string) => {
+		const jc = firstTag(stripDirectElement(extractDirectElements(pInner, ["w:pPr"])[0]?.inner ?? "", "w:pPrChange"), /<w:jc\b/i);
+		const left = isLeftChosen ? ":---" : "---";
+		return { left, start: left, center: ":---:", right: "---:", end: "---:" }[jc && xmlAttr(jc, "w:val").toLowerCase()] ?? "---";
 	};
 
 	const parseTable = (tblInner: string, depth: number): string => {
@@ -3524,19 +3537,28 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 		const box = only.length === 1 ? parseBox(only[0]!.inner, depth) : null;
 		if (box !== null) return box;
 		const rows: string[][] = [];
+		const sides: string[][] = [];
 		trs.forEach((tr, rowIdx) => {
 			const isHeaderRow = rowIdx === 0 || /<w:tblHeader\b/i.test(tr.inner);
 			const tcs = extractDirectElements(tr.inner, ["w:tc"]);
 			const cells: string[] = [];
+			const at: string[] = [];
 			for (const tc of tcs) {
 				const ps = extractDirectElements(tc.inner, ["w:p"]);
 				const cellParts = ps
 					.map((p) => parseParagraph(p.inner, true, isHeaderRow).text)
 					.filter((t) => t.length > 0);
+				at.push(sideOf(ps[0]?.inner ?? ""));
 				cells.push(escapeTableCell(cellParts.join("<br>")));
 			}
-			if (cells.length) rows.push(cells);
+			if (cells.length) rows.push(cells), sides.push(at);
 		});
+		/** The side that the words of a column stand at: the one all its cells have, or its heading where it has no others. */
+		const side = (column: number) => {
+			const below = rows.flatMap((row, at) => (at && row[column] ? [sides[at]![column]!] : []));
+			const [one = "---", ...others] = new Set(below.length ? below : [sides[0]![column] ?? "---"]);
+			return others.length ? "---" : one;
+		};
 		if (!rows.length) return "";
 		// Not `Math.max(...)`: a table of some hundred thousand rows is more arguments than a call takes.
 		const width = rows.reduce((most, r) => Math.max(most, r.length), 0);
@@ -3546,7 +3568,7 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 			return `| ${copy.join(" | ")} |`;
 		};
 		const header = pad(rows[0]!);
-		const sep = `| ${Array.from({ length: width }, () => "---").join(" | ")} |`;
+		const sep = `| ${Array.from({ length: width }, (_, column) => side(column)).join(" | ")} |`;
 		const body = rows.slice(1).map(pad);
 		return [header, sep, ...body].join("\n");
 	};

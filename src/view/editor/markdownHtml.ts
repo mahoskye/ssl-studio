@@ -1,13 +1,13 @@
 // What is done to Markdown's HTML after it is cleaned, wherever it is shown:
 // a document in the reading view, a reply in the Agent panel.
-import { Marked } from "marked";
+import { Marked, type MarkedExtension } from "marked";
 import { appMade } from "./appMade";
 import DOMPurify from "dompurify";
 import { csvRow } from "../../shared/csv";
 import { MAX_SHORT, headingAnchor } from "../../shared/docTables";
 import { frontMatter } from "../../shared/frontMatter";
 import { documentHeadings, parseCalloutHeader } from "../../shared/markdownEdit";
-import { findInlineMathSpans, HIGHLIGHT } from "../../shared/markdownText";
+import { findInlineMathSpans, HIGHLIGHT, isSentence } from "../../shared/markdownText";
 import { cellValueForEdit, type MarkdownTable, type TableCellRange } from "../../shared/markdownTables";
 import { nameFor, namedLinksIn } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, resolvePath } from "../../shared/paths";
@@ -24,17 +24,14 @@ import { ticketMatcher } from "../../shared/ticketRefs";
  */
 const taskBox = (checked: boolean) => `<span class="task-box${checked ? " checked" : ""}" role="img" aria-label="${checked ? "Done" : "Not done"}"></span> `;
 
-/** The renderer of text that is only looked at (a reply, a comparison): the one every other view uses, but for the box of a task. */
-export const drawnMarkdown = new Marked({ renderer: { checkbox: ({ checked }) => taskBox(Boolean(checked)) } });
-
-/** With code, a link or a tag between the two dollars it is a stretch of a sentence, and no formula. */
-export const isSentence = (between: string) => /`|\]\(|<\/?[a-z][^<>]*>/i.test(between);
+/** What draws text that is only looked at (a reply, a comparison): as every other view does it, but for the box of a task. */
+export const DRAWN: MarkedExtension = { renderer: { checkbox: ({ checked }) => taskBox(Boolean(checked)) } };
 
 /**
- * The renderer of a document's own text. A formula goes through it as it is written, for `renderMath` to find it in the
- * page: Markdown read it as its own, and made one row of the `\\\\` of a matrix and a comma of `\\,`.
+ * The formulas of a document. They go through Markdown as they are written, for `renderMath` to find them in the page:
+ * read as its own, it made one row of the `\\\\` of a matrix and a comma of `\\,`.
  */
-export const documentMarkdown = new Marked({
+const FORMULAS: MarkedExtension = {
 	extensions: [
 		{
 			name: "formulaBlock",
@@ -62,7 +59,29 @@ export const documentMarkdown = new Marked({
 			renderer: ({ text }) => escHtmlText(text),
 		},
 	],
-});
+};
+/** An address that no brackets end goes on to the next space, and had the sign for its own that ends the highlight it stands in. */
+const LIT_ADDRESSES: MarkedExtension = {
+	extensions: [
+		{
+			name: "litAddress",
+			level: "inline",
+			tokenizer(src, tokens) {
+				const address = /^(?:https?|ftp):\/\/[^\s<]*/i.exec(src)?.[0];
+				if (!address?.includes("==")) return;
+				const before = tokens.map((token) => (token.type === "text" ? token.raw : "\uE000")).join("");
+				for (const { index, 0: all } of (before + address).matchAll(HIGHLIGHT)) {
+					const end = index + all.length - 2 - before.length;
+					if (index < before.length && end > 0) return this.lexer.options.tokenizer?.url(address.slice(0, end));
+				}
+			},
+		},
+	],
+};
+/** The renderer of a document's own text. */
+export const documentMarkdown = new Marked(FORMULAS, LIT_ADDRESSES);
+/** The same for a document in a comparison, where nothing is ticked. */
+export const drawnMarkdown = new Marked(FORMULAS, LIT_ADDRESSES, DRAWN);
 
 type KatexModule = typeof import("katex").default;
 
@@ -243,30 +262,48 @@ function markShortColumns(holder: HTMLTemplateElement) {
 	}
 }
 
+const isText = (node: ChildNode): node is Text => node.nodeType === 3;
+
 /** Turns Obsidian `==highlight==` markers in prose into `<mark class="md-highlight">`. */
 function renderHighlights(holder: HTMLTemplateElement) {
 	const walker = document.createTreeWalker(holder.content, NodeFilter.SHOW_TEXT);
-	const nodes: Text[] = [];
+	const boxes = new Set<Node & ParentNode>();
 	const excluded = `code, pre, textarea, option, select, script, style, ${MATH_EXCLUDED}`;
 	for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-		if (node.nodeValue?.includes("==") && !node.parentElement?.closest(excluded)) nodes.push(node as Text);
+		if (node.nodeValue?.includes("==") && !node.parentElement?.closest(excluded)) boxes.add(node.parentNode!);
 	}
-	for (const node of nodes) {
-		const text = node.data;
-		const matches = [...text.matchAll(HIGHLIGHT)];
-		if (!matches.length) continue;
+	for (const box of boxes) {
+		// Between the two signs may stand a whole link, or bold words: each is one letter here, and none of a sign.
+		const nodes = [...box.childNodes];
+		const textOf = (node: ChildNode) => (isText(node) ? node.data : (node as Element).tagName === "BR" ? "\n" : "\uE000");
+		const words = nodes.map(textOf).join("");
 		const parts = document.createDocumentFragment();
-		let at = 0;
-		for (const m of matches) {
-			parts.append(text.slice(at, m.index));
+		let [nth, begins, at] = [0, 0, 0];
+		/** Puts what stands there up to a place into a box: of a text a piece, all else as it is. */
+		const take = (into: ParentNode, to: number) => {
+			for (; nth < nodes.length && begins < to; nth++) {
+				const node = nodes[nth]!;
+				const text = textOf(node);
+				if (isText(node)) into.append(text.slice(at - begins, to - begins));
+				else into.append(node);
+				at = Math.max(at, Math.min(to, begins + text.length));
+				if (begins + text.length > to) return;
+				begins += text.length;
+			}
+		};
+		for (const { index, 0: all } of words.matchAll(HIGHLIGHT)) {
+			take(parts, index);
+			at += 2;
 			const mark = document.createElement("mark");
 			mark.className = "md-highlight";
-			mark.textContent = m[1]!;
+			take(mark, index + all.length - 2);
+			at += 2;
 			parts.append(mark);
-			at = m.index + m[0].length;
 		}
-		parts.append(text.slice(at));
-		node.replaceWith(parts);
+		if (!at) continue;
+		take(parts, words.length);
+		box.textContent = "";
+		box.append(parts);
 	}
 }
 
@@ -901,7 +938,8 @@ function renderMath(holder: HTMLTemplateElement) {
 		let at = 0;
 		for (const span of spans) {
 			parts.append(text.slice(at, span.from));
-			const el = document.createElement(span.display ? "div" : "span");
+			// Not a `div`: one that stands in a paragraph ends that paragraph, and the marks round it, once the page is read.
+			const el = document.createElement("span");
 			el.className = span.display ? "md-math md-math-display" : "md-math md-math-inline";
 			el.dataset.math = span.tex;
 			el.dataset.display = span.display ? "1" : "0";

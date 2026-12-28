@@ -4,7 +4,6 @@ import { expect, test } from "bun:test";
 import { DOUBLE, inApp, type RunningApp } from "./runningApp";
 import { DEPTHS, WELLS } from "./runningProject";
 
-const MAC = process.platform === "darwin";
 /** Beside the usual ones: a script of the same name with a procedure of the same name, and procedures in a region. */
 const FILES = {
 	...WELLS,
@@ -12,13 +11,6 @@ const FILES = {
 	"src/Wells/Depths.ssl": `${DEPTHS}\n/* region Checks;\n:PROCEDURE AllDry;\n:PARAMETERS aWells;\n:DECLARE i;\n\n\t:FOR i := 1 :TO Len(aWells);\n\t\t:IF .NOT. DoProc("IsDry", {aWells[i], 3});\n\t\t\t:RETURN .F.;\n\t\t:ENDIF;\n\t:NEXT;\n\n\t:RETURN .T.;\n:ENDPROC;\n/* endregion;\n`,
 };
 
-/** The cursor at a line and column, as with Ctrl+G. */
-const goTo = async (app: RunningApp, line: number, column: number) => {
-	await app.keys("ctrl+g");
-	await app.type(`${line}:${column}`);
-	await app.keys("enter");
-	await app.sees(`Line ${line}, column ${column}.`);
-};
 /** Which file is in front, by the folder in the breadcrumbs, and where its cursor is. */
 const at = async (app: RunningApp, folder: string, file: string, place: string) => {
 	await app.sees(place);
@@ -28,10 +20,9 @@ const at = async (app: RunningApp, folder: string, file: string, place: string) 
 };
 
 test("a call leads to its own procedure, that one to its callers, and Back and Forward go the same way again", inApp({ files: FILES }, async (app) => {
-	const back = () => (MAC ? app.click("Go Back") : app.keys("alt+left"));
 	await app.open("Weekly.ssl");
 	await app.sees("PROCEDURE Weekly");
-	await goTo(app, 7, 42);
+	await app.goTo(7, 42);
 	await app.keys("f12");
 	await at(app, "src/Wells", "Depths.ssl", "Line 6, column 12.");
 	await app.keys("shift+f12");
@@ -42,9 +33,9 @@ test("a call leads to its own procedure, that one to its callers, and Back and F
 	await app.click(".reference-zone-widget .monaco-list-row:last-child", DOUBLE);
 	// The name in the call is chosen, and the cursor is behind it.
 	await at(app, "src/Wells", "Depths.ssl", "Line 17, column 27.");
-	await back();
+	await app.back();
 	await at(app, "src/Wells", "Depths.ssl", "Line 6, column 12.");
-	await back();
+	await app.back();
 	await at(app, "src/Reports", "Weekly.ssl", "Line 7, column 42.");
 	await app.click("Go Forward");
 	await app.sees("Line 6, column 12.");
@@ -96,7 +87,7 @@ test("the breadcrumbs and the outline say where the cursor is and lead to a name
 	const names = async () => [...(await app.look(OUTLINE)).matchAll(/treeitem "([^"]*)"/g)].map(([, name]) => name);
 	await app.open("Wells/Depths.ssl");
 	await app.sees("Checks 14", OUTLINE);
-	await goTo(app, 28, 9);
+	await app.goTo(28, 9);
 	await app.sees("AllDry The cursor is in here 12", OUTLINE);
 	await app.sees(/Wells\n.*›\n.*button "Checks"\n.*›\n.*button "AllDry"/, ".folio-hdr");
 	await app.click(".folio-sub-inner .crumb:last-child");
@@ -107,7 +98,7 @@ test("the breadcrumbs and the outline say where the cursor is and lead to a name
 	await app.until("by their names", async () => (await names())[0] === "Checks 14");
 	expect(await names()).toEqual(["Checks 14", "AllDry The cursor is in here 12", "aWells", "DepthOf 6", "sWell", "IsDry 8", "nBottom", "sWell"]);
 	await app.click("Outline options");
-	await app.click("Filter… Ctrl+F");
+	await app.click(await app.in("[role=menu]", "Filter…"));
 	await app.type("bott");
 	await app.until("one name is left, with what it is in", async () => (await names()).join() === "IsDry 8,nBottom");
 	await app.click("nBottom");

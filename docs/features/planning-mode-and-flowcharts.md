@@ -222,6 +222,9 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-28` | Bar of a selection | Over a stage's name | It keeps clear of the chosen steps and of the name of their stage (`REQ-06`). |
 | `2026-12-28` | Query on a chart | Refused, no reason | A `.sql` file is refused with the reason: only a `.ds` file is a data source (`REQ-08`). |
 | `2026-12-28` | Day a test passed | The day in UTC | It has the day of this computer (`REQ-10`). |
+| `2026-12-28` | Mermaid read in | Refused | Steps may stand on the first line, and front matter above the chart (`REQ-11`). |
+| `2026-12-28` | Arrow at a subgraph | One more step | It is at the only step the subgraph begins or ends with; else its line is named (`REQ-11`). |
+| `2026-12-28` | Key in a new chart | Lost | Arrow keys pressed while a chart is still being laid out are taken once it is (`REQ-07`). |
 
 ## 6. Verification & Traceability
 

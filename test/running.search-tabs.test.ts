@@ -12,12 +12,8 @@ const shows = (app: RunningApp, wanted: string) => {
 	let now = "";
 	return app.until(() => `the tabs are ${wanted}. They are ${now}`, async () => (now = await tabs(app)) === wanted);
 };
-/** The number `look` gives a tab, or a row of the Explorer: a name may be on both. */
-const numbered = async (app: RunningApp, role: "tab" | "treeitem", name: string) => {
-	let at: string | undefined;
-	await app.until(`a ${role} ${name}`, async () => Boolean((at = (await app.look(role === "tab" ? "main" : "[data-panel=explorer]")).match(new RegExp(`\\[(\\d+)\\] ${role} "${name.replaceAll(".", "\\.")}`))?.[1])));
-	return at!;
-};
+/** The tabs of the first group: a file of the Explorer has the same name. */
+const TABS = "[role=tablist]";
 
 test("a file split to two sides is one text, closing one side asks nothing, and closing the last asks what becomes of it", inApp({
 	files: { "src/Wells/Depths.ssl": "/* Wells;\r\n", "src/Reports/Depths.ssl": "/* Reports;\r\n" },
@@ -46,7 +42,8 @@ test("a file split to two sides is one text, closing one side asks nothing, and 
 	await app.keys("mod+shift+t");
 	await app.sees("2 | /* Reports;");
 	await app.type("/* Not this;");
-	await app.keys("mod+w");
+	await app.click("Close Depths.ssl (unsaved changes)");
+	await app.sees("Depths.ssl has unsaved changes.");
 	await app.click("Discard changes");
 	await shows(app, "");
 	await app.keys("mod+shift+t");
@@ -57,29 +54,34 @@ test("a file split to two sides is one text, closing one side asks nothing, and 
 const FIVE = Object.fromEntries(["one", "two", "three", "four", "v1.2 five"].map((name) => [`${name}.ssl`, `/* ${name};\n`]));
 
 test("a file opened for a look gives its tab to the next, one that is kept or written in stays, and closing the others leaves the pinned", inApp({ files: FIVE }, async (app) => {
-	const row = (name: string) => numbered(app, "treeitem", name);
+	const row = (name: string) => app.in("[data-panel=explorer]", name);
 	await app.click(await row("one.ssl"));
 	await shows(app, "one.ssl, opened for a look (selected)");
 	expect(await app.keyboard()).toBe('treeitem "one.ssl"');
 	await app.click(await row("two.ssl"));
 	await shows(app, "two.ssl, opened for a look (selected)");
 	await app.click(await row("two.ssl"), DOUBLE);
+	await shows(app, "two.ssl (selected)");
 	await app.click(await row("three.ssl"));
+	await shows(app, "two.ssl, three.ssl, opened for a look (selected)");
 	await app.click(await row("four.ssl"));
 	await shows(app, "two.ssl, four.ssl, opened for a look (selected)");
 	await app.click(".monaco-editor .view-lines");
 	await app.type("/* More;");
-	await app.click(await row("v1.2 five.ssl"), DOUBLE);
-	await app.click(await row("one.ssl"), DOUBLE);
-	await shows(app, "two.ssl, four.ssl, unsaved changes, v1.2 five.ssl, one.ssl (selected)");
+	let kept = "two.ssl, four.ssl, unsaved changes";
+	for (const name of ["v1.2 five.ssl", "one.ssl"]) {
+		// The first click of the two gives the file a row under Open Editors: the second one still meets the same file.
+		await app.click(await row(name), DOUBLE);
+		await shows(app, `${(kept += `, ${name}`)} (selected)`);
+	}
 	// Ctrl+Tab goes to the one before, not to the neighbour.
-	await app.click(await numbered(app, "tab", "two.ssl"));
+	await app.click(await app.in(TABS, "two.ssl"));
 	await app.keys("ctrl+tab");
 	await shows(app, "two.ssl, four.ssl, unsaved changes, v1.2 five.ssl, one.ssl (selected)");
-	await app.click(await numbered(app, "tab", "v1.2 five.ssl"), RIGHT);
+	await app.click(await app.in(TABS, "v1.2 five.ssl"), RIGHT);
 	await app.click("Pin");
 	await shows(app, "v1.2 five.ssl, pinned, two.ssl, four.ssl, unsaved changes, one.ssl (selected)");
-	await app.click(await numbered(app, "tab", "one.ssl"), RIGHT);
+	await app.click(await app.in(TABS, "one.ssl"), RIGHT);
 	await app.click("Close tabs");
 	await app.click("Close others");
 	await app.sees("four.ssl has unsaved changes.");
@@ -96,27 +98,18 @@ test("a file opened for a look gives its tab to the next, one that is kept or wr
 	await shows(app, "v1.2 five.ssl, pinned (selected), one.ssl");
 }));
 
-/**
- * `again` gives the app another address, and a browser keeps what a window remembers by address: its tabs and its layout
- * were gone. With this it comes back where it was, as the app's own window does.
- */
-const atOneAddress = (app: RunningApp) => {
-	const port = (app as unknown as { port: number }).port;
-	Object.defineProperty(app, "port", { get: () => port, set() {} });
-};
 
 test("the app comes back as it was closed: both groups with their tabs, the pinned, the text that was not saved and the place in it", inApp({
 	files: FIVE,
 	beside: { stations: { "Rain.ssl": "/* Rain;\r\n/* Snow;\r\n" } },
 }, async (app) => {
-	atOneAddress(app);
 	for (const name of ["two.ssl", "one.ssl", "Rain.ssl"]) await app.open(name);
 	await app.sees("2 | /* Snow;");
-	await app.keys("mod+end");
+	await app.toEnd();
 	await app.type("/* Wind;");
-	await app.click(await numbered(app, "tab", "one.ssl"), RIGHT);
+	await app.click(await app.in(TABS, "one.ssl"), RIGHT);
 	await app.click("Pin");
-	await app.click(await numbered(app, "tab", "Rain.ssl"));
+	await app.click(await app.in(TABS, "Rain.ssl"));
 	await app.keys("mod+\\");
 	await app.open("four.ssl");
 	await app.sees("1 | /* four;");
@@ -125,7 +118,7 @@ test("the app comes back as it was closed: both groups with their tabs, the pinn
 	await app.again();
 	await shows(app, before);
 	expect(app.disk("../stations/Rain.ssl")).toBe("/* Rain;\r\n/* Snow;\r\n");
-	await app.click(await numbered(app, "tab", "Rain.ssl"));
+	await app.click(await app.in(TABS, "Rain.ssl"));
 	await app.type(" and frost;");
 	await app.sees("3 | /* Wind; and frost;");
 	await app.keys("mod+s");

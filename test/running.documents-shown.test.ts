@@ -20,7 +20,7 @@ const inSight = (app: RunningApp) =>
 		return { lines: seen.length, empty: Math.max(...ends.flatMap((at, n) => (n % 2 ? [at - ends[n - 1]] : []))) };
 	})()`);
 
-const LONG = lf("# The river", "", ...Array.from({ length: 80 }, (_, n) => `Gauge ${n} is read at noon by whoever has the round that day${n % 7 ? ", who writes the figure down and goes on along the river to the next one, whatever the weather" : ""}.\n`), "Home.");
+const LONG = lf("# The river", "", ...Array.from({ length: 120 }, (_, n) => `Gauge ${n} is read at noon by whoever has the round that day${n % 7 ? ", who writes the figure down and goes on along the river to the next one, whatever the weather" : ""}.\n`), "Home.");
 
 test("back from the source a long document has its text all over the page, wherever it was scrolled to", inApp({ files: { "docs/river.md": LONG } }, async (app) => {
 	await app.open("river.md");

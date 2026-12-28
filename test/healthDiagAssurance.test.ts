@@ -127,6 +127,7 @@ import type { Diagnostic } from "../src/view/lsp/session";
 import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
 import { removeFolder } from "./removeFolder";
+import { growth, LINEAR } from "./growth";
 
 const REPO_ROOT = join(import.meta.dir, "..");
 const readRepo = (rel: string) => readFileSync(join(REPO_ROOT, rel), "utf8").replace(/\r\n/g, "\n");
@@ -1648,12 +1649,10 @@ describe("Cycle 3 Adversarial Hardening — Secret Redaction, .git Confinement, 
 	});
 
 	test("[C3P2-D1] [C3P2-D2] [C3P2-D5] Linear-time PEM scrubber, multi-line PEM in splitLogLines/drainStderr, JSON/quoted-Bearer/escaped-quote redaction, and surrogate/boundary window safety [CTR-13] [REQ-07] [REQ-12] [REQ-13] [REQ-14] [REQ-15] [KNOB-12] [CTR-06] [ERR-09]", async () => {
-		// C3P2-D1a: 10,000 repeated BEGIN PRIVATE KEY markers without END must run in linear time (< 100ms, was 1,464ms O(N^2))
-		const pemFlood = ["-----BEGIN ", "PRIVATE KEY-----"].join("").repeat(10_000);
-		const t0 = Date.now();
-		const scrubbedFlood = redactSecrets(pemFlood);
-		expect(Date.now() - t0).toBeLessThan(150);
-		expect(scrubbedFlood).toBe("[REDACTED PRIVATE KEY]");
+		// C3P2-D1a: 10,000 repeated BEGIN PRIVATE KEY markers without END must run in linear time (was 1,464ms O(N^2))
+		const pemFlood = (n: number) => ["-----BEGIN ", "PRIVATE KEY-----"].join("").repeat(n);
+		expect(growth((n) => pemFlood(n * 6), (text) => redactSecrets(text), 6)).toBeLessThan(LINEAR);
+		expect(redactSecrets(pemFlood(10_000))).toBe("[REDACTED PRIVATE KEY]");
 
 		// C3P2-D1b: multi-line PEM block passed to splitLogLines scrubs the entire key body before splitting
 		const multiLinePem = [
@@ -1797,24 +1796,19 @@ describe("Cycle 3 Adversarial Hardening — Secret Redaction, .git Confinement, 
 	});
 
 	test("[C3P3-D1] [C3P3-D2] [C3P3-D3] True O(N) PEM helpers, >8 KiB drainStderr PEM suppression (incl. BEGIN..END..BEGIN), and trailing-backslash JSON secret redaction [CTR-13] [REQ-13] [REQ-15] [KNOB-12] [CTR-06] [ERR-09]", async () => {
-		// C3P3-D1: strictly linear time (< 50ms) across all adversarial PEM shapes
-		const altUnclosed = `${["-----BEGIN ", "PRIVATE KEY-----"].join("")}\n!x\n`.repeat(10_000);
-		const altWithDiffEnd = `${altUnclosed}${["-----END ", "RSA PRIVATE KEY-----"].join("")}`;
-		const beginFlood = `${"-----BEGIN ".repeat(16_000)}PRIVATE KEY`;
-		const endFlood = `${"-----END ".repeat(16_000)}PRIVATE KEY`;
+		// C3P3-D1: strictly linear time across all adversarial PEM shapes
+		const altUnclosed = (n: number) => `${["-----BEGIN ", "PRIVATE KEY-----"].join("")}\n!x\n`.repeat(n * 6);
+		const altWithDiffEnd = (n: number) => `${altUnclosed(n)}${["-----END ", "RSA PRIVATE KEY-----"].join("")}`;
+		const beginFlood = (n: number) => `${"-----BEGIN ".repeat(n * 10)}PRIVATE KEY`;
+		const endFlood = (n: number) => `${"-----END ".repeat(n * 10)}PRIVATE KEY`;
 
-		for (const [label, fn] of [
-			["scrubPemPrivateKeys altUnclosed", () => scrubPemPrivateKeys(altUnclosed)],
-			["scrubPemPrivateKeys altWithDiffEnd", () => scrubPemPrivateKeys(altWithDiffEnd)],
-			["scrubPemPrivateKeys beginFlood", () => scrubPemPrivateKeys(beginFlood)],
-			["isPemPrivateKeyBegin beginFlood", () => isPemPrivateKeyBegin(beginFlood)],
-			["isPemPrivateKeyEnd endFlood", () => isPemPrivateKeyEnd(endFlood)],
-		] as const) {
-			const start = Date.now();
-			fn();
-			// Quadratic O(N^2) backtracking on 10k-16k repeats takes many seconds; 500ms catches regressions without flaking on loaded macOS CI runners.
-			expect(Date.now() - start, `${label} must stay O(N)`).toBeLessThan(500);
-		}
+		for (const [label, textOf, call] of [
+			["scrubPemPrivateKeys altUnclosed", altUnclosed, scrubPemPrivateKeys],
+			["scrubPemPrivateKeys altWithDiffEnd", altWithDiffEnd, scrubPemPrivateKeys],
+			["scrubPemPrivateKeys beginFlood", beginFlood, scrubPemPrivateKeys],
+			["isPemPrivateKeyBegin beginFlood", beginFlood, isPemPrivateKeyBegin],
+			["isPemPrivateKeyEnd endFlood", endFlood, isPemPrivateKeyEnd],
+		] as const) expect(growth(textOf, (text) => call(text), 6), `${label} must stay O(N)`).toBeLessThan(LINEAR);
 
 		// C3P3-D2a: >12 KiB PEM block in a single stderr chunk must never leak body lines via onLine or tail()
 		const enc = new TextEncoder();
@@ -1989,27 +1983,23 @@ describe("Cycle 3 Adversarial Hardening — Secret Redaction, .git Confinement, 
 			expect(split.join("\n")).not.toContain("MIIEsecret2");
 		}
 
-		// C3P4-D2: strictly O(N) (< 25ms) on stream floods, PEM_META_LINE_RE spacing, single-line unclosed chains, and URL slash tails
-		const beginFlood32k = `${"-----BEGIN ".repeat(32_000)}PRIVATE KEY`;
-		const endFlood16k = `${"-----END ".repeat(16_000)}PRIVATE KEY`;
-		const metaSpaceBomb = `${beginGeneric}\nA:${" ".repeat(40_000)}x!`;
-		const inlineBeginChain = `${beginGeneric}MIIE`.repeat(5_000);
-		const slashBombUrl = `https://agent.example.com/${"/".repeat(40_000)}`;
-		const longJsonUnclosed = `{"password":"${"a".repeat(50_000)}\\\nnext`;
+		// C3P4-D2: strictly O(N) on stream floods, PEM_META_LINE_RE spacing, single-line unclosed chains, and URL slash tails
+		const beginFlood = (n: number) => `${"-----BEGIN ".repeat(n * 20)}PRIVATE KEY`;
+		const endFlood = (n: number) => `${"-----END ".repeat(n * 10)}PRIVATE KEY`;
+		const metaSpaceBomb = (n: number) => `${beginGeneric}\nA:${" ".repeat(n * 25)}x!`;
+		const inlineBeginChain = (n: number) => `${beginGeneric}MIIE`.repeat(n * 3);
+		const slashBombUrl = (n: number) => `https://agent.example.com/${"/".repeat(n * 25)}`;
+		const longJsonUnclosed = (n: number) => `{"password":"${"a".repeat(n * 30)}\\\nnext`;
 
-		for (const [label, fn] of [
-			["filterStreamedPemLine beginFlood32k", () => filterStreamedPemLine(beginFlood32k, false)],
-			["filterStreamedPemLine endFlood16k", () => filterStreamedPemLine(endFlood16k, false)],
-			["scrubPemPrivateKeys metaSpaceBomb", () => scrubPemPrivateKeys(metaSpaceBomb)],
-			["scrubPemPrivateKeys inlineBeginChain", () => scrubPemPrivateKeys(inlineBeginChain)],
-			["validateAgentServerUrl slashBombUrl", () => validateAgentServerUrl(slashBombUrl, false)],
-			["redactSecrets longJsonUnclosed", () => redactSecrets(longJsonUnclosed)],
-		] as const) {
-			const start = Date.now();
-			fn();
-			expect(Date.now() - start, `${label} must stay strictly O(N)`).toBeLessThan(25);
-		}
-		expect(validateAgentServerUrl(slashBombUrl, false)).toBe("https://agent.example.com");
+		for (const [label, textOf, call] of [
+			["filterStreamedPemLine beginFlood", beginFlood, (text: string) => filterStreamedPemLine(text, false)],
+			["filterStreamedPemLine endFlood", endFlood, (text: string) => filterStreamedPemLine(text, false)],
+			["scrubPemPrivateKeys metaSpaceBomb", metaSpaceBomb, scrubPemPrivateKeys],
+			["scrubPemPrivateKeys inlineBeginChain", inlineBeginChain, scrubPemPrivateKeys],
+			["validateAgentServerUrl slashBombUrl", slashBombUrl, (text: string) => validateAgentServerUrl(text, false)],
+			["redactSecrets longJsonUnclosed", longJsonUnclosed, redactSecrets],
+		] as const) expect(growth(textOf, (text) => call(text), 6), `${label} must stay strictly O(N)`).toBeLessThan(LINEAR);
+		expect(validateAgentServerUrl(slashBombUrl(1600), false)).toBe("https://agent.example.com");
 
 		// C3P4-D3: >8 KiB PEM lines followed by \n or >8 KiB whitespace inside PEM never prematurely clear inPemBlock
 		const enc = new TextEncoder();
@@ -2293,11 +2283,10 @@ describe("Cycle 3 Adversarial Hardening — Secret Redaction, .git Confinement, 
 			expect(split.join("\n"), `${label} splitLogLines`).not.toContain(secretNeedle);
 			expect(split.at(-1), `${label} splitLogLines visible`).toBe("visible-after");
 		}
-		// 40k-space meta header glued to BEGIN remains strictly O(N) (< 25ms)
-		const metaGluedBomb = `${beginGeneric}\nA:${" ".repeat(40_000)}${beginRsa}\nMIIEbomb\n${endRsa}`;
-		const t0 = Date.now();
-		const bombOut = scrubPemPrivateKeys(metaGluedBomb);
-		expect(Date.now() - t0).toBeLessThan(25);
+		// 40k-space meta header glued to BEGIN remains strictly O(N)
+		const metaGluedBomb = (n: number) => `${beginGeneric}\nA:${" ".repeat(n * 25)}${beginRsa}\nMIIEbomb\n${endRsa}`;
+		expect(growth(metaGluedBomb, (text) => scrubPemPrivateKeys(text), 6)).toBeLessThan(LINEAR);
+		const bombOut = scrubPemPrivateKeys(metaGluedBomb(1600));
 		expect(bombOut).not.toContain("MIIEbomb");
 
 		// C3P5-D4: shrink-exposing secrets straddling BOTH 16_384 AND 17_408 (REDACT_WINDOW_CHARS + guard)
@@ -2665,11 +2654,10 @@ describe("Cycle 3 Adversarial Hardening — Secret Redaction, .git Confinement, 
 		expect(scrubbedBodyErr).not.toContain("SecretBodyLine");
 		expect(scrubbedBodyErr).toContain("Error: connection refused");
 
-		// 5. O(N) timing check on 10,000 blank lines after unclosed BEGIN
-		const blankBomb = `${beginRsa}\n${"\n".repeat(10_000)}!x\n`;
-		const t0 = Date.now();
-		const bombOut = scrubPemPrivateKeys(blankBomb);
-		expect(Date.now() - t0).toBeLessThan(25);
+		// 5. O(N) check on 10,000 blank lines after unclosed BEGIN
+		const blankBomb = (n: number) => `${beginRsa}\n${"\n".repeat(n * 6)}!x\n`;
+		expect(growth(blankBomb, (text) => scrubPemPrivateKeys(text), 6)).toBeLessThan(LINEAR);
+		const bombOut = scrubPemPrivateKeys(blankBomb(1600));
 		expect(bombOut).toContain("!x");
 
 		// 6. Live 4-crash LspProcess with complete closed RFC-1421 RSA key on stderr
@@ -2791,10 +2779,9 @@ describe("Cycle 3 Adversarial Hardening — Secret Redaction, .git Confinement, 
 		}
 
 		// C3P7-D1 O(N) guard on 40k spaces & 10k blanks
-		const spaceMetaBomb = `${beginRsa}\nComment:${" ".repeat(40_000)}prod_v1.0\n${"\n".repeat(10_000)}MIIEbomb==`;
-		const t0 = Date.now();
-		const bombOut = scrubPemPrivateKeys(spaceMetaBomb);
-		expect(Date.now() - t0).toBeLessThan(25);
+		const spaceMetaBomb = (n: number) => `${beginRsa}\nComment:${" ".repeat(n * 25)}prod_v1.0\n${"\n".repeat(n * 6)}MIIEbomb==`;
+		expect(growth(spaceMetaBomb, (text) => scrubPemPrivateKeys(text), 6)).toBeLessThan(LINEAR);
+		const bombOut = scrubPemPrivateKeys(spaceMetaBomb(1600));
 		expect(bombOut).not.toContain("MIIEbomb");
 
 		// C3P7-D2: unclosed RFC-1421 PEM followed by blank line + Base64 glued to closed, single-line closed, & unclosed BEGIN
@@ -2928,11 +2915,10 @@ describe("Cycle 3 Adversarial Hardening — Secret Redaction, .git Confinement, 
 			expect(split.join("\n"), `${c.label} unclosed split`).not.toContain(c.secret);
 		}
 
-		// C3P8-D1 O(N) timing check on DEK-Info: + 40,000 spaces
-		const t0 = Date.now();
-		const hugeEmptyHeader = `${beginRsa}\nDEK-Info:${" ".repeat(40_000)}\n\nMIIEowIBAAKCAQEABomb==`;
-		const hugeOut = scrubPemPrivateKeys(hugeEmptyHeader);
-		expect(Date.now() - t0).toBeLessThan(25);
+		// C3P8-D1 O(N) check on DEK-Info: + 40,000 spaces
+		const hugeEmptyHeader = (n: number) => `${beginRsa}\nDEK-Info:${" ".repeat(n * 25)}\n\nMIIEowIBAAKCAQEABomb==`;
+		expect(growth(hugeEmptyHeader, (text) => scrubPemPrivateKeys(text), 6)).toBeLessThan(LINEAR);
+		const hugeOut = scrubPemPrivateKeys(hugeEmptyHeader(1600));
 		expect(hugeOut).not.toContain("MIIEowIBAAKCAQEABomb");
 
 		// C3P8-D2a: indented unclosed PEM (no meta headers) transitions directly to body so post-blank logs are never swallowed

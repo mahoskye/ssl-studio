@@ -40,7 +40,24 @@ describe("front matter", () => {
 		expect(summaryOf("# Title\n\nThe **first** sentence. The second.\n\nMore.")).toBe("The first sentence.");
 		expect(summaryOf("# Title\n\n- a list\n\n| a | b |\n\nThen [a link](x.md) here")).toBe("Then a link here");
 		expect(summaryOf("# Only a title")).toBe("");
-		expect(summaryOf(`x\n\n${"word ".repeat(60)}`).length).toBeLessThanOrEqual(140);
+		// Its sentence ends where a word follows on the mark, whichever of the three it is, and not at a point inside a number or a name.
+		for (const said of ["The level fell by 4.5 m in a week.", "See Depth.ssl for it.", "Is the gauge read at night?", "Read it at night!", "No mark at its end"]) {
+			for (const more of [" It is not. Nor is the rain.", "\nIt is not.", ""]) if (more === "" || /[.!?]$/.test(said)) expect(summaryOf(`# Levels\n\n${said}${more}\n\nMore.`)).toBe(said);
+		}
+		// Whatever is no paragraph is passed over, each kind of it.
+		for (const block of ["# Levels", "###### Levels", "```\nlevel\n```", "~~~\nlevel\n~~~", "| Well | Level |\n|---|---|\n| 7 | 4 |", "<!-- What is asked -->", "- a well", "* a well", "+ a well", "1. a well", "12. a well", "> a well", "---"]) {
+			expect(summaryOf(`# Wells\n\n${block}\n\nThe gauge is read. More.`), block).toBe("The gauge is read.");
+		}
+		// What somebody wrote as the summary is given as it is written, however long.
+		const written = `Every well by the river, ${"and its gauge, ".repeat(20)}and the rain.`;
+		expect(summaryOf(`---\nsummary: ${written}\n---\nText.`)).toBe(written);
+		// One line of 140 letters is whole. A longer one ends after a word, or in the middle of one that is longer than a line.
+		expect(summaryOf(`# Levels\n\n${"a".repeat(139)}. More.`)).toBe(`${"a".repeat(139)}.`);
+		expect(summaryOf(`${"a".repeat(140)}. More.`)).toBe(`${"a".repeat(139)}…`);
+		expect(summaryOf(`# Rain\n\n${"rain ".repeat(60)}\n\nMore.`)).toBe(`${"rain ".repeat(28).trim()}…`);
+		expect(summaryOf(`a${" rain".repeat(60)}`)).toBe(`a${" rain".repeat(27)}…`);
+		// A sign of two halves is not cut in two.
+		expect(summaryOf(`${"a".repeat(138)}🌧${"a".repeat(9)}`)).toBe(`${"a".repeat(138)}…`);
 	});
 
 	test("frontMatterInnerSpan and formatFrontMatterInnerReplacement edit only inside fences while preserving EOL and body", () => {

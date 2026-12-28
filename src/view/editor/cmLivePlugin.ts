@@ -20,7 +20,7 @@ import { closedHtmlCommentSpans, commentBlockHideLines, isStandaloneHtmlComment 
 import { lineSegments, parseCalloutHeader, parseImageExpression, type ParsedImageSpec } from "../../shared/markdownEdit";
 import { isFenceClose as isMdFenceClose, matchFenceOpen, type FenceOpener } from "../../shared/markdownFences";
 import { parseMarkdownTable, parseTableRaw } from "../../shared/markdownTables";
-import { findInlineMathSpans, HIGHLIGHT } from "../../shared/markdownText";
+import { findInlineMathSpans, HIGHLIGHT, isSentence } from "../../shared/markdownText";
 import { docByName, namedLink } from "../../shared/namedLinks";
 import { dirName, isInside, relativeTo, resolvePath } from "../../shared/paths";
 import { isLikelyHexColorTag } from "../../shared/tags";
@@ -40,7 +40,6 @@ import {
 	deduplicatedHeadingAnchorsByLine,
 	headingWikiLinkForDoc,
 	hydrateMathInElement,
-	isSentence,
 	renderKatexHtml,
 	renderKatexSync,
 } from "./markdownHtml";
@@ -2487,10 +2486,17 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 
 			// ==highlight==
 			if (text.includes("==")) {
-				for (const m of text.matchAll(HIGHLIGHT)) {
+				// No sign of it stands in code or in an address. Between its two signs may stand either, and a whole link.
+				let words = text;
+				for (const [a, b] of inlineSkipRanges) {
+					const [from, to] = [Math.max(a - line.from, 0), Math.min(b - line.from, text.length)];
+					if (from < to) words = words.slice(0, from) + "\uE000".repeat(to - from) + words.slice(to);
+				}
+				for (const m of words.matchAll(HIGHLIGHT)) {
 					const mFrom = line.from + m.index;
 					const mTo = mFrom + m[0].length;
-					if (isSkipped(mFrom, mTo)) continue;
+					// One that begins in the words of a link and ends behind it is none.
+					if (linkRanges.some(([a, b]) => (a < mFrom && mFrom < b) !== (a < mTo && mTo < b))) continue;
 					const revealed = asWritten(mFrom, mTo);
 					decos.push(Decoration.mark({ class: "cm-md-highlight" }).range(mFrom + 2, mTo - 2));
 					hideOrDim(mFrom, mFrom + 2, revealed);

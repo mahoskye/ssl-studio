@@ -165,6 +165,7 @@ Append-only log of changes from the initial design.
 | `2026-12-28` | Windows line ends | Unsaved for good | Text that is taken back is clean, and a skill is saved with its own line ends (`REQ-17`). |
 | `2026-12-28` | Gone file, Revert | Save was off | Save stays on and puts the file back, as the notice says (`REQ-17`). |
 | `2026-12-28` | Back to the default | Stayed in the file | Taken out of one's own file; in a project's it stands until it is reset (`REQ-01`). |
+| `2026-12-28` | Open text, no file | “No … found yet” | An empty list says nothing under an open text of its kind (`REQ-17`). |
 
 ---
 

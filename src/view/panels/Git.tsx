@@ -21,7 +21,7 @@ import { docAuditData } from "../docAudit";
 import { languageFor } from "../editor/languages";
 import { openComparison } from "../editor/Review";
 import { FileMark } from "../FileMark";
-import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, gitWorkspaceIdentity, isOwnRepository, openConflict, refreshGit, remoteStepOf, repoForPath, savedForCommit, showChange, showSide, stage, takeEverywhere, takeSide, unstage } from "../git";
+import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, isOwnRepository, openConflict, projectLeft, refreshGit, remoteStepOf, repoForPath, savedForCommit, showChange, showSide, stage, takeEverywhere, takeSide, unstage } from "../git";
 import { recall, remember } from "../graph/canvas";
 import { CommitLanes, LanesBelow, lanesWidth } from "./CommitLanes";
 import { commitLanes } from "../../shared/commitLanes";
@@ -225,15 +225,15 @@ const endAmend = (repoRoot: string) =>
 
 /** The last commit, when it may still be changed; says why and gives null when not. */
 async function lastCommitFor(repoRoot: string, step: "amend" | "undo") {
-	const wsId = gitWorkspaceIdentity();
+	const isStale = projectLeft();
 	try {
 		const last = await backend.gitLastCommit(repoRoot);
-		if (!wsId || gitWorkspaceIdentity() !== wsId) return null;
+		if (isStale()) return null;
 		const problem = lastCommitProblem(last, step);
 		if (!problem) return last;
 		notify(`${problem}.`);
 	} catch (e: any) {
-		if (wsId && gitWorkspaceIdentity() === wsId) notify(`Git could not be asked about the last commit: ${e?.message ?? e}`, "error");
+		if (!isStale()) notify(`Git could not be asked about the last commit: ${e?.message ?? e}`, "error");
 	}
 	return null;
 }
@@ -292,16 +292,16 @@ function cancelAmend(repoRoot: string) {
 export async function undoLastCommit(repoRoot: string): Promise<void> {
 	const last = await lastCommitFor(repoRoot, "undo");
 	if (!last) return;
-	const wsId = gitWorkspaceIdentity();
+	const isStale = projectLeft();
 	try {
 		const message = await backend.gitUndoCommit(last.sha, repoRoot);
-		if (gitWorkspaceIdentity() !== wsId) return;
+		if (isStale()) return;
 		cancelAmend(repoRoot);
 		setMessageForRepo(repoRoot, (cur) => (cur.trim() ? cur : message));
 		mention(`Undid “${message.split("\n")[0]}”. Its changes are staged again.`);
 		typeMessageFor(repoRoot);
 	} catch (e: any) {
-		if (gitWorkspaceIdentity() !== wsId) return;
+		if (isStale()) return;
 		notify(`The last commit is as it was. ${e?.message ?? e}`, "error");
 	}
 	await refreshGit();
@@ -1100,9 +1100,8 @@ export function GitPanel() {
 			notify("Cannot initialize a Git repository in a read-only workspace folder.", "error");
 			return;
 		}
-		const wsId = gitWorkspaceIdentity();
 		const startEpoch = gitPanelResetEpoch;
-		const isStale = () => gitPanelResetEpoch !== startEpoch || !wsId || gitWorkspaceIdentity() !== wsId;
+		const isStale = projectLeft();
 		setInitializing(true);
 		if (rk) setInitializingRepos((prev) => new Set(prev).add(rk));
 		try {
@@ -1149,7 +1148,7 @@ export function GitPanel() {
 	};
 	/** Several chosen: what goes for all of them. A change is shown, and a file opened, one at a time. */
 	const menuForSeveral = async (files: GitFile[], isStaged: boolean, readOnly: boolean, repoRoot: string | undefined, at: Point) => {
-		const startId = gitWorkspaceIdentity();
+		const isStale = projectLeft();
 		const COPY_PATHS = "Copy paths";
 		const stashable = !isStaged && !readOnly && files.every((f) => f.unstaged !== "conflict" && !isOwnRepository(f));
 		const entries: RowMenuEntry[] = [
@@ -1159,7 +1158,7 @@ export function GitPanel() {
 			COPY_PATHS,
 		];
 		const action = await chooseFromMenu(`Actions for ${files.length} files`, entries[0] === "separator" ? [COPY_PATHS] : entries, at);
-		if (!action || !startId || gitWorkspaceIdentity() !== startId) return;
+		if (!action || isStale()) return;
 		if (action === STAGE) await stageAllFiles(files);
 		else if (action === UNSTAGE) await unstage(files, repoRoot);
 		else if (action === STASH) await runGitStashFiles(files.map((f) => f.path), repoRoot);
@@ -1167,7 +1166,7 @@ export function GitPanel() {
 		else if (action === COPY_PATHS) await (await import("../commands")).copyText(files.map((f) => f.path).join("\n"), `Copied ${files.length} paths.`);
 	};
 	const menu = async (file: GitFile, isStaged: boolean, at: Point) => {
-		const startId = gitWorkspaceIdentity();
+		const isStale = projectLeft();
 		const inWorkspace = Boolean(state.workspace && isInsideWorkspace(file.path));
 		const entries = !isStaged && isOwnRepository(file) ? ownRepositoryMenu(inWorkspace) : rowMenuEntries(file, isStaged, inWorkspace);
 		const fileRepo = repoForPath(file.path);
@@ -1175,7 +1174,7 @@ export function GitPanel() {
 		const hostFiltered = canTrashInHost() ? entries : filterBrowserTrashMenu(entries);
 		const finalEntries = isRo ? filterReadOnlyGitMenu(hostFiltered) : hostFiltered;
 		const action = await chooseFromMenu(`Actions for ${baseName(file.path)}`, finalEntries, at);
-		if (!action || !startId || gitWorkspaceIdentity() !== startId) return;
+		if (!action || isStale()) return;
 		if (action === SHOW) await showChange(file, isStaged);
 		else await act(action, file, fileRepo?.root);
 	};
@@ -1220,16 +1219,15 @@ export function GitPanel() {
 		return (await import("../agent/editorTools")).agentDoneWith(files.map((file) => file.path));
 	};
 	const make = async () => {
-		const asked = gitWorkspaceIdentity();
+		const isStale = projectLeft();
 		// The words as they are now: what is typed while something is asked, or staged, is not of this commit.
 		const submitted = message();
 		if (currentStatus() && !repoReadOnly() && message().trim() && !(await savedForCommit(currentRepoRoot() || undefined))) return;
 		if (message().trim() && !(await agentIsDone(currentStatus()))) return;
 		if (!(await mayCommit(problem(), message(), currentStatus(), stageAll))) return;
 		// Staged for this commit just now, or asked about: what stands in its way by now is said.
-		if (gitWorkspaceIdentity() !== asked) return;
+		if (isStale()) return;
 		if (problem()) return notify(`${problem()}.`);
-		const wsId = gitWorkspaceIdentity();
 		const startEpoch = gitPanelResetEpoch;
 		const repoRoot = currentRepoRoot() || undefined;
 		const amend = amendOf(currentRepoRoot())?.sha;
@@ -1241,7 +1239,7 @@ export function GitPanel() {
 			if (gitPanelResetEpoch === startEpoch) setBusy(false);
 		}
 		if (made && amend && gitPanelResetEpoch === startEpoch) endAmend(repoRoot ?? "");
-		if (made && gitPanelResetEpoch === startEpoch && gitWorkspaceIdentity() === wsId && message() === submitted) setMessage("");
+		if (made && !isStale() && message() === submitted) setMessage("");
 	};
 	const stageAll = () => stageAllFiles(changes());
 	const draftMessage = () => {
@@ -1262,7 +1260,7 @@ export function GitPanel() {
 	};
 	/** Stages what is meant by "all": what git cannot take, or should not unasked, is left out and said. False where git took none. */
 	const stageAllFiles = async (all: readonly GitFile[]): Promise<boolean> => {
-		const startId = gitWorkspaceIdentity();
+		const isStale = projectLeft();
 		// A folder with a repository of its own is not one of the files. Given to git in the one command with them,
 		// one that has no commit yet made git refuse the lot ("does not have a commit checked out"): nothing was
 		// staged. One that has a commit was put into the commit as a pointer to it, unasked.
@@ -1271,7 +1269,7 @@ export function GitPanel() {
 		const open = all.filter((f) => f.unstaged === "conflict" && !f.settled);
 		const stageable = all.filter((f) => !own.includes(f) && !open.includes(f));
 		const taken = await stage(stageable);
-		if (!startId || gitWorkspaceIdentity() !== startId) return false;
+		if (isStale()) return false;
 		if (own.length) {
 			notify(
 				own.length === 1
@@ -1298,9 +1296,9 @@ export function GitPanel() {
 			: isRepoBusy(repo.root)
 				? "The commit is being made"
 				: boxProblem(repo.status, repo.root);
-		const wsId = gitWorkspaceIdentity();
+		const isStale = projectLeft();
 		const startEpoch = gitPanelResetEpoch;
-		if (!(await mayCommit(prob, submitted, repo.status, () => stageAllFiles(repo.status ? unstagedOf(repo.status) : []))) || gitPanelResetEpoch !== startEpoch || gitWorkspaceIdentity() !== wsId) return;
+		if (!(await mayCommit(prob, submitted, repo.status, () => stageAllFiles(repo.status ? unstagedOf(repo.status) : []))) || isStale()) return;
 		const amend = amendOf(repo.root)?.sha;
 		setBusyRepos((prev) => new Set(prev).add(rk));
 		let made = false;
@@ -1316,7 +1314,7 @@ export function GitPanel() {
 			}
 		}
 		if (made && amend && gitPanelResetEpoch === startEpoch) endAmend(repo.root);
-		if (made && gitPanelResetEpoch === startEpoch && gitWorkspaceIdentity() === wsId && messageForRepo(repo.root) === submitted) {
+		if (made && !isStale() && messageForRepo(repo.root) === submitted) {
 			setMessageForRepo(repo.root, "");
 		}
 	};
@@ -1348,7 +1346,7 @@ export function GitPanel() {
 		readOnly: boolean,
 		at: Point,
 	) => {
-		const startId = gitWorkspaceIdentity();
+		const isStale = projectLeft();
 		const discardable = folder.files.filter(isDiscardableFile);
 		const entries = folderRowMenuEntries({
 			staged: isStaged,
@@ -1358,7 +1356,7 @@ export function GitPanel() {
 		});
 		if (!entries.length) return;
 		const action = await chooseFromMenu(`Actions for ${folder.relDir}`, entries, at);
-		if (!action || !startId || gitWorkspaceIdentity() !== startId) return;
+		if (!action || isStale()) return;
 		if (action === STAGE) await stageFolderFiles(folder.files);
 		else if (action === UNSTAGE) await unstage(folder.files, repoRoot);
 		else if (action === DISCARD) await discardMany(folder.files, folder.relDir);
@@ -1377,9 +1375,9 @@ export function GitPanel() {
 		const resolved = resolveCommitFile(f);
 		if (!resolved) return;
 		const root = currentRepoRoot() || state.workspace?.root;
-		const wsId = gitWorkspaceIdentity();
+		const isStale = projectLeft();
 		const req = ++commitDiffReq;
-		const stale = () => req !== commitDiffReq || (currentRepoRoot() || state.workspace?.root) !== root || gitWorkspaceIdentity() !== wsId;
+		const stale = () => req !== commitDiffReq || (currentRepoRoot() || state.workspace?.root) !== root || isStale();
 		const outside = f.inWorkspace === false && !resolved.inWorkspace;
 		const repoPath = resolved.repoPath;
 		const targetPath = outside ? (root || resolved.gitTarget) : resolved.gitTarget;
@@ -1416,13 +1414,13 @@ export function GitPanel() {
 		void openFile(resolved.fullPath, { keep: true });
 	};
 	const commitFileMenu = async (commitItem: SeenCommit, f: CommitFileEntry, at: Point) => {
-		const startId = gitWorkspaceIdentity();
+		const isStale = projectLeft();
 		const VIEW_DIFF = "View commit diff";
 		const OPEN_CUR = "Open current file";
 		const resolved = resolveCommitFile(f);
 		const entries = resolved?.inWorkspace ? [VIEW_DIFF, OPEN_CUR] : [VIEW_DIFF];
 		const action = await chooseFromMenu(baseName(f.path), entries, at);
-		if (!action || !startId || gitWorkspaceIdentity() !== startId) return;
+		if (!action || isStale()) return;
 		if (action === VIEW_DIFF) await openCommitFileDiff(commitItem, f);
 		else if (action === OPEN_CUR) openCommitCurrentFile(f);
 	};
@@ -1473,7 +1471,7 @@ export function GitPanel() {
 	);
 	/** What can be done with a commit of the graph. Where the folder is read-only it can still be named, compared with and gone to (ADR 0117). */
 	const commitMenu = async (commitItem: GitGraphCommit, at: Point) => {
-		const startId = gitWorkspaceIdentity();
+		const isStale = projectLeft();
 		const root = currentRepoRoot() || undefined;
 		const place = { ref: commitItem.sha, name: commitItem.shortSha };
 		const ID = "Copy Commit ID";
@@ -1485,7 +1483,7 @@ export function GitPanel() {
 		const REVERT = "Revert Commit…";
 		const isLast = recentCommits()?.[0]?.sha === commitItem.sha;
 		const action = await chooseFromMenu(`${commitItem.shortSha} ${commitItem.subject}`, [...(isLast ? [] : [CHECKOUT]), ...(repoReadOnly() ? [] : [TAG, BRANCH, REVERT]), ...(isLast ? [] : [SINCE]), ID, MESSAGE], at);
-		if (!action || !startId || gitWorkspaceIdentity() !== startId) return;
+		if (!action || isStale()) return;
 		const { copyText, gitCheckoutAtForRepo, gitCreateBranchForRepo, gitCreateTagForRepo, gitFilesSinceCommand, gitRevertForRepo } = await import("../commands");
 		if (action === ID) await copyText(commitItem.sha, `Copied the ID of ${commitItem.shortSha}.`);
 		else if (action === MESSAGE) await copyText(await backend.gitCommitMessage(commitItem.sha, root).catch(() => commitItem.subject), `Copied the message of ${commitItem.shortSha}.`);

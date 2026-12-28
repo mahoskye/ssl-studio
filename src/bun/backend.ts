@@ -960,6 +960,10 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			if (!isStale()) host.emit("fileChanged", { path: changed });
 		}, () => {
 			if (!isStale()) host.emit("gitChanged", { outside: true });
+		}, (folder, why) => {
+			if (isStale()) return;
+			host.emit("output", { channel: "studio", level: "warn", text: `Not every change in ${folder} is told of by the system: ${why}${process.platform === "linux" ? ". How much one user may watch is set by fs.inotify.max_user_watches and fs.inotify.max_user_instances" : ""}.` });
+			host.emit("unwatched", { folders: nextWs.unwatched });
 		});
 
 		const snapshot = nextWs.toWorkspace();
@@ -1468,6 +1472,12 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			return all;
 		},
 		read: async (path) => need().read(path),
+		watchAgain: async () => {
+			const ws = need();
+			if (!ws.unwatched.length) return;
+			ws.watchAgain();
+			if (!ws.unwatched.length) host.emit("unwatched", { folders: [] });
+		},
 		sizes: async (paths) => {
 			const ws = need();
 			const out: Record<string, number> = {};

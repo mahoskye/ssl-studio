@@ -2,7 +2,7 @@
 // Synced 1:1 with the open document's Monaco ITextModel (ADR 0002: plain text stays the single
 // source of truth for saves, undo across views, Git, Search, Diagnostics, Agent, and Document Outline).
 import { appMade } from "./appMade";
-import { bringInto } from "./bringInto";
+import { bringInto, stillAt } from "./bringInto";
 import { doubleClickKeepsItsWord } from "./cmDoubleClick";
 import { clickBesideGoesToTheEnd } from "./cmLineEnds";
 import { boxState, byUndo, chosenAgain, fromOutside } from "./cmBoxState";
@@ -108,7 +108,7 @@ import {
 	type HoverTarget,
 	type ImageLightboxInfo,
 } from "./cmLivePlugin";
-import { applyMarkdownFormatToTextarea, focusLiveWidgetAt, guardRenderedLinks, inSight, intoSight, pressBecomes, tableRowAt, undoChangeOf, type MermaidLightboxInfo } from "./cmLiveShared";
+import { applyMarkdownFormatToTextarea, focusLiveWidgetAt, guardRenderedLinks, inSight, pressBecomes, tableRowAt, undoChangeOf, type MermaidLightboxInfo } from "./cmLiveShared";
 import { copyMermaidAsPng, mermaidFit, mermaidLivePreviewTheme, renderMermaidSvgForExport } from "./cmMermaid";
 import { cmMarkdown, cmMarkdownHighlight, cmStudioTheme } from "./cmTheme";
 import { buildFootnoteHoverPreview, buildHoverPreview, type HoverPreviewData } from "./hoverPreview";
@@ -125,6 +125,7 @@ import {
 	unregisterLiveEditor,
 	unregisterReadFinder,
 	type LiveEditorHandle,
+	type Place,
 } from "./liveBridge";
 import { colourCode } from "./markdownCode";
 import { headingWikiLinkForDoc, hydrateMathInElement } from "./markdownHtml";
@@ -132,9 +133,10 @@ import { extractOutgoingLinks } from "./markdownLinks";
 import { mdOutline, setMdOutline } from "./mdOutline";
 import { monaco } from "./monaco";
 import { placesByTab, whileShown } from "./places";
+import { scrollToText, topOfText, withInSight, type PageTop } from "./topOfPage";
 import { undoCursors } from "./undoCursors";
 
-type SavedLiveView = { anchor: number; head: number; scrollTop: number; goneTo: number; folds?: [number, number][] };
+type SavedLiveView = { anchor: number; head: number; top: PageTop; goneTo: number; folds?: [number, number][] };
 /** By the tab and by the file, two to a document. They outlive the tab. */
 const savedLiveViews = placesByTab<SavedLiveView>(160);
 
@@ -362,10 +364,9 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	let syncingFromModel = false;
 	let applyingHistory: "undo" | "redo" | null = null;
 	let refreshSeq = 0;
-	let lastTopLine = 1;
+	/** What was at the top of the page. Taken out of the window, as its place is written down, it does not say so any more. */
+	let lastTop: PageTop = { topLine: 1 };
 	let scrollSyncRaf = 0;
-	/** Where the page was scrolled to. Taken out of the window, as its place is written down, it says 0. */
-	let lastTop = 0;
 	let suppressSplitSyncUntil = 0;
 
 	const modeExtensions = (read: boolean): Extension => [
@@ -427,7 +428,10 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 	 * cursor is in it. Not every line can be brought to the top of the page, so the page does not tell it.
 	 */
 	let goneTo = 0;
-	const scrolled = () => (goneTo = 0);
+	const scrolled = () => {
+		goneTo = 0;
+		onTheWay?.stop();
+	};
 	/** The line of the front matter that was gone to in Live, where no cursor can be, as long as the cursor stays where it was. */
 	let atProperty: { line: number; head: number } | null = null;
 	let onTheWay: ReturnType<typeof bringInto> | undefined;
@@ -484,6 +488,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			});
 		}
 		goneTo = ln;
+		onTheWay?.stop();
 		cmView.dispatch({
 			selection: EditorSelection.range(from, to),
 			effects: EditorView.scrollIntoView(from, { y: "center" }),
@@ -1487,31 +1492,24 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		}
 	};
 
-	const currentTopLine = (view: EditorView): number => {
-		if (!hostEl) return Math.max(1, lastTopLine);
-		const hostRect = hostEl.getBoundingClientRect();
-		const contentRect = view.contentDOM.getBoundingClientRect();
-		if (hostRect.height === 0 && contentRect.height === 0) {
-			return Math.max(1, Math.min(lastTopLine, view.state.doc.lines));
-		}
-		const relY = Math.max(0, hostRect.top - contentRect.top + 4);
-		const block = view.lineBlockAtHeight(relY);
-		const lineNum = view.state.doc.lineAt(block.from).number;
-		lastTopLine = lineNum;
-		return lineNum;
-	};
+	const currentTop = (view: EditorView): PageTop => (hostEl?.isConnected && hostEl.clientHeight ? (lastTop = topOfText(hostEl, view)) : lastTop);
+	const currentTopLine = (view: EditorView): number => Math.min(currentTop(view).topLine, view.state.doc.lines);
+	/** Where another view left the document, and how this one shows it. As long as nobody goes elsewhere here, it goes back to just there. */
+	let came: { place: Place; doc: EditorState["doc"]; head: number; goneTo: number; topOf(): number } | undefined;
 
 	const saveSyncAnchor = () => {
 		if (!cmView) return;
-		const topLine = currentTopLine(cmView);
 		const { doc, selection } = cmView.state;
-		const head = cursorFromRead() ?? (isRead() ? doc.line(topLine).from : selection.main.head);
+		if (came?.doc === doc && came.head === selection.main.head && came.goneTo === goneTo)
+			return saveMarkdownSyncAnchor(props.group, props.path, { ...came.place, live: false });
+		const top = currentTop(cmView);
+		const head = cursorFromRead() ?? (isRead() ? doc.line(Math.min(top.topLine, doc.lines)).from : selection.main.head);
 		const ln = doc.lineAt(head);
 		const cursor = cmView.coordsAtPos(head);
 		saveMarkdownSyncAnchor(props.group, props.path, {
 			line: ln.number,
 			column: head - ln.from + 1,
-			topLine,
+			...top,
 			seen: Boolean(hostEl && cursor && inSight(hostEl, cursor)),
 			live: true,
 		});
@@ -1529,7 +1527,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		savedLiveViews.keep(props.path, props.group, {
 			anchor: main.anchor,
 			head: main.head,
-			scrollTop: hostEl?.isConnected ? hostEl.scrollTop : lastTop,
+			top: currentTop(cmView),
 			goneTo,
 			folds,
 		});
@@ -1861,6 +1859,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 					},
 				}),
 				EditorView.updateListener.of((update) => {
+					if (update.docChanged || update.transactions.some((tr) => tr.scrollIntoView)) onTheWay?.stop();
 					for (const tr of update.transactions) {
 						if (tr.docChanged) pushTransactionToModel(tr);
 						else if (tr.annotation(alongWithTheBox)) cursors?.along(tr.newSelection);
@@ -1903,21 +1902,26 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			if (foldEffects.length) cmView.dispatch({ effects: foldEffects });
 		}
 
+		let comingTo: (() => number) | undefined;
+		/** Brings the page to where it was left, with the cursor in sight if it was. */
+		const comeTo = (top: PageTop, cursor?: number) => {
+			const [view, page] = [cmView!, hostEl];
+			comingTo = () => {
+				const to = top.topLine <= fm.lines + 1 && !top.above ? 0 : scrollToText(page, view, top);
+				const at = cursor === undefined ? null : view.coordsAtPos(cursor);
+				const down = page.scrollTop - page.getBoundingClientRect().top;
+				return withInSight(to, page.clientHeight, at && { top: at.top + down, bottom: at.bottom + down });
+			};
+			onTheWay?.stop();
+			onTheWay = bringInto(page, comingTo, updateOutlineScrollspy, false);
+		};
 		if (syncAnchor && hostEl) {
 			requestAnimationFrame(() => {
 				if (!cmView || !hostEl) return;
 				taken = true;
 				if (syncAnchor.topLine !== undefined) {
-					if (syncAnchor.topLine <= Math.max(1, fm.lines + 1)) {
-						hostEl.scrollTop = 0;
-					} else {
-						const ln = Math.max(1, Math.min(syncAnchor.topLine, cmView.state.doc.lines));
-						const block = cmView.lineBlockAt(cmView.state.doc.line(ln).from);
-						hostEl.scrollTop = Math.max(0, (cmMountEl?.offsetTop ?? 0) + block.top);
-					}
-					lastTopLine = syncAnchor.topLine;
-					// A drawn block is one line for that, however long it is: the cursor in it was far below.
-					if ("seen" in syncAnchor && syncAnchor.seen) intoSight(hostEl, cmView.coordsAtPos(headPos));
+					comeTo({ ...syncAnchor, topLine: syncAnchor.topLine }, "seen" in syncAnchor && syncAnchor.seen ? headPos : undefined);
+					if ("seen" in syncAnchor) came = { place: syncAnchor, doc: cmView.state.doc, head: cmView.state.selection.main.head, goneTo, topOf: comingTo! };
 				} else {
 					cmView.dispatch({ effects: EditorView.scrollIntoView(headPos, { y: "center" }) });
 				}
@@ -1926,7 +1930,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 		} else if (saved && hostEl) {
 			const there = () => {
 				taken = true;
-				if (hostEl) hostEl.scrollTop = saved.scrollTop;
+				comeTo(saved.top);
 				updateOutlineScrollspy();
 			};
 			queueMicrotask(there);
@@ -2220,7 +2224,6 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 			aria-label={`${baseName(props.path)}, ${isRead() ? "rendered" : "live preview"}`}
 			aria-haspopup="menu"
 			onScroll={() => {
-				if (hostEl.isConnected) lastTop = hostEl.scrollTop;
 				// The editor follows a scroll only once the browser has told it that it is in sight, and that is after it was put where
 				// it was left: it went on drawing the start of the document, far above the page.
 				cmView?.requestMeasure();
@@ -2232,6 +2235,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 					scrollSyncRaf = requestAnimationFrame(() => {
 						scrollSyncRaf = 0;
 						if (!cmView || !hostEl) return;
+						if (came && !stillAt(hostEl, came.topOf())) came = undefined;
 						const topLine = currentTopLine(cmView);
 						const head = cmView.state.selection.main.head;
 						const at = cmView.state.doc.lineAt(head);
@@ -2438,7 +2442,7 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 
 				{/* Unified CodeMirror 6 surface (powers both Live Preview and Read mode). */}
 				<div
-					ref={cmMountEl}
+					ref={(el) => (cmMountEl = el)}
 					class="cm-md-editor-wrap"
 					onMouseDown={(e) => {
 						if (e.button === 0 && !isRead()) pointerSelectingInCm = true;

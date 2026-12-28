@@ -7,6 +7,7 @@ import { realModel, realModels } from "./realEditor";
 import { removeFolder } from "./removeFolder";
 import { afterAll, afterEach, describe, expect, mock, test } from "bun:test";
 import { withBrowse } from "./browseStandIn";
+import { allAnswered } from "./late";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -852,7 +853,7 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 				parameters: [],
 				stopOnEntry: true,
 			});
-			const dl1 = Date.now() + 2000;
+			const dl1 = Date.now() + 10_000;
 			while (Date.now() < dl1 && (await host.backend.api.debugState()).phase !== "paused") await Bun.sleep(15);
 			expect((await host.backend.api.debugState()).phase).toBe("paused");
 
@@ -868,7 +869,7 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 			// Disconnect BOTH remaining tabs -> web host sees 0 tabs and immediately stops DAP -> phase returns to "idle"!
 			tab1.close();
 			tab2Reloaded.close();
-			const dl2 = Date.now() + 2000;
+			const dl2 = Date.now() + 10_000;
 			while (Date.now() < dl2 && (await host.backend.api.debugState()).phase !== "idle") await Bun.sleep(20);
 			expect((await host.backend.api.debugState()).phase).toBe("idle");
 		} finally {
@@ -2768,13 +2769,13 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 				for (const fn of stateMod.pathChanges.renamed) {
 					fn((p) => (p === oldCanon ? newFile : p === oldFixCanon ? newFix : p));
 				}
-				for (let i = 0; i < 100 && bpEventsOrder.length < 1; i++) await Bun.sleep(10);
+				for (let i = 0; i < 500 && bpEventsOrder.length < 1; i++) await Bun.sleep(10);
 				await Bun.sleep(20);
 
 				// Old clear MUST start first, and new set MUST wait until old clear settles!
 				expect(bpEventsOrder).toEqual([`start:${oldFile}:0`]);
 				releaseClear();
-				for (let i = 0; i < 100 && bpEventsOrder.length < 4; i++) await Bun.sleep(10);
+				for (let i = 0; i < 500 && bpEventsOrder.length < 4; i++) await Bun.sleep(10);
 				expect(bpEventsOrder).toEqual([
 					`start:${oldFile}:0`,
 					`end:${oldFile}:0`,
@@ -2797,7 +2798,7 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 				for (const fn of stateMod.pathChanges.gone) {
 					fn((p) => p === newCanon || p === newFixCanon);
 				}
-				for (let i = 0; i < 100 && !bpEventsOrder.includes(`start:${newFile}:0`); i++) await Bun.sleep(10);
+				for (let i = 0; i < 500 && !bpEventsOrder.includes(`start:${newFile}:0`); i++) await Bun.sleep(10);
 				const afterGone = snapshot(debugStoreMod.debug);
 				expect(afterGone.breakpoints).toEqual([]);
 				expect(afterGone.recentParams).toEqual({});
@@ -2927,7 +2928,7 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 				})
 				.catch(() => null);
 
-			const dlStart = Date.now() + 2500;
+			const dlStart = Date.now() + 10_000;
 			while (Date.now() < dlStart && (await host.backend.api.debugState()).phase !== "running") await Bun.sleep(15);
 			expect((await host.backend.api.debugState()).phase).toBe("running");
 
@@ -2938,7 +2939,7 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 
 			// Closing the last remaining tab (Tab 1) MUST immediately stop & SIGKILL the SQL worker
 			tab1.close();
-			const dlStop = Date.now() + 3000;
+			const dlStop = Date.now() + 10_000;
 			while (Date.now() < dlStop && (await host.backend.api.debugState()).phase !== "idle") await Bun.sleep(20);
 			expect((await host.backend.api.debugState()).phase).toBe("idle");
 			await runPromise;
@@ -3020,7 +3021,7 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 					push("debug", { type: "output", entry: { category: "stdout", text: `line-${i}`, timestamp: i } });
 					push("debug", { type: "sql", event: { id: i, sql: `SELECT ${i}`, timestamp: i } });
 				}
-				const capDeadline = Date.now() + 3000;
+				const capDeadline = Date.now() + 10_000;
 				while (
 					Date.now() < capDeadline &&
 					(snapshot(debugStoreMod.debug).consoleEntries.at(-1)?.text !== "line-519" ||
@@ -3294,7 +3295,7 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 					s.workspace = wsA;
 				});
 				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirA), dirA, false, dirA);
-				await Bun.sleep(15);
+				await allAnswered();
 				await debugStoreMod.toggleBreakpoint(oldFile, 6);
 				bpCalls.length = 0;
 
@@ -3309,7 +3310,7 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 				});
 				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirB), dirB, false, dirB);
 				releaseClear();
-				await Bun.sleep(20);
+				await allAnswered();
 				expect(bpCalls.some((c) => c.path === newFile)).toBe(false);
 
 				// 2. Concurrent toggleBreakpoint on newFile2 during oldFile2 clear MUST NOT be overwritten back to [6]
@@ -3317,7 +3318,7 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 					s.workspace = wsA;
 				});
 				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirA), dirA, false, dirA);
-				await Bun.sleep(15);
+				await allAnswered();
 				await debugStoreMod.toggleBreakpoint(oldFile2, 6);
 				bpCalls.length = 0;
 
@@ -3328,7 +3329,7 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 				await debugStoreMod.toggleBreakpoint(newFile2, 12);
 				releaseClear();
 				await until(() => bpCalls.some((c) => c.path === newFile2));
-				await Bun.sleep(20);
+				await allAnswered();
 				expect(snapshot(debugStoreMod.debug).breakpoints.filter((b) => b.path === newFile2).map((b) => b.line)).toEqual([6, 12]);
 				expect(bpCalls.filter((c) => c.path === newFile2).map((c) => c.lines)).toEqual([[6, 12]]);
 

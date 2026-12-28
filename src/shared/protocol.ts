@@ -76,6 +76,8 @@ export type Workspace = {
 	workspaceFile?: string;
 	/** Ordered list of open folders (always non-empty on live workspaces; exactly one `primary: true`). */
 	folders?: WorkspaceFolder[];
+	/** The folders of which the system does not tell every change another program makes: it takes no more files to watch, or none there. */
+	unwatched?: string[];
 };
 
 export type WorkspaceGitRepo = {
@@ -596,6 +598,8 @@ export interface BackendApi {
 	files(): Promise<string[]>;
 	/** Sizes in bytes of workspace files (missing ones are left out). */
 	sizes(paths: string[]): Promise<Record<string, number>>;
+	/** Asks the system once more to be told of the changes in the folders that are not watched whole. Where it does not, `unwatched` says so again. */
+	watchAgain(): Promise<void>;
 	read(path: string): Promise<FileText>;
 	/**
 	 * Writes a file's text, in the encoding it has. Text is not written over a file that is not text, unless
@@ -965,6 +969,8 @@ export type BackendEvents = {
 	lsp: string;
 	lspState: LspState;
 	fileChanged: { path: string };
+	/** Of these folders the system does not tell every change (`Workspace.unwatched`): of none, once they are watched again. */
+	unwatched: { folders: string[] };
 	agent: { type: string; data: unknown };
 	/**
 	 * The window was asked to close while files had unsaved edits, or while a view may hold text still being typed:

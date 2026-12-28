@@ -12,6 +12,7 @@ import { parseDocxToMarkdown } from "../src/bun/docx";
 import * as tools from "../src/bun/tools";
 import { lineChanges } from "../src/shared/lineDiff";
 import { extractQueriedTablesFromSql, extractSqlObjects, parseCreateTables, schemaMarkdownToSql, sqlTablesToMarkdown } from "../src/shared/sqlSchema";
+import { cellsMade, growth, LINEAR } from "./growth";
 
 const base = mkdtempSync(join(tmpdir(), "ssl-studio-p3l8-"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
@@ -86,45 +87,48 @@ const readText = (text: string) => read(para(run(xml(text)))).markdown;
 // 1. A small file that held the backend for tens of seconds
 // ---------------------------------------------------------------------------------------------------------------
 
-/** As long as any of the documents below may take. Each took the old reader from 4 to more than 30 seconds. */
-const WITHIN_MS = 2000;
 const said = para("<w:r><w:t>still read</w:t></w:r>");
 
-const hostile: { name: string; files: () => Files; gives: string | RegExp }[] = [
-	{ name: "16,000 text tags in one run that nothing closes", files: () => only(documentXml(`<w:p><w:r>${"<w:t>x".repeat(16000)}</w:r></w:p>${said}`)), gives: "still read" },
+/** `most` is how many of the thing the file of the name has; `files` makes one with as many as it is asked for. */
+const hostile: { name: string; most: number; files: (n: number) => Files; gives: string | RegExp }[] = [
+	{ name: "16,000 text tags in one run that nothing closes", most: 16000, files: (n) => only(documentXml(`<w:p><w:r>${"<w:t>x".repeat(n)}</w:r></w:p>${said}`)), gives: "still read" },
 	{
 		name: "a choice inside a choice, 5,000 deep",
-		files: () => only(documentXml("<mc:AlternateContent><mc:Choice>".repeat(5000) + said + "</mc:Choice></mc:AlternateContent>".repeat(5000))),
+		most: 5000,
+		files: (n) => only(documentXml("<mc:AlternateContent><mc:Choice>".repeat(n) + said + "</mc:Choice></mc:AlternateContent>".repeat(n))),
 		gives: "still read",
 	},
-	{ name: "5,000 choices that nothing closes", files: () => only(documentXml("<mc:AlternateContent><mc:Choice>".repeat(5000) + said)), gives: "still read" },
-	{ name: "40,000 body tags and no closing one", files: () => only(cutShort("<w:body>".repeat(40000) + said)), gives: "still read" },
-	{ name: "a text of 100,000 spaces", files: () => only(documentXml(para(run(`${" ".repeat(100000)}still read`)))), gives: "still read" },
-	{ name: "8,000 comment references cut short", files: () => only(cutShort(`<w:body>${said}<w:p><w:r>${"<w:commentReference ".repeat(8000)}`)), gives: "still read" },
-	{ name: "run properties of 24,000 bold tags cut short", files: () => only(cutShort(`<w:body>${said}<w:p><w:r><w:rPr>${"<w:b ".repeat(24000)}`)), gives: "still read" },
+	{ name: "5,000 choices that nothing closes", most: 5000, files: (n) => only(documentXml("<mc:AlternateContent><mc:Choice>".repeat(n) + said)), gives: "still read" },
+	{ name: "40,000 body tags and no closing one", most: 40000, files: (n) => only(cutShort("<w:body>".repeat(n) + said)), gives: "still read" },
+	{ name: "a text of 100,000 spaces", most: 100000, files: (n) => only(documentXml(para(run(`${" ".repeat(n)}still read`)))), gives: "still read" },
+	{ name: "8,000 comment references cut short", most: 8000, files: (n) => only(cutShort(`<w:body>${said}<w:p><w:r>${"<w:commentReference ".repeat(n)}`)), gives: "still read" },
+	{ name: "run properties of 24,000 bold tags cut short", most: 24000, files: (n) => only(cutShort(`<w:body>${said}<w:p><w:r><w:rPr>${"<w:b ".repeat(n)}`)), gives: "still read" },
 	{
 		name: "a relationships file of 24,000 tags cut short",
-		files: () => [...only(documentXml(said)), { name: "word/_rels/document.xml.rels", data: "<Relationship ".repeat(24000) }],
+		most: 24000,
+		files: (n) => [...only(documentXml(said)), { name: "word/_rels/document.xml.rels", data: "<Relationship ".repeat(n) }],
 		gives: "still read",
 	},
 	{
 		name: "8,000 styles, each based on the next, under 8,000 paragraphs",
-		files: () => [
-			...only(documentXml(Array.from({ length: 8000 }, (_, i) => para(`<w:r><w:t>p${i}</w:t></w:r>`, `<w:pStyle w:val="S${i}"/>`)).join(""))),
+		most: 8000,
+		files: (n) => [
+			...only(documentXml(Array.from({ length: n }, (_, i) => para(`<w:r><w:t>p${i}</w:t></w:r>`, `<w:pStyle w:val="S${i}"/>`)).join(""))),
 			{
 				name: "word/styles.xml",
-				data: `<w:styles ${W}>${Array.from({ length: 8000 }, (_, i) => `<w:style w:type="paragraph" w:styleId="S${i}"><w:name w:val="s${i}"/><w:basedOn w:val="S${i + 1}"/></w:style>`).join("")}</w:styles>`,
+				data: `<w:styles ${W}>${Array.from({ length: n }, (_, i) => `<w:style w:type="paragraph" w:styleId="S${i}"><w:name w:val="s${i}"/><w:basedOn w:val="S${i + 1}"/></w:style>`).join("")}</w:styles>`,
 			},
 		],
 		gives: /^p0\n\np1\n\np2\n/,
 	},
 	{
 		name: "16,000 numbered lists of one item at the second level",
-		files: () => [
-			...only(documentXml(Array.from({ length: 16000 }, (_, i) => para("<w:r><w:t>item</w:t></w:r>", `<w:numPr><w:ilvl w:val="1"/><w:numId w:val="${i + 1}"/></w:numPr>`)).join(""))),
+		most: 16000,
+		files: (n) => [
+			...only(documentXml(Array.from({ length: n }, (_, i) => para("<w:r><w:t>item</w:t></w:r>", `<w:numPr><w:ilvl w:val="1"/><w:numId w:val="${i + 1}"/></w:numPr>`)).join(""))),
 			{
 				name: "word/numbering.xml",
-				data: `<w:numbering ${W}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="1"><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum>${Array.from({ length: 16000 }, (_, i) => `<w:num w:numId="${i + 1}"><w:abstractNumId w:val="0"/></w:num>`).join("")}</w:numbering>`,
+				data: `<w:numbering ${W}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="1"><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum>${Array.from({ length: n }, (_, i) => `<w:num w:numId="${i + 1}"><w:abstractNumId w:val="0"/></w:num>`).join("")}</w:numbering>`,
 			},
 		],
 		// They share one description, and Word counts on through such lists.
@@ -132,11 +136,12 @@ const hostile: { name: string; files: () => Files; gives: string | RegExp }[] = 
 	},
 	{
 		name: "8,000 list levels under 8,000 lists",
-		files: () => [
+		most: 8000,
+		files: (n) => [
 			...only(documentXml(said)),
 			{
 				name: "word/numbering.xml",
-				data: `<w:numbering ${W}><w:abstractNum w:abstractNumId="0">${Array.from({ length: 8000 }, (_, i) => `<w:lvl w:ilvl="${i}"/>`).join("")}</w:abstractNum>${Array.from({ length: 8000 }, (_, i) => `<w:num w:numId="${i + 1}"><w:abstractNumId w:val="0"/></w:num>`).join("")}</w:numbering>`,
+				data: `<w:numbering ${W}><w:abstractNum w:abstractNumId="0">${Array.from({ length: n }, (_, i) => `<w:lvl w:ilvl="${i}"/>`).join("")}</w:abstractNum>${Array.from({ length: n }, (_, i) => `<w:num w:numId="${i + 1}"><w:abstractNumId w:val="0"/></w:num>`).join("")}</w:numbering>`,
 			},
 		],
 		gives: "still read",
@@ -148,12 +153,12 @@ describe("1. a small Word file made to be slow is read in the time its length ta
 		test(
 			shape.name,
 			() => {
-				const bytes = zip(shape.files());
-				const started = performance.now();
-				const { markdown } = parseDocxToMarkdown(bytes, "Hostile.docx");
-				expect(performance.now() - started).toBeLessThan(WITHIN_MS);
+				const { markdown } = parseDocxToMarkdown(zip(shape.files(shape.most)), "Hostile.docx");
 				if (typeof shape.gives === "string") expect(markdown).toBe(shape.gives);
 				else expect(markdown).toMatch(shape.gives);
+				// Each took the old reader from 4 to more than 30 seconds, and four times as long for twice as many.
+				const file = (n: number) => zip(shape.files(Math.round((n * shape.most) / 1600)));
+				expect(growth(file, (bytes) => parseDocxToMarkdown(bytes, "Hostile.docx"), 3)).toBeLessThan(LINEAR);
 			},
 			30_000,
 		);
@@ -163,12 +168,20 @@ describe("1. a small Word file made to be slow is read in the time its length ta
 		"links and tracked changes nested without end are refused at once, by the file's name",
 		() => {
 			for (const tag of ["w:hyperlink", "w:ins", "w:del"]) {
-				const open8000 = documentXml(`${said}<w:p>${`<${tag}>`.repeat(8000)}<w:r><w:t>deep</w:t></w:r></w:p>`);
-				const closed8000 = documentXml(`${said}<w:p>${`<${tag}>`.repeat(8000)}<w:r><w:t>deep</w:t></w:r>${`</${tag}>`.repeat(8000)}</w:p>`);
-				for (const data of [open8000, closed8000]) {
-					const started = performance.now();
-					expect(() => parseDocxToMarkdown(zip(only(data)), "Hostile.docx")).toThrow("Hostile.docx cannot be read here: links and tracked changes in it are nested more than 100 deep.");
-					expect(performance.now() - started).toBeLessThan(WITHIN_MS);
+				const open = (n: number) => documentXml(`${said}<w:p>${`<${tag}>`.repeat(n * 5)}<w:r><w:t>deep</w:t></w:r></w:p>`);
+				const closed = (n: number) => documentXml(`${said}<w:p>${`<${tag}>`.repeat(n * 5)}<w:r><w:t>deep</w:t></w:r>${`</${tag}>`.repeat(n * 5)}</w:p>`);
+				for (const nested of [open, closed]) {
+					const file = (n: number) => zip(only(nested(n)));
+					const refused = "Hostile.docx cannot be read here: links and tracked changes in it are nested more than 100 deep.";
+					const read = (bytes: Uint8Array) => {
+						try {
+							return parseDocxToMarkdown(bytes, "Hostile.docx").markdown;
+						} catch (e: any) {
+							return e.message as string;
+						}
+					};
+					expect(read(file(1600))).toBe(refused);
+					expect(growth(file, read, 3)).toBeLessThan(LINEAR);
 				}
 			}
 			// A hundred deep is still read. No document Word writes comes near it.
@@ -421,13 +434,11 @@ describe("2. Word import: document text is written as text", () => {
 	test("a cell of backslashes is read in one pass, and comes out as it did", () => {
 		const cell = (text: string) => `<w:tc>${para(run(xml(text)))}</w:tc>`;
 		const long = "\\".repeat(40_000);
-		const started = performance.now();
 		const { markdown } = read(`<w:tbl><w:tr>${cell(long)}${cell("b")}</w:tr></w:tbl>`);
-		const took = performance.now() - started;
 		// Each backslash of the text is written as two, and no pipe is among them.
 		expect(markdown).toBe(`| ${"\\".repeat(80_000)} | b |\n| --- | --- |`);
-		// Milliseconds now; the limit is far above that for a slow machine, and far under what it took.
-		expect(took).toBeLessThan(3000);
+		const row = (n: number) => zip(only(documentXml(`<w:tbl><w:tr>${cell("\\".repeat(n * 25))}${cell("b")}</w:tr></w:tbl>`)));
+		expect(growth(row, (bytes) => parseDocxToMarkdown(bytes, "Sample.docx"), 4)).toBeLessThan(LINEAR);
 		// Pipes with none, one, two and three backslashes before them, and a backslash at the cell's end: as before.
 		const mixed = read(`<w:tbl><w:tr>${cell("a|b")}${cell("a\\|b")}${cell("a\\\\|b|")}${cell("a\\\\\\|b")}${cell("end\\")}</w:tr></w:tbl>`).markdown;
 		expect(mixed.split("\n")[0]).toBe("| a\\|b | a\\\\\\|b | a\\\\\\\\\\|b\\| | a\\\\\\\\\\\\\\|b | end\\\\ |");
@@ -573,12 +584,12 @@ describe("3. the lines that differ, in a text too long for a table", () => {
 		const after = before.slice();
 		after[2999] = "edited here";
 		after[7999] = "and here";
-		const started = performance.now();
 		expect(lineChanges(before, after)).toEqual([
 			{ kind: "modified", line: 3000, endLine: 3000 },
 			{ kind: "modified", line: 8000, endLine: 8000 },
 		]);
-		expect(performance.now() - started).toBeLessThan(500);
+		// A table of what is between them would have 25 million cells.
+		expect(cellsMade(() => lineChanges(before, after))).toBeLessThan(50_000);
 	});
 
 	test("lines put in, taken out and changed far from one another, each where it is", () => {
@@ -675,18 +686,24 @@ describe("3. the lines that differ, in a text too long for a table", () => {
 	test("the worst case stays small: two texts with nothing in common are one block after a bounded search", () => {
 		const before = Array.from({ length: 20000 }, (_, i) => `old ${i}`);
 		const after = Array.from({ length: 20000 }, (_, i) => `new ${i}`);
-		const started = performance.now();
 		expect(lineChanges(before, after)).toEqual([{ kind: "modified", line: 1, endLine: 20000 }]);
-		expect(performance.now() - started).toBeLessThan(1500);
+		// Four million steps at most, of the four hundred million that a table would take.
+		expect(cellsMade(() => lineChanges(before, after))).toBeLessThan(5_000_000);
 		// And a long file with many small edits is still found, where the table would have had ten thousand million cells.
 		const long = Array.from({ length: 100000 }, (_, i) => `row ${i % 977}`);
 		const edited = long.slice();
 		for (let i = 0; i < 200; i++) edited[i * 499 + 7] = `edit ${i}`;
-		const again = performance.now();
 		const changes = lineChanges(long, edited);
-		expect(performance.now() - again).toBeLessThan(1500);
+		expect(cellsMade(() => lineChanges(long, edited))).toBeLessThan(1_000_000);
 		expect(changes.length).toBe(200);
 		expect(changes.every((change) => change.kind === "modified" && change.line === change.endLine)).toBe(true);
+		// Nor does what is done beside the tables take the square of the length: two edits far apart in a text of 64,000 lines.
+		const apart = (n: number) => {
+			const [was, is] = [long.slice(0, n * 40), long.slice(0, n * 40)];
+			[is[n * 5], is[n * 35]] = ["edited", "edited as well"];
+			return { was, is };
+		};
+		expect(growth(apart, ({ was, is }) => lineChanges(was, is), 4)).toBeLessThan(LINEAR);
 	});
 });
 

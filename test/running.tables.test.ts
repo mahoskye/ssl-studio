@@ -1,6 +1,6 @@
 // The everyday task `registry` (docs/qa/README.md), in the running app: cells typed into, walked through and taken back.
 import { expect, test } from "bun:test";
-import { inApp, type RunningApp } from "./runningApp";
+import { cell, inApp, RIGHT, type RunningApp } from "./runningApp";
 
 // The second row is short, the third has quotes of its own, and the last line has no end.
 const WELLS = 'Well,Name,Depth,Remark\r\nW-01,"Mill Lane, north",12.50,"deep, slow"\r\nW-02,Quarry\r\nW-03,"Upper ""old"" shaft",31.00,capped';
@@ -65,7 +65,21 @@ test("rows typed below the last one are added to the file, each value in its col
 	expect(await at(app)).toBe("new row, Name");
 	// Opened and left empty, the blank row adds nothing.
 	await app.keys("enter", "enter", "mod+s");
-	await app.saved("registry/wells.csv", `${WELLS}\r\nW-04,"The ""ferry"", east",,new\r\n,Weir,,\r\n`);
+	const typed = `${WELLS}\r\nW-04,"The ""ferry"", east",,new\r\n,Weir,,\r\n`;
+	await app.saved("registry/wells.csv", typed);
+	// A column that is not shown is passed over, and keeps its place in the file.
+	await app.click("Name", RIGHT);
+	await app.click("Column layout");
+	await app.click("Hide “Name”");
+	await app.click(cell(5, 3));
+	await app.keys("down");
+	expect(await at(app)).toBe("new row, Depth");
+	await app.type("3,1");
+	await app.keys("tab");
+	expect(await at(app)).toBe("row 6, Remark");
+	await app.type("deep");
+	await app.keys("enter", "mod+s");
+	await app.saved("registry/wells.csv", `${typed},,"3,1",deep\r\n`);
 }));
 
 test("a cell of several lines is broken with Alt+Enter, added to at its end, and taken back in one step", inApp({ files: FILES }, async (app) => {

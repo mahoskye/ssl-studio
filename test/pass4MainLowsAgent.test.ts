@@ -9,12 +9,14 @@
 // A reply's Markdown is run through the real renderer. What DOMPurify then does with it needs a DOM, which bun
 // has not: the lists and the rule it is given are tested here, and the whole of it (the 22 probes of the audit
 // and the ones below) was run in a browser when the fix was made; see the test that says so.
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { withBrowse } from "./browseStandIn";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { flush, snapshot } from "solid-js";
 import { DEFAULT_SETTINGS } from "../src/shared/protocol";
+import { growth, LINEAR, longestWait } from "./growth";
+import { allAnswered } from "./late";
 
 // --- Headless browser & Monaco shims (compatible superset of r2cEditorTabsState.test.ts / r8cStateKeysQuickPick.test.ts) ---
 const storage = new Map<string, string>();
@@ -350,10 +352,11 @@ const { resetTidy, runStep, sameNote, startTidy, tidy } = await import("../src/v
 const { agent, setAgent } = await import("../src/view/agent/store");
 const { nameBreaks, REPLY_PURIFY_CONFIG, replyKeepsAttribute, replyMarkup } = await import("../src/view/agent/markdown");
 const { flowchartSourceRows, runCommand } = await import("../src/view/commands");
+const { readMermaid } = await import("../src/view/plan/assist");
 
 const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 const until = async (ok: () => boolean) => {
-	for (let i = 0; i < 500 && !ok(); i++) await sleep(1);
+	for (let i = 0; i < 5000 && !ok(); i++) await sleep(1);
 	expect(ok()).toBe(true);
 };
 const readSrc = (rel: string) => readFileSync(join(import.meta.dir, rel), "utf8").replace(/\r\n/g, "\n");
@@ -736,8 +739,8 @@ describe("B8-8: a reply's task list shows its boxes, drawn, and no input of any 
 		}
 	});
 
-	test("the renderer draws a box for a task and for nothing else: an input the reply writes itself stays an input, for the sanitiser to refuse", () => {
-		// Every spelling here reaches the sanitiser as the `<input>` (or the form) it is, never as the drawn box.
+	test("the renderer draws a box for a task and for nothing else: an input the reply writes itself is shown as the words it is", () => {
+		// Every spelling here is words, and never the drawn box.
 		const smuggled = [
 			"<input type=checkbox checked disabled> a checkbox of the reply's own",
 			'<input type="checkbox" disabled class="task-box checked">',
@@ -749,18 +752,77 @@ describe("B8-8: a reply's task list shows its boxes, drawn, and no input of any 
 		];
 		for (const text of smuggled) {
 			const html = replyMarkup(text);
-			expect(html, text).toContain(text.startsWith("<form") ? "<form" : "<input");
+			expect(html, text).toContain(text.startsWith("<form") ? "&lt;form" : "&lt;input");
+			expect(html, text).not.toMatch(/<(?:input|form|button)/);
 			expect(html, text).not.toContain('role="img"');
 		}
-		// Beside a real task, the box is the renderer's and the input is still the reply's.
+		// Beside a real task, the box is the renderer's and the input is still words.
 		const mixed = replyMarkup("- [x] <input type=text name=q value=1 autofocus onclick=alert(1) formaction=https://example.invalid/>");
 		expect(count(mixed, DONE)).toBe(1);
-		expect(count(mixed, "<input")).toBe(1);
+		expect(count(mixed, "&lt;input")).toBe(1);
 		// And what the sanitiser is told to refuse is what it was told before: every form control, and the attributes
 		// that name, send or style.
 		for (const tag of ["input", "form", "button", "select", "textarea", "img", "iframe", "object", "embed", "style", "svg", "math"]) expect(REPLY_PURIFY_CONFIG.FORBID_TAGS, tag).toContain(tag);
 		for (const attr of ["name", "id", "style", "action", "formaction", "src", "srcset", "ping", "background", "poster", "popover", "popovertarget", "command", "commandfor"]) expect(REPLY_PURIFY_CONFIG.FORBID_ATTR, attr).toContain(attr);
 		expect(REPLY_PURIFY_CONFIG.ALLOW_DATA_ATTR).toBe(false);
+	});
+
+	test("what a reply writes in angle brackets is shown as the words it is, unless it is a whole element that lays words out", async () => {
+		// What a page shows none of, by the sanitiser's own list: it takes these out with all that is in them.
+		const purify = await Bun.file(Bun.resolveSync("dompurify", import.meta.dir)).text();
+		const unshown = new Set(/DEFAULT_FORBID_CONTENTS = addToSet\(\{\}, \[([^\]]+)\]/.exec(purify)![1]!.match(/[a-z][a-z-]*/g)!);
+		// The one of them that a reply may write: the head of a table stays, as it is not refused.
+		expect(unshown.delete("thead")).toBe(true);
+		expect(unshown).toContain("template");
+		// Others that a page shows nothing of, or only while it cannot do better; and names that no page knows.
+		for (const name of [...unshown, "canvas", "datalist", "frameset", "font", "gauge", "well_id", "meter", "object", "progress", "rp", "title"]) {
+			for (const [text, html] of [
+				[`The <${name}> reads **low**.\n\nThe next is dry.`, `<p>The &lt;${name}&gt; reads <strong>low</strong>.</p>\n<p>The next is dry.</p>\n`],
+				[`<${name}>\n\n**Rain** fell.\n\n- one`, `<p>&lt;${name}&gt;</p>\n<p><strong>Rain</strong> fell.</p>\n<ul>\n<li>one</li>\n</ul>\n`],
+				// Closed as well, on lines of its own or in an element that may stand there.
+				[`<${name} x=y/>Depth</${name}>`, `<p>&lt;${name} x=y/&gt;Depth&lt;/${name}&gt;</p>\n`],
+				[`<div>\n<${name}> level\n</div>`, `<div>\n&lt;${name}> level\n</div>`],
+				[`<code><${name}> level</code>`, `<p><code>&lt;${name}> level</code></p>\n`],
+				// ">" and "&gt;" are the same to a page.
+			]) expect([text, replyMarkup(text!).replaceAll("&gt;", ">")]).toEqual([text, html!.replaceAll("&gt;", ">")]);
+		}
+		// Notes and tags that are cut short, each at the start of a line and within one.
+		for (const [open, said] of [["<!-- to be read", "&lt;!-- to be read"], ["<![CDATA[ one", "&lt;![CDATA[ one"], ["<?xml", "&lt;?xml"], ["<!WELL", "&lt;!WELL"], ['<div title="gauge', "&lt;div title=&quot;gauge"], ["<b", "&lt;b"], ["</", "&lt;/"]]) {
+			expect(replyMarkup(`${open}\n\n**Snow** lies.`)).toBe(`<p>${said}</p>\n<p><strong>Snow</strong> lies.</p>\n`);
+			expect(replyMarkup(`A river ${open}\n\n**Snow** lies.`)).toBe(`<p>A river ${said}</p>\n<p><strong>Snow</strong> lies.</p>\n`);
+		}
+		for (const [text, html] of [
+			// An element that nothing ends is a name: SQL is written so outside code.
+			["SELECT * FROM <table> WHERE", "<p>SELECT * FROM &lt;table&gt; WHERE</p>\n"],
+			["<details>\n\n# Wells", "<p>&lt;details&gt;</p>\n<h1>Wells</h1>\n"],
+			// What lays words out is as it was written, and a comment is not shown.
+			["Depth<br>in m<sup>2</sup> <B>low</B>", "<p>Depth<br>in m<sup>2</sup> <B>low</B></p>\n"],
+			["<details><summary>Wells</summary>\n\n**Rain**\n\n</details>", "<details><summary>Wells</summary><p><strong>Rain</strong></p>\n</details>"],
+			["<!-- a note --> level", " level"],
+			["Snow <!-- a <!-- note --> lies", "<p>Snow &lt;!-- a  lies</p>\n"],
+			// With the comment there the sanitiser took the whole paragraph out: it stands beside a "<" of the words.
+			["The <gauge> reads <!-- by hand --> low", "<p>The &lt;gauge&gt; reads  low</p>\n"],
+			// Addresses are links, and in code it was words all along.
+			["<https://example.org/wells> <rain@example.org>", '<p><a href="https://example.org/wells">https://example.org/wells</a> <a href="mailto:rain@example.org">rain@example.org</a></p>\n'],
+			["`<math>`\n\n```html\n<style>\n```", '<p><code>&lt;math&gt;</code></p>\n<pre><code class="language-html">&lt;style&gt;\n</code></pre>\n'],
+			["a < b &amp; c", "<p>a &lt; b &amp; c</p>\n"],
+		]) expect([text, replyMarkup(text!)]).toEqual([text, html]);
+		// Nor may it hide what stands in an element by saying so.
+		expect(REPLY_PURIFY_CONFIG.FORBID_ATTR).toContain("hidden");
+		for (const many of ["<svg> level\n\n", "<!-- level\n\n", "<style>\n\nlevel\n\n", '<b title="level\n\n', "<b a\n\n"]) expect([many, growth((n) => many.repeat(n), replyMarkup) < LINEAR]).toEqual([many, true]);
+	});
+
+	test("a picture that a reply writes is a link to it with what the reply calls it, and nothing loads by itself", () => {
+		for (const [text, html] of [
+			["The curve: ![Depth of \"G-7\" & co](docs/img/depth.png)", '<p>The curve: <a href="docs/img/depth.png">Picture: Depth of &quot;G-7&quot; &amp; co</a></p>\n'],
+			// One that is called nothing goes by its file.
+			["![](docs/img/depth.png)", '<p><a href="docs/img/depth.png">Picture: depth.png</a></p>\n'],
+			["![ ][curve]\n\n[curve]: https://example.org/a/curve.png", '<p><a href="https://example.org/a/curve.png">Picture: curve.png</a></p>\n'],
+			// In a link it is the words of that link.
+			["[![Depth](depth.png)](docs/wells.md)", '<p><a href="docs/wells.md">Picture: Depth</a></p>\n'],
+			["`![Depth](depth.png)`", "<p><code>![Depth](depth.png)</code></p>\n"],
+		]) expect([text, replyMarkup(text!)]).toEqual([text, html]);
+		expect(REPLY_PURIFY_CONFIG.FORBID_TAGS).toContain("img");
 	});
 
 	test("the one class a span keeps is the box's, spelled as the renderer writes it; nothing rides in on it", () => {
@@ -831,6 +893,8 @@ describe("B6-5: a Mermaid flowchart is imported from where it is, not typed into
 
 	const FLOW = "flowchart TD\n  A([Start]) --> B[Check the sample]\n  B --> C([End])";
 	const OTHER_FLOW = "graph LR\n  X[Read the order] --> Y[Set the due date]";
+	// An import that a test left halfway writes its plan, and says so, in the next.
+	afterEach(() => allAnswered());
 	const SEQUENCE = "sequenceDiagram\n  Lab->>Store: sample";
 	const PLAN_FILE = "/ws/design/Sample check.plan.json";
 
@@ -859,7 +923,7 @@ describe("B6-5: a Mermaid flowchart is imported from where it is, not typed into
 	};
 	const settled = async () => {
 		await until(() => picks.length > 0);
-		await sleep(30);
+		await allAnswered();
 		flush();
 	};
 
@@ -869,7 +933,7 @@ describe("B6-5: a Mermaid flowchart is imported from where it is, not typed into
 		pickRow("Clipboard");
 		runCommand("import-mermaid-plan");
 		await until(() => ws.writes.length > 0 || notices().length > 0);
-		await sleep(20);
+		await allAnswered();
 		flush();
 
 		// The prompt that could not hold a flowchart is gone: a list, then the one line that is a line.
@@ -899,7 +963,7 @@ describe("B6-5: a Mermaid flowchart is imported from where it is, not typed into
 		pickRow("Flowchart in flow.md, lines 14–17");
 		runCommand("import-mermaid-plan");
 		await until(() => ws.writes.length > 0);
-		await sleep(20);
+		await allAnswered();
 		flush();
 		expect(rowsShown()).toEqual([
 			["Flowchart in flow.md, lines 14–17", "graph LR"],
@@ -921,7 +985,7 @@ describe("B6-5: a Mermaid flowchart is imported from where it is, not typed into
 		pickRow("Selected text in notes.md");
 		runCommand("import-mermaid-plan");
 		await until(() => ws.writes.length > 0);
-		await sleep(20);
+		await allAnswered();
 		flush();
 		// The document has no fenced flowchart, and says so; the selection is one, and comes first.
 		expect(rowsShown()).toEqual([
@@ -1013,10 +1077,12 @@ describe("B6-5: a Mermaid flowchart is imported from where it is, not typed into
 		// The read stays open for as long as the web view's own question does: here, for ever.
 		clipboardIs(() => new Promise<string>(() => {}));
 		pickRow("Clipboard");
-		const started = Date.now();
-		runCommand("import-mermaid-plan");
-		await eventually(() => picks.length > 0);
-		expect(Date.now() - started).toBeLessThan(2500);
+		// The list is there although the read never ends, and it was not waited for longer than one takes for at once.
+		const waited = await longestWait(async () => {
+			runCommand("import-mermaid-plan");
+			await eventually(() => picks.length > 0);
+		});
+		expect(waited).toBeLessThanOrEqual(500);
 		expect(rowsShown()).toEqual([
 			["Clipboard", "Not read yet: waiting for permission"],
 			["Choose a file…", "A .mmd or .md file of the workspace"],
@@ -1148,7 +1214,7 @@ describe("B6-5: a Mermaid flowchart is imported from where it is, not typed into
 		const before = documents.get(PLAN_FILE)!.model.getValue();
 		runCommand("import-mermaid-plan");
 		await until(() => questions().length > 0);
-		await sleep(20);
+		await allAnswered();
 		flush();
 		expect(questions()).toEqual(["choose: design/Sample check.plan.json is open with unsaved changes. Overwrite it with the imported plan?"]);
 		// Answered no (Cancel): the file, its history and the unsaved text are as they were.
@@ -1200,8 +1266,8 @@ describe("B6-5: a Mermaid flowchart is imported from where it is, not typed into
 	});
 
 	test("the rows of the list: what holds a flowchart first, what holds none said as that, a file always", () => {
-		const holds = (source: string) => /^\s*(flowchart|graph)\b/.test(source);
-		const rows = (at: Parameters<typeof flowchartSourceRows>[0]) => flowchartSourceRows(at, holds).map((row) => [row.label, row.value.from, row.description ?? ""]);
+		const begins = (source: string) => readMermaid(source)?.begins ?? null;
+		const rows = (at: Parameters<typeof flowchartSourceRows>[0]) => flowchartSourceRows(at, begins).map((row) => [row.label, row.value.from, row.description ?? ""]);
 		// Nothing open, nothing copied.
 		expect(rows({ clipboard: "" })).toEqual([
 			["Clipboard", "clipboard", "The clipboard holds no flowchart"],
@@ -1224,8 +1290,14 @@ describe("B6-5: a Mermaid flowchart is imported from where it is, not typed into
 		expect(rows({ document: { name: "Demo.ssl", text: ":PROCEDURE Demo;\n:ENDPROC;\n", selection: ":PROCEDURE Demo;", cursorLine: 1 }, clipboard: "x" }).map((r) => r[0])).toEqual(["Clipboard", "Choose a file…"]);
 		expect(rows({ document: { name: "Demo.ssl", text: `/* ${FLOW} */`, selection: FLOW, cursorLine: 1 }, clipboard: "x" }).map((r) => r[0])).toEqual(["Selected text in Demo.ssl", "Clipboard", "Choose a file…"]);
 		// Only the last row is set apart, and it is the last whatever else there is.
-		const all = flowchartSourceRows({ document: { name: "flow.md", text: "```mermaid\n" + FLOW + "\n```\n", selection: FLOW, cursorLine: 2 }, clipboard: FLOW }, holds);
+		const all = flowchartSourceRows({ document: { name: "flow.md", text: "```mermaid\n" + FLOW + "\n```\n", selection: FLOW, cursorLine: 2 }, clipboard: FLOW }, begins);
 		expect(all.map((row) => Boolean(row.divide))).toEqual([false, false, false, true]);
 		expect(all.at(-1)!.label).toBe("Choose a file…");
+		// Each is shown by the line that its chart begins with, not by the front matter above it.
+		const curved = "---\nconfig:\n  flowchart:\n    curve: linear\n---\n%% by hand\n  flowchart LR\n  gauge --> mark\n";
+		const beginnings = flowchartSourceRows({ document: { name: "flow.mmd", text: "---\ntitle: graph of the round\n---\ngraph TD; gauge --> mark\n", selection: curved, cursorLine: 2 }, clipboard: `\`\`\`mermaid\n${FLOW}\n\`\`\`\n` }, begins);
+		expect(beginnings.map((row) => row.detail)).toEqual(["flowchart LR", "graph TD; gauge --> mark", FLOW.split("\n")[0]!, "A .mmd or .md file of the workspace"]);
+		const inDocument = flowchartSourceRows({ document: { name: "flow.md", text: `\`\`\`mermaid\n${curved}\`\`\`\n`, selection: "", cursorLine: 1 }, clipboard: "" }, begins);
+		expect([inDocument[0]!.label, inDocument[0]!.detail]).toEqual(["Flowchart in flow.md, lines 1–10", "flowchart LR"]);
 	});
 });

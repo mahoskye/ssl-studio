@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import { createRoot, flush, snapshot } from "solid-js";
 import type { AgentChange } from "../src/view/agent/editorTools";
 import { answered, connectTestRpc, dialogs, disconnectTestRpc, documents, files, first, making, openFile, resetAll, save, setState, state, typeInto, until } from "./viewWithFakeServer";
+import { allAnswered } from "./late";
 
 const { ChangedFiles } = await import("../src/view/agent/ChangedFiles");
 const { changes, setChanges, undoChanges } = await import("../src/view/agent/editorTools");
@@ -95,6 +96,8 @@ describe("the list of what the agent changed", () => {
 		looked.length = 0;
 		await refreshGit();
 		await until(() => (flush(), looked.includes(last)));
+		// Asked about the last, and not yet answered.
+		await allAnswered();
 	};
 	/** The window with these changes in its list. What it knew of the files of another test it has forgotten: they were not in the list once. */
 	const watch = async (...list: ReturnType<typeof change>[]) => {
@@ -394,7 +397,11 @@ describe("the list of what the agent changed", () => {
 		git("x");
 		await watch(change(made, null), change(last));
 		await look(last);
-		git("x\ny", [], () => setChanges((s) => void (s.list = s.list.map((one) => (one.path === made ? { ...one, after: "x\ny\nz" } : one)))));
+		git("x\ny", [], () => {
+			setChanges((s) => void (s.list = s.list.map((one) => (one.path === made ? { ...one, after: "x\ny\nz" } : one))));
+			// Asked once: the answer that is on its way is the one it is about.
+			git("x");
+		});
 		await look(last);
 		expect([named(), listed(), versions]).toEqual([["notes.md docs", "b.ssl snowline"], [made, last], []]);
 		// And once it is as git has it, it is decided.

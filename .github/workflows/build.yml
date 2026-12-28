@@ -1,5 +1,8 @@
 # Tests, then a release build on each OS (Electrobun builds only for the
 # machine it runs on). Artifacts carry the pinned language server.
+# Beside them four jobs on Linux break the app on purpose, a quarter of the
+# breaks each, and see that the tests notice (ADR 0061). On one system: what is
+# asked is about the tests.
 name: build
 
 on:
@@ -22,11 +25,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(startsWith(github.ref_name, 'mac-check/') && '["macos-latest"]' || '["windows-latest", "ubuntu-latest", "macos-latest"]') }}
+        include: >-
+          ${{ fromJSON(startsWith(github.ref_name, 'mac-check/') && '[{"os": "macos-latest"}]' || '[
+          {"os": "windows-latest"}, {"os": "ubuntu-latest"}, {"os": "macos-latest"},
+          {"os": "ubuntu-latest", "breaks": "1/4"}, {"os": "ubuntu-latest", "breaks": "2/4"},
+          {"os": "ubuntu-latest", "breaks": "3/4"}, {"os": "ubuntu-latest", "breaks": "4/4"}]') }}
     runs-on: ${{ matrix.os }}
-    # A run takes about five minutes, and about fifteen on Linux, which tries the breaks. Without this a stalled step
-    # waits for six hours.
-    timeout-minutes: 30
+    # Without this a stalled step waits for six hours.
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -86,6 +92,7 @@ jobs:
 
       - name: Type check
         id: check
+        if: ${{ !matrix.breaks }}
         run: hutch run check
 
       # The tests run when the type check fails too: one failed check hid what the tests do on that system.
@@ -93,10 +100,10 @@ jobs:
         if: ${{ !cancelled() && steps.check.conclusion != 'skipped' }}
         run: bun scripts/test.ts
 
-      # That the tests notice a broken feature (ADR 0061). On one system: what is asked is about the tests.
+      # Each test is run as the code is before it is run broken, so nothing else is asked first.
       - name: Breaks
-        if: ${{ !cancelled() && steps.check.conclusion == 'success' && runner.os == 'Linux' }}
-        run: bun scripts/breaks.ts
+        if: ${{ matrix.breaks }}
+        run: bun scripts/breaks.ts --part ${{ matrix.breaks }}
 
       # The app itself, in the Mac's own desktop. The close check cannot be done there (scripts/window-close.ts).
       - name: Desktop self-tests
@@ -108,10 +115,11 @@ jobs:
           exit $((first | second))
 
       - name: Release build
+        if: ${{ !matrix.breaks }}
         run: hutch run build
 
       - uses: actions/upload-artifact@v7
-        if: ${{ !startsWith(github.ref_name, 'mac-check/') }}
+        if: ${{ !matrix.breaks && !startsWith(github.ref_name, 'mac-check/') }}
         with:
           name: ssl-studio-${{ matrix.os }}
           path: artifacts/

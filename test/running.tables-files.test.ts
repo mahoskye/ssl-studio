@@ -2,9 +2,8 @@
 // text, a change of it from outside, a long one and an empty one.
 import { expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
-import { inApp, type RunningApp } from "./runningApp";
+import { cell, inApp, type RunningApp } from "./runningApp";
 
-const cell = (row: number, column: number) => `[data-row="${row - 1}"] > [data-col="${column - 1}"]`;
 /** The rows on the screen from top to bottom, each as its cells with a stroke between. */
 const rows = (app: RunningApp) => app.measure<string[]>(`[...document.querySelectorAll(".table-view tbody tr[data-row]")].map((row) => [...row.querySelectorAll("td[data-col]")].map((cell) => cell.innerText.trim()).join("|"))`);
 /** The row and the column that have the keyboard, as they are counted on the screen. */
@@ -53,20 +52,26 @@ test("the table and its text are one: what is changed in the one is in the other
 	await app.sees("code editor");
 	expect((await app.look(".monaco-editor")).split("\n").slice(1, 4).map((line) => line.replace(/^ *\d+ \| /, "").replace(/\s+/g, " "))).toEqual(["Well Name, long Depth", "W-01 Mill Lane 12.5", 'W-02 "Pit ""B""" 8.1']);
 	await app.click(".monaco-editor .view-lines");
-	await app.keys("mod+end");
-	await app.paste("W-03\tShaft\t31\n");
+	await app.toEnd();
+	// At a person's pace, as words are offered while a script is written: there Tab would take "Mill" for this one.
+	for (const word of ["W-03", "Mil"]) {
+		await app.type(word, 90);
+		await app.keys("tab");
+	}
+	await app.type("31");
+	await app.keys("enter");
 	await app.click("Table");
 	await app.sees("3 rows");
-	expect(await rows(app)).toEqual(["W-01|Mill Lane|12.5", 'W-02|Pit "B"|8.1', "W-03|Shaft|31"]);
+	expect(await rows(app)).toEqual(["W-01|Mill Lane|12.5", 'W-02|Pit "B"|8.1', "W-03|Mil|31"]);
 	await app.click(cell(3, 3));
 	await app.type("32");
 	await app.keys("enter", "mod+s");
-	await app.saved("registry/wells.tsv", lines("Well\tName, long\tDepth", "W-01\tMill Lane\t12.5", 'W-02\t"Pit ""B"""\t8.1', "W-03\tShaft\t32"));
+	await app.saved("registry/wells.tsv", lines("Well\tName, long\tDepth", "W-01\tMill Lane\t12.5", 'W-02\t"Pit ""B"""\t8.1', "W-03\tMil\t32"));
 	await app.click("Text");
 	await app.sees("code editor");
 	await app.click(".monaco-editor .view-lines");
 	await app.keys("mod+z", "mod+s");
-	await app.saved("registry/wells.tsv", lines("Well\tName, long\tDepth", "W-01\tMill Lane\t12.5", 'W-02\t"Pit ""B"""\t8.1', "W-03\tShaft\t31"));
+	await app.saved("registry/wells.tsv", lines("Well\tName, long\tDepth", "W-01\tMill Lane\t12.5", 'W-02\t"Pit ""B"""\t8.1', "W-03\tMil\t31"));
 }));
 
 const WELLS = lines("Well,Name,Depth", "W-01,Mill,1", "W-02,Quarry,2");

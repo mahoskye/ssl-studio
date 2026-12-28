@@ -9,6 +9,7 @@ import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { GFM, parser } from "@lezer/markdown";
 import { marked, type Token, type Tokens } from "marked";
 import { markdownToDocx, parseDocxToMarkdown } from "../src/bun/docx";
+import { growth, LINEAR } from "./growth";
 
 const base = mkdtempSync(join(tmpdir(), "ssl-studio-p4l1-"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
@@ -274,13 +275,10 @@ console.log(JSON.stringify({ file: bytes.length, length: markdown.length, first:
 	});
 
 	test("a text of signs is read in the time of a text, not of each sign", () => {
-		const started = performance.now();
 		const markdown = readText("*_`[".repeat(250_000));
-		const took = performance.now() - started;
 		expect(markdown.length).toBe(2_000_000);
 		expect(markdown.startsWith("\\*\\_\\`\\[\\*")).toBe(true);
-		// Tens of milliseconds; the limit is for a slow machine.
-		expect(took).toBeLessThan(3000);
+		expect(growth((n) => "*_`[".repeat(n * 40), readText, 4)).toBeLessThan(LINEAR);
 	});
 });
 
@@ -388,6 +386,32 @@ describe("B11-11 Word export: a numbered list is a numbered list of Word, and co
 		expect(roundTrip("> [!Tip] Warning\n> The bank is wet.")).toBe("> [!tip] Warning\n> The bank is wet.");
 	});
 
+	test("a callout that folds, code in c# and .net and the side of a table's columns come back from Word", () => {
+		const callouts = ["> [!warning]- Mind the step", "> The bank is wet.", ">", "> > [!tip]+", "> > Go round by the weir.", "", "> [!note] Folded", "> This one does not fold."];
+		const code = ["```c#", "var level = 12.5m; // at W-01", "```", "", "```.net", "level", "```", "", "```c", "x", "```"];
+		const tables = ["| Well | Depth | Dug | Note |", "| :--- | ---: | :---: | --- |", "| W-01 | 12.5 | 1987 | dry |", "| W-02 | 7 |  | |".replace("| |", "|  |"), "", "| Gauge | Level |", "| ---: | --- |"];
+		const all = [...callouts, "", ...code, "", ...tables].join("\n");
+		expect(roundTrip(all).split("\n")).toEqual(all.split("\n"));
+		// What stands behind the language is not a part of its name.
+		expect(roundTrip("~~~C#{1,3} title=\"level\"\nx\n~~~")).toBe("```c#\nx\n```");
+		// In Word a heading often stands in the middle and its column does not, and a change nobody has accepted is not how it stands.
+		const cell = (words: string, side = "", was = "") => `<w:tc>${para(run(words), `${side && `<w:jc w:val="${side}"/>`}${was && `<w:pPrChange w:id="1"><w:pPr><w:jc w:val="${was}"/></w:pPr></w:pPrChange>`}`)}</w:tc>`;
+		const row = (...cells: string[]) => `<w:tr>${cells.join("")}</w:tr>`;
+		const table = `<w:tbl>${row(cell("Well", "center"), cell("Depth", "center"), cell("Dug", "center"), cell("Note", "center"))}${row(cell("W-01", "", "right"), cell("12.5", "end"), cell("1987", "center"), cell("dry", "start"))}${row(cell("W-02"), cell("7", "right"), cell("1991"), cell("wet", "left"))}</w:tbl>`;
+		expect(parseDocxToMarkdown(zip([{ name: "word/document.xml", data: documentXml(table) }]), "wells.docx").markdown.split("\n")[1]).toBe("| --- | ---: | --- | :--- |");
+	});
+
+	test("a column that a program wrote at the left as it writes every paragraph has no side of its own, and the others keep theirs", () => {
+		const files = unzip(markdownToDocx({ title: "Round", markdown: "Read at noon.\n\n| Well | Depth | Dug | Note |\n| :--- | ---: | :---: | --- |\n| W-01 | 12.5 | 1987 | dry |\n| W-02 | 7 |  | wet |", headerFooter: false }));
+		const read = (body: string) => parseDocxToMarkdown(zip([...files].map(([name, data]) => ({ name, data: name === "word/document.xml" ? body : data }))), "round.docx").markdown.split("\n").find((line) => /^\| :?-/.test(line));
+		// As LibreOffice saves it again.
+		const sided = files.get("word/document.xml")!.replace(/<w:p>(<w:pPr>)?(.*?)(?=<\/w:p>)/gs, (all, pPr: string | undefined, rest: string) => (/<w:jc /.test(all) ? all : pPr ? `<w:p><w:pPr>${rest.replace("</w:pPr>", '<w:jc w:val="left"/></w:pPr>')}` : `<w:p><w:pPr><w:jc w:val="left"/></w:pPr>${rest}`));
+		expect(sided.match(/<w:p[ >]/g)!.length).toBe(sided.match(/<w:jc [^>]*\/><\/w:pPr>/g)!.length);
+		expect(read(sided)).toBe("| --- | ---: | :---: | --- |");
+		// One paragraph that says nothing, and the side was chosen.
+		expect(read(sided.replace(/(<w:p>)<w:pPr>(?:(?!<\/w:pPr>).)*<\/w:pPr>/s, "$1"))).toBe("| :--- | ---: | :---: | :--- |");
+	});
+
 	test("a picture and a comment that somebody has put into code or into the title of a callout in Word stand right behind it", () => {
 		const files = unzip(markdownToDocx({ title: "Method sheet", markdown: "```sql\nSELECT WELL\nFROM WELLS\nORDER BY 1\n```\n\n> [!note] High water\n> Read it *twice*.", headerFooter: false }));
 		const drawing = `<w:r><w:drawing><a:blip r:embed="rIdP"/></w:drawing></w:r>`;
@@ -428,7 +452,7 @@ describe("B11-11 Word export: a numbered list is a numbered list of Word, and co
 			const body = unzip(markdownToDocx({ title: "Method sheet", markdown, headerFooter: false })).get("word/document.xml")!;
 			return [...body.matchAll(/<w:tc>.*?<\/w:tc>/gs)].map(([cell]) => `${/<w:t(?: [^>]*)?>([^<]*)/.exec(cell)?.[1]}:${[...cell.matchAll(/<w:jc w:val="(\w+)"\/>/g)].map(([, side]) => side)}`);
 		};
-		expect(sides("| Well | Name | Depth | Dug |\n| :--- | --- | ---: | :-: |\n| W-01 | Mill Lane | 12.5 | yes |\n| W-02 | Quarry | 8 | no |")).toEqual(["Well:", "Name:", "Depth:right", "Dug:center", "W-01:", "Mill Lane:", "12.5:right", "yes:center", "W-02:", "Quarry:", "8:right", "no:center"]);
+		expect(sides("| Well | Name | Depth | Dug |\n| :--- | --- | ---: | :-: |\n| W-01 | Mill Lane | 12.5 | yes |\n| W-02 | Quarry | 8 | no |")).toEqual(["Well:left", "Name:", "Depth:right", "Dug:center", "W-01:left", "Mill Lane:", "12.5:right", "yes:center", "W-02:left", "Quarry:", "8:right", "no:center"]);
 		// With no bars at the ends of a row, and set in.
 		expect(sides("  Well | Depth\n  --- | -:\n  W-01 | 12.5")).toEqual(["Well:", "Depth:right", "W-01:", "12.5:right"]);
 	});

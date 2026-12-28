@@ -624,6 +624,15 @@ describe("MenuBar, ContextMenu, QuickPick, DialogQueue & StatusBar Contracts", (
 		});
 		expect(merge(DEFAULT_SETTINGS, { layout: { leftWidth: 300 } as any }).layout.leftWidth).toBe(300);
 	});
+
+	test("[REQ-13] on a Mac a press with Ctrl and Cmd held together is the editor's or the system's, never the window's", () => {
+		const press = (key: string, more: object) => keyNamesForPlatform({ key, code: `Key${key.toUpperCase()}`, ...more }, true);
+		expect(press("g", { ctrlKey: true, metaKey: true })).toEqual([]);
+		expect(press("f", { ctrlKey: true, metaKey: true, shiftKey: true })).toEqual([]);
+		expect(press("g", { metaKey: true })).toEqual(["cmd+g", "ctrl+g"]);
+		// Elsewhere the Windows key held beside Ctrl changes nothing.
+		expect(keyNamesForPlatform({ key: "g", code: "KeyG", ctrlKey: true, metaKey: true }, false)).toEqual(["ctrl+g"]);
+	});
 });
 
 describe("Desktop Window, Browser Host Security, Z-Index & 27-Theme Contrast Contracts", () => {
