@@ -608,7 +608,8 @@ describe("Blocks — the lines an edit leaves to be formatted (finding 5b)", () 
 		// Code the server could not read is written as typed and no format follows it.
 		expect(edit).toContain('if (n.kind === "raw") {\n\t\t\treplaceLines(n.start, n.end, text, true);\n\t\t\treturn editedHere();');
 		const drop = between(src, "const drop = (e: DragEvent, line: number) => {", "const dropZone = ");
-		expect(drop).toContain("void formatEdited(editedLines(targetLine, inserted, model.getLineCount()));");
+		expect(drop).toContain("const span = editedLines(targetLine, inserted, model.getLineCount());");
+		expect(drop).toContain("void formatEdited(span)");
 		// The only format the view asks for is of line ranges, and it never sets a file's whole text.
 		expect(src.match(/session\.format\w+\(/g)).toEqual(["session.formatRanges("]);
 		expect(src).not.toContain(".setValue(");

@@ -466,11 +466,8 @@ describe("Pass-2 adversarial audit fixes — Plan, Graph, Backend & Notices", ()
 			/const curEdge = edge\(\);\s*if \(!curEdge \|\| curEdge\.from !== line\.from \|\| curEdge\.to !== line\.to\) \{\s*select\(null\);\s*setEdge\(\{ from: line\.from, to: line\.to \}\);\s*\}/,
 		);
 
-		// 2. Inline edit synchronous settled guard prevents Escape/Enter double-commit or escaped commit on blur
-		expect(src).toContain("let settled = false;");
-		expect(src).toMatch(/if \(e\.key === "Enter"\) \{\s*settled = true;\s*commitEdit\(e\.currentTarget\.value\);\s*\}/);
-		expect(src).toMatch(/if \(e\.key === "Escape"\) \{\s*settled = true;\s*setEditing\(null\);\s*refocus\(\);\s*\}/);
-		expect(src).toMatch(/onBlur=\{\(e\) => \{\s*if \(!settled && editing\(\) === target\) \{\s*settled = true;\s*commitEdit\(e\.currentTarget\.value, false\);\s*\}\s*\}\}/);
+		// 2. The words of a box go in once, by a key or by leaving it: what that does is asked in planningModeViewAssurance
+		expect(src).toContain("if (!settled && editing() === target) take(e.currentTarget.value, false);");
 
 		// 3. Remove keyed on marquee(), floatBarPos(), and activePathInfo()
 		expect(src).toContain("<Show when={marquee()}>");
