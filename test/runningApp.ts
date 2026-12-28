@@ -45,7 +45,8 @@ async function built(): Promise<string> {
 	const hash = createHash("sha256");
 	for (const path of sources()) hash.update(path.slice(ROOT.length)).update("\0").update(readFileSync(path)).update("\0");
 	const name = `ssl-studio-page-${hash.digest("hex").slice(0, 16)}`;
-	const page = join(tmpdir(), name);
+	const pages = process.env.SSL_STUDIO_PAGES || tmpdir();
+	const page = join(pages, name);
 	const claim = `${page}.claimed`;
 	for (const from = Date.now(); !existsSync(page); ) {
 		let mine = false;
@@ -60,8 +61,8 @@ async function built(): Promise<string> {
 		if (!mine) continue;
 		try {
 			if (existsSync(page)) break;
-			for (const old of readdirSync(tmpdir())) {
-				const path = join(tmpdir(), old);
+			for (const old of readdirSync(pages)) {
+				const path = join(pages, old);
 				if (/^ssl-studio-page-[0-9a-f]{16}(\.|$)/.test(old) && old !== `${name}.claimed` && Date.now() - statSync(path).mtimeMs > 24 * 3_600_000) rmSync(path, { recursive: true, force: true });
 			}
 			const half = mkdtempSync(`${page}.half-`);
