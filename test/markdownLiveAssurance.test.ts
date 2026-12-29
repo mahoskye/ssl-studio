@@ -43,7 +43,8 @@ import {
 	withImageWidth,
 } from "../src/shared/markdownEdit";
 import { fenceAtLine, findMarkdownCodeFences, replaceFencesInMarkdown } from "../src/shared/fencedFormat";
-import { matchFenceOpen, scanFencedBlocks, stripFencedBlocks, unclosedFenceIn } from "../src/shared/markdownFences";
+import { matchFenceOpen, scanFencedBlocks, stripFencedBlocks } from "../src/shared/markdownFences";
+import { openCode } from "../src/shared/markdownCode";
 import { liveMarks } from "../src/shared/markdownLive";
 import {
 	cellValueForEdit,
@@ -354,7 +355,7 @@ describe("Tables, fences, links, sections, citations, diff & HTML import [REQ-03
 		expect(fenceAtLine(md, 4)?.rawLang).toBe("sql");
 		expect(matchFenceOpen("```inline```")).toBeNull();
 		expect(scanFencedBlocks(md)).toHaveLength(1);
-		expect(unclosedFenceIn("```inline``` prose\n")).toBeNull();
+		expect(openCode("```inline``` prose\n")).toBeUndefined();
 		expect(stripFencedBlocks(md)).not.toContain("select 1;");
 		expect(replaceFencesInMarkdown(md, fences, new Map([[fences[0]!.openLine, "SELECT 1;"]]))).toContain("SELECT 1;");
 

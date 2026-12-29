@@ -4,7 +4,7 @@ import { csvDelimiterForPath, parseCsv } from "./csv";
 import { ticketsNamed } from "./filesSince";
 import { frontMatter } from "./frontMatter";
 import type { GitStatus } from "./gitStatus";
-import { isFenceClose, matchFenceOpen, unclosedFenceIn } from "./markdownFences";
+import { codeLines, openCode } from "./markdownCode";
 import { ticketsOfBranch } from "./menuBar";
 import { byName } from "./nameOrder";
 import { dirName, resolvePath } from "./paths";
@@ -226,8 +226,8 @@ export function cut(text: string, limit: number): string {
 	// Never let lastIndexOf return -1 (spaceless minified JSON/XML/HL7) and slice(0, -1) the entire file!
 	const end = spaceAt > limit * 0.5 ? spaceAt : limit;
 	const head = text.slice(0, end);
-	const open = unclosedFenceIn(head);
-	return open ? `${head} … (cut short)\n${open.ch.repeat(open.len)}` : `${head} … (cut short)`;
+	const open = openCode(head);
+	return open ? `${head} … (cut short)\n${open.mark}` : `${head} … (cut short)`;
 }
 /** A document's own words: without its front matter and its first heading, which the line above it already says. */
 const body = (text: string) => frontMatter(text).body.replace(/^\s*#\s+.*\r?\n/, "").trim();
@@ -238,30 +238,14 @@ export function extractSection(text: string, heading: string): string {
 	const headingRe = new RegExp(`^#{1,6}\\s+${escapeRegExp(heading)}\\s*$`, "i");
 	const anyHeadingRe = /^#{1,6}\s/;
 	const lines = text.split(/\r?\n/);
-	let fence: { ch: "`" | "~"; len: number } | null = null;
+	const inCode = codeLines(text);
 	let collecting = false;
 	const out: string[] = [];
 
-	for (const current of lines) {
-		if (!fence) {
-			const open = matchFenceOpen(current);
-			if (open) {
-				fence = open;
-				if (collecting) out.push(current);
-				continue;
-			}
-			if (!collecting) {
-				if (headingRe.test(current)) collecting = true;
-			} else {
-				if (anyHeadingRe.test(current)) break;
-				out.push(current);
-			}
-		} else {
-			if (isFenceClose(current, fence)) {
-				fence = null;
-			}
-			if (collecting) out.push(current);
-		}
+	for (const [i, current] of lines.entries()) {
+		if (!collecting) collecting = !inCode(i) && headingRe.test(current);
+		else if (!inCode(i) && anyHeadingRe.test(current)) break;
+		else out.push(current);
 	}
 	return out.join("\n").trim();
 }

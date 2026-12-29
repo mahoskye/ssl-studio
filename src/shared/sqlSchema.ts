@@ -1,6 +1,7 @@
 // Unified, pure SQL DDL inspection helpers for STARLIMS schema docs and
 // `docs/registries/database.csv` reconciliation. Handles SQL Server (T-SQL / SSMS)
 // and Oracle (PL/SQL / DBMS_METADATA) DDL cleanly without executing anything.
+import { codeLines } from "./markdownCode";
 
 export type SqlObjectEntry = {
 	/** Schema-qualified name when present (`dbo.FOLDERS`), else bare name (`FOLDERS`). */
@@ -1494,23 +1495,6 @@ const SCHEMA_SUBSECTION_RE =
 const formatMarkdownIndexCols = (cols: readonly string[], esc: (s: string) => string) =>
 	cols.map((c) => `\`${esc(c)}\``).join(", ");
 
-type FenceState = { ch: string; len: number } | null;
-
-function updateFenceState(line: string, fence: FenceState): FenceState {
-	const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
-	if (!m) return fence;
-	const marker = m[1]!;
-	const rest = m[2]!.trim();
-	if (!fence) {
-		if (marker[0] === "`" && rest.includes("`")) return fence;
-		return { ch: marker[0]!, len: marker.length };
-	}
-	if (marker[0] === fence.ch && marker.length >= fence.len && !rest) {
-		return null;
-	}
-	return fence;
-}
-
 /** Strips matches of `re` that fall outside single-quoted string literals. */
 function stripOutsideQuotes(text: string, re: RegExp): string {
 	const masked = maskSingleQuoted(text);
@@ -1731,14 +1715,9 @@ export function mergeSqlTablesIntoMarkdown(
 		const bodyStart = getBodyStart();
 		let startSearch = bodyStart;
 		let headLine = -1;
-		let fence: FenceState = null;
+		const inCode = codeLines(lines.join("\n"));
 		for (let i = bodyStart; i < lines.length; i++) {
-			const nextFence = updateFenceState(lines[i]!, fence);
-			if (nextFence !== fence) {
-				fence = nextFence;
-				continue;
-			}
-			if (fence) continue;
+			if (inCode(i)) continue;
 			const hm = parseSchemaHeading(lines[i]!);
 			if (hm) {
 				const hName = hm.text.toLowerCase();
@@ -1753,14 +1732,8 @@ export function mergeSqlTablesIntoMarkdown(
 			}
 		}
 		if (headLine < 0 && tables.length > 1) return null;
-		fence = null;
 		for (let i = startSearch; i < lines.length; i++) {
-			const nextFence = updateFenceState(lines[i]!, fence);
-			if (nextFence !== fence) {
-				fence = nextFence;
-				continue;
-			}
-			if (fence) continue;
+			if (inCode(i)) continue;
 			const trimmed = lines[i]!.trim();
 			const hm = parseSchemaHeading(trimmed);
 			if (headLine >= 0 && hm && !SCHEMA_SUBSECTION_RE.test(hm.text)) break;
@@ -1777,14 +1750,9 @@ export function mergeSqlTablesIntoMarkdown(
 	};
 
 	const findTableScopeEnd = (afterLine: number): number => {
-		let fence: FenceState = null;
+		const inCode = codeLines(lines.join("\n"));
 		for (let i = afterLine; i < lines.length; i++) {
-			const nextFence = updateFenceState(lines[i]!, fence);
-			if (nextFence !== fence) {
-				fence = nextFence;
-				continue;
-			}
-			if (fence) continue;
+			if (inCode(i)) continue;
 			const hm = /^#{1,2}\s+(.+)$/.exec(lines[i]!.trim());
 			if (hm) {
 				const headingText = hm[1]!.replace(/\s+#+\s*$/, "").replace(/^`|`$/g, "").trim();
@@ -1809,14 +1777,9 @@ export function mergeSqlTablesIntoMarkdown(
 		headingRe: RegExp,
 	): { headLine: number; tableStart: number; tableEnd: number } | null => {
 		let subHead = -1;
-		let fence: FenceState = null;
+		const inCode = codeLines(lines.join("\n"));
 		for (let i = fromLine; i < scopeEnd; i++) {
-			const nextFence = updateFenceState(lines[i]!, fence);
-			if (nextFence !== fence) {
-				fence = nextFence;
-				continue;
-			}
-			if (fence) continue;
+			if (inCode(i)) continue;
 			const hm = /^#{2,3}\s+(.+?)\s*$/.exec(lines[i]!.trim());
 			if (hm) {
 				if (subHead >= 0) break;
@@ -1838,14 +1801,13 @@ export function mergeSqlTablesIntoMarkdown(
 	const removeEmptySubsectionTable = (sub: { headLine: number; tableStart: number; tableEnd: number }, scopeEnd: number) => {
 		const hasProseBetween = lines.slice(sub.headLine + 1, sub.tableStart).some((l) => l.trim() !== "");
 		let hasProseAfter = false;
-		let fence: FenceState = null;
+		const inCode = codeLines(lines.join("\n"));
 		for (let k = sub.tableEnd; k < scopeEnd; k++) {
-			const nf = updateFenceState(lines[k]!, fence);
-			if (nf !== fence) {
+			if (inCode(k)) {
 				hasProseAfter = true;
 				break;
 			}
-			if (!fence && /^#{1,3}\s+/.test(lines[k]!.trim())) break;
+			if (/^#{1,3}\s+/.test(lines[k]!.trim())) break;
 			if (lines[k]!.trim() !== "") {
 				hasProseAfter = true;
 				break;
@@ -2181,7 +2143,7 @@ function parseMarkdownSchemaTables(schemaMd: string): DocTableCols[] {
 	let currentTable = fmTitle;
 	let currentDoc: DocTableCols | null = null;
 	let sectionKind: "columns" | "fks" | "indexes" | "other" = "columns";
-	let fence: FenceState = null;
+	const inCode = codeLines(lines.join("\n"));
 	const addDocFk = (target: DocTableCols, fk: DocForeignKey) => {
 		const localKey = fkLocalCols(fk).map((c) => c.toLowerCase()).join(",");
 		const refTblKey = bareTableKey(fk.refTable);
@@ -2200,12 +2162,7 @@ function parseMarkdownSchemaTables(schemaMd: string): DocTableCols[] {
 
 	for (let i = idx; i < lines.length; i++) {
 		const raw = lines[i]!;
-		const nextFence = updateFenceState(raw, fence);
-		if (nextFence !== fence) {
-			fence = nextFence;
-			continue;
-		}
-		if (fence) continue;
+		if (inCode(i)) continue;
 		const trimmed = raw.trim();
 		const hm = parseSchemaHeading(trimmed);
 		if (hm) {

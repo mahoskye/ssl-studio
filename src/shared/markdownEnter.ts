@@ -4,6 +4,7 @@
 import { fenced } from "./catalog";
 import { withoutItemMark } from "./codeTokens";
 import { codeLineInQuote, findMarkdownCodeFences } from "./fencedFormat";
+import { type CodeBlock, codeBlocks } from "./markdownCode";
 import { blockquoteEnter, type TextChange, type TextEditResult } from "./markdownEdit";
 import { listEnter, numberAs } from "./markdownText";
 
@@ -28,7 +29,8 @@ export function markdownEnter(text: string, at: number, eol = "\n"): TextEditRes
 		}
 	}
 	// Code has no lists and no quotes. The line that opens it is not inside it.
-	if (fenced(text).some(([start, end]) => from > start && at <= end)) return null;
+	const inQuote = (block: CodeBlock) => text.slice(block.from, text.indexOf(block.mark, block.from)).includes(">");
+	if (codeBlocks(text).some((block) => from > block.from && at <= block.to && !inQuote(block))) return null;
 	// The same in a quote, where the next line begins as the code's lines do: with the quote's mark, and under its item.
 	const inCode = codeLineInQuote(text, number);
 	if (inCode !== null) {

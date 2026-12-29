@@ -2,6 +2,7 @@
 // highlighting) and deterministic Git commit-message / ticket-changelog helpers.
 // Kept free of DOM, SolidJS, and Monaco so tests run directly under Bun.
 
+import { codeBlocks } from "./markdownCode";
 import { localDay } from "./dates";
 import { findInlineMathSpans, isSentence } from "./markdownText";
 import { baseName, relativeTo } from "./paths";
@@ -34,7 +35,6 @@ export type MarkdownDiffResult = {
 	stats: { same: number; added: number; removed: number; modified: number };
 };
 
-const FENCE_OPEN_RE = /^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$/;
 const ATX_HEADING_RE = /^[ \t]{0,3}(#{1,6})(?:[ \t]+|$)(.*)$/;
 const SETEXT_UNDERLINE_RE = /^[ \t]{0,3}(=+|-+)[ \t]*$/;
 const HR_RE = /^[ \t]{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
@@ -61,15 +61,6 @@ const normalizeBlock = (raw: string) =>
 		.join("\n")
 		.trim();
 
-const isFenceOpen = (line: string): { ch: string; len: number; info: string } | null => {
-	const m = FENCE_OPEN_RE.exec(line);
-	if (!m) return null;
-	const ch = m[1]![0]!;
-	const info = m[2]!.trim();
-	if (ch === "`" && info.includes("`")) return null;
-	return { ch, len: m[1]!.length, info };
-};
-
 const isTableStart = (lines: readonly string[], i: number): boolean => {
 	if (i + 1 >= lines.length) return false;
 	const head = lines[i]!;
@@ -85,6 +76,7 @@ export function segmentMarkdownBlocks(md: string): MarkdownBlock[] {
 	const clean = md.replace(/\r\n/g, "\n");
 	if (!clean.trim()) return [];
 	const lines = clean.split("\n");
+	const codeAt = new Map(codeBlocks(clean).map((block) => [block.first, block]));
 	const blocks: MarkdownBlock[] = [];
 	const push = (kind: MarkdownBlockKind, rawLines: string[]) => {
 		const raw = rawLines.join("\n");
@@ -101,20 +93,12 @@ export function segmentMarkdownBlocks(md: string): MarkdownBlock[] {
 		}
 
 		// 1. Fenced code block
-		const fence = isFenceOpen(line);
-		if (fence) {
-			const buf = [line];
-			i++;
-			const closeRe = new RegExp(`^[ \\t]{0,3}${fence.ch}{${fence.len},}[ \\t]*$`);
-			while (i < lines.length) {
-				buf.push(lines[i]!);
-				if (closeRe.test(lines[i]!)) {
-					i++;
-					break;
-				}
-				i++;
-			}
-			push("code", buf);
+		const code = codeAt.get(i);
+		if (code && /^[ \t]*[`~]/.test(line)) {
+			// It is drawn by itself: with the room of the item it stands in, its marks would be text.
+			const room = new RegExp(`^[ \\t]{0,${line.search(/\S/)}}`);
+			push("code", lines.slice(i, code.last + 1).map((each) => each.replace(room, "")));
+			i = code.last + 1;
 			continue;
 		}
 
@@ -169,16 +153,18 @@ export function segmentMarkdownBlocks(md: string): MarkdownBlock[] {
 		const listMatch = LIST_ITEM_RE.exec(line);
 		if (listMatch) {
 			const baseIndent = listMatch[1]!.replace(/\t/g, "    ").length;
-			const buf = [line];
-			i++;
+			// Code in it is all its own, with an empty line in it or without.
+			const own = codeAt.get(i)?.last ?? i;
+			const buf = lines.slice(i, own + 1);
+			i = own + 1;
 			while (i < lines.length) {
 				const next = lines[i]!;
 				if (!next.trim()) break;
 				const nextList = LIST_ITEM_RE.exec(next);
 				const nextIndent = (next.match(/^[ \t]*/)![0] ?? "").replace(/\t/g, "    ").length;
 				if (nextList && nextIndent <= baseIndent) break;
-				const last = Math.max(i, formulaEnd(lines, i));
-				if (!nextList && nextIndent <= baseIndent && (isFenceOpen(next) || ATX_HEADING_RE.test(next) || BLOCKQUOTE_RE.test(next) || HR_RE.test(next) || last > i || isTableStart(lines, i))) {
+				const last = codeAt.get(i)?.last ?? Math.max(i, formulaEnd(lines, i));
+				if (!nextList && nextIndent <= baseIndent && (codeAt.has(i) || ATX_HEADING_RE.test(next) || BLOCKQUOTE_RE.test(next) || HR_RE.test(next) || last > i || isTableStart(lines, i))) {
 					break;
 				}
 				buf.push(...lines.slice(i, last + 1));
@@ -201,7 +187,7 @@ export function segmentMarkdownBlocks(md: string): MarkdownBlock[] {
 		while (i < lines.length) {
 			const next = lines[i]!;
 			if (!next.trim()) break;
-			if (isFenceOpen(next) || ATX_HEADING_RE.test(next) || BLOCKQUOTE_RE.test(next) || HR_RE.test(next) || LIST_ITEM_RE.test(next) || formulaEnd(lines, i) > 0 || isTableStart(lines, i)) {
+			if (codeAt.has(i) || ATX_HEADING_RE.test(next) || BLOCKQUOTE_RE.test(next) || HR_RE.test(next) || LIST_ITEM_RE.test(next) || formulaEnd(lines, i) > 0 || isTableStart(lines, i)) {
 				break;
 			}
 			buf.push(next);
@@ -710,13 +696,8 @@ function diffTable(beforeRaw: string, afterRaw: string): { before: string; after
 }
 
 function unpackFence(raw: string): { lang: string; bodyLines: string[] } {
-	const lines = raw.split("\n");
-	const open = isFenceOpen(lines[0] ?? "");
-	if (!open) return { lang: "", bodyLines: lines };
-	const lang = (open.info.split(/\s+/)[0] ?? "").replace(/[^A-Za-z0-9_+-]/g, "");
-	const closeRe = new RegExp(`^[ \\t]{0,3}${open.ch}{${open.len},}[ \\t]*$`);
-	const hasClose = lines.length > 1 && closeRe.test(lines[lines.length - 1]!);
-	return { lang, bodyLines: lines.slice(1, hasClose ? -1 : undefined) };
+	const [block] = codeBlocks(raw);
+	return block ? { lang: block.lang, bodyLines: block.code } : { lang: "", bodyLines: raw.split("\n") };
 }
 
 function diffEscapedCodeLine(aLine: string, bLine: string): { before: string; after: string } {

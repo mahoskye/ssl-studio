@@ -599,9 +599,11 @@ describe("Round 4A — liveBridge identity-checked unregistration", () => {
 
 describe("Round 4A — markdownFoldService 3,000-line performance & block widget prefix anchoring", () => {
 	test("markdownFoldService evaluates all 3,000 lines cleanly without O(N^2) slowdown", () => {
-		/** A note of so many sections, of fifty lines each. */
+		let notes = 0;
+		/** A note of so many sections, of fifty lines each. No two are alike: where the code of a text is, is kept for the next that asks. */
 		const note = (sections: number) => {
 			const lines: string[] = [];
+			notes++;
 			for (let i = 0; i < sections; i++) {
 				lines.push(`## Section ${i + 1}`);
 				lines.push("- Parent item");
@@ -611,7 +613,7 @@ describe("Round 4A — markdownFoldService 3,000-line performance & block widget
 				lines.push("echo ok");
 				lines.push("```");
 				for (let j = 0; j < 43; j++) {
-					lines.push(`Plain prose line ${i}-${j} discussing STARLIMS lab workflow details.`);
+					lines.push(`Plain prose line ${notes}-${i}-${j} discussing STARLIMS lab workflow details.`);
 				}
 			}
 			return EditorState.create({ doc: lines.join("\n"), extensions: [markdownFoldService] });

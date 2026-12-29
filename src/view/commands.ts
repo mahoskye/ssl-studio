@@ -50,6 +50,7 @@ import { lineChanges } from "../shared/lineDiff";
 import { localDay } from "../shared/dates";
 import { baseName, dirName, hasDotGitSegment, isInside, joinPath, relativePath, relativeTo } from "../shared/paths";
 import { defaultLayout, type DocFile, type GitBranchesResult, type GitGraphCommit, type GitMergeHow, type GitStashResult, type Settings, type SettingsPatch } from "../shared/protocol";
+import { codeBlocks } from "../shared/markdownCode";
 import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, ON_THE_TEXT, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
 import { byName } from "../shared/nameOrder";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
@@ -2474,39 +2475,11 @@ async function runProjectDocAction(name: keyof R6ProjectDocsApi) {
 
 /** Extracts fenced Mermaid flowchart blocks from Markdown text with 1-based start/end lines. */
 function findMermaidBlocks(markdown: string): { code: string; startLine: number; /** The line its code begins on. */ firstLine: number; endLine: number }[] {
-	const lines = markdown.split(/\r?\n/);
-	const out: ReturnType<typeof findMermaidBlocks> = [];
-	let i = 0;
-	while (i < lines.length) {
-		const open = /^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$/.exec(lines[i]!);
-		if (!open) {
-			i++;
-			continue;
-		}
-		const ch = open[1]![0]!;
-		const len = open[1]!.length;
-		const info = open[2]!.trim();
-		if (ch === "`" && info.includes("`")) {
-			i++;
-			continue;
-		}
-		const lang = (info.split(/\s+/)[0] ?? "").toLowerCase();
-		const closeRe = new RegExp(`^[ \\t]{0,3}${ch}{${len},}[ \\t]*$`);
-		let closeIdx = -1;
-		for (let j = i + 1; j < lines.length; j++) {
-			if (closeRe.test(lines[j]!)) {
-				closeIdx = j;
-				break;
-			}
-		}
-		if (closeIdx < 0) break;
-		if (lang === "mermaid" || lang === "mmd") {
-			const code = lines.slice(i + 1, closeIdx).join("\n").trim();
-			if (code) out.push({ code, startLine: i + 1, firstLine: lines.findIndex((line, at) => at > i && line.trim() !== "") + 1, endLine: closeIdx + 1 });
-		}
-		i = closeIdx + 1;
-	}
-	return out;
+	return codeBlocks(markdown).flatMap((block) => {
+		const code = block.code.join("\n").trim();
+		if (!block.closed || !code || (block.lang !== "mermaid" && block.lang !== "mmd")) return [];
+		return [{ code, startLine: block.first + 1, firstLine: block.first + 2 + block.code.findIndex((line) => line.trim() !== ""), endLine: block.last + 1 }];
+	});
 }
 
 /** The line that the flowchart in a text begins with, by which it is known in a list, or null where the parser finds none. */
