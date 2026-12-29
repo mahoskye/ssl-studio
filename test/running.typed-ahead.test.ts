@@ -65,3 +65,41 @@ test("a name that is pasted right after F2 is the new name", inApp({ files: WELL
 	await app.keys("mod+s");
 	await app.saved("src/Reports/Weekly.ssl", RENAMED);
 }));
+
+/** Asks the list at the top of the window for something, and waits only until it is the one that is chosen. */
+const askFor = async (app: RunningApp, keys: string, words: string, row: string) => {
+	await app.keys(keys);
+	await app.until("the list is open", async () => (await app.keyboard()).startsWith("combobox"));
+	await app.type(words);
+	await app.until(`${row} is chosen`, () => app.measure<boolean>(`document.querySelector("[role=dialog] [role=option][aria-selected=true]")?.textContent.includes(${JSON.stringify(row)}) ?? false`));
+};
+
+test("what is typed right after Enter in Go to file goes into that file, a script or a document, and never into the one that one was in", inApp({ files: WELLS }, async (app) => {
+	await app.open("Weekly.ssl");
+	await app.sees("PROCEDURE Weekly");
+	await askFor(app, "mod+p", "Depths.ssl", "Depths.ssl");
+	await app.quickly("enter", "/", "*", "n", "e", "w", ";", "enter");
+	await app.sees(/tab "Depths\.ssl, unsaved changes" .*selected/);
+	await app.keys("mod+s");
+	await app.saved("src/Wells/Depths.ssl", `/*new;\n${DEPTHS}`);
+	// The first document of the day: its editor is only made then.
+	await askFor(app, "mod+p", "AGENTS.md", "AGENTS.md");
+	await app.quickly("enter", "mod+a", "r", "a", "i", "n", "enter", "s", "n", "o", "w", "left", "backspace");
+	await app.keys("mod+s");
+	await app.saved("AGENTS.md", "rain\nsnw");
+	await app.seesNo("unsaved changes");
+	expect(app.disk("src/Reports/Weekly.ssl")).toBe(REPORT);
+}));
+
+test("what is typed right after Enter in the list of commands goes to what the command opens: a list, a question, or the text again", inApp({ files: WELLS }, async (app) => {
+	await app.open("Weekly.ssl");
+	await app.sees("PROCEDURE Weekly");
+	await askFor(app, "mod+shift+p", "Preferences: Color Theme", "Color Theme");
+	await app.quickly("enter", "s", "t", "u", "d", "i", "o", "space", "l", "i", "g", "h", "t", "enter");
+	await app.until("the light theme is chosen", () => app.measure<boolean>("!document.querySelector('[role=dialog]') && document.documentElement.dataset.theme === 'light'"));
+	await askFor(app, "mod+shift+p", "View: Toggle Word Wrap", "View: Toggle Word Wrap");
+	await app.quickly("enter", "/", "*", "k", ";");
+	await app.sees(/tab "Weekly\.ssl, unsaved changes" .*selected/);
+	await app.keys("mod+s");
+	await app.saved("src/Reports/Weekly.ssl", `/*k;${REPORT}`);
+}));

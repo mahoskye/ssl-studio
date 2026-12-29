@@ -30970,6 +30970,17 @@ export const breaks: readonly Break[] = [
 		test: "test/running.typed-ahead.test.ts",
 		name: "a new name typed right after F2, with no pause at all, is the new name, and nothing of it goes into the script",
 	},
+	{
+		task: "find",
+		what: "What is typed right after Enter in Go to file goes into the file that one was in",
+		spec: "shell-chrome-menus-and-navigation",
+		id: "REQ-08",
+		file: "src/view/QuickPick.tsx",
+		find: "void keysWaitFor(async () => {",
+		replace: "void (async (work: () => Promise<unknown>) => work())(async () => {",
+		test: "test/running.typed-ahead.test.ts",
+		name: "what is typed right after Enter in Go to file goes into that file, a script or a document, and never into the one that one was in",
+	},
 ];
 
 /** A file's text with the break in it. */
