@@ -436,6 +436,8 @@ const MAC_EDITS: Record<string, string> = {
 export class RunningApp {
 	/** What the page threw. A test ends with none. */
 	readonly thrown: string[] = [];
+	/** What is still being asked about what was thrown. */
+	private readonly asking: Promise<unknown>[] = [];
 	private browser!: Browser;
 	private host?: Bun.Subprocess<"pipe", "pipe", any>;
 	private chromium?: Promise<Chromium>;
@@ -460,7 +462,7 @@ export class RunningApp {
 			}
 		};
 		const heard: Heard = (method, params) => {
-			if (method === "Runtime.exceptionThrown") app.thrown.push(String(params.exceptionDetails?.exception?.description ?? params.exceptionDetails?.text));
+			if (method === "Runtime.exceptionThrown") app.throws(params.exceptionDetails ?? {});
 		};
 		try {
 			mkdirSync(folder, { recursive: true });
@@ -488,6 +490,25 @@ export class RunningApp {
 		return app;
 	}
 
+	/** An error says itself what it is. Of an event the browser says that it is one, and no more: it is asked what happened, and to what. */
+	private throws({ text, url, lineNumber, stackTrace, exception }: Record<string, any>) {
+		const at = this.thrown.push(String(exception?.description ?? text)) - 1;
+		if (!exception?.objectId || exception.subtype === "error") return;
+		const from = stackTrace?.callFrames?.[0] ?? (url ? { url, lineNumber } : undefined);
+		const what = this.browser.send("Runtime.callFunctionOn", { objectId: exception.objectId, returnByValue: true, functionDeclaration: `function () {
+			if (!(this instanceof Event)) return JSON.stringify(this)?.slice(0, 300) ?? "";
+			const to = this.target;
+			return [this.type, this.message, to && "at " + (to.outerHTML?.slice(0, 300) ?? to.constructor.name), to?.url ?? to?.src ?? to?.error?.message].filter(Boolean).join(", ");
+		}` });
+		this.asking.push(Promise.race([what, sleep(2000)]).then((said) => {
+			this.thrown[at] = [`${this.thrown[at]}: ${said?.result?.value || "no more is known of it"}`, text, from && `${from.url}:${from.lineNumber + 1}`].filter(Boolean).join(", ");
+		}, () => {}));
+	}
+	/** All that the page has thrown, once what can be known of it is known. */
+	async allThrown() {
+		await Promise.all(this.asking);
+		return this.thrown;
+	}
 	/** Nothing of the surroundings that could reach an account, a setting or an agent of the person whose machine this is. */
 	private get surroundings(): Record<string, string> {
 		const home = join(this.base, "home");
@@ -547,7 +568,8 @@ export class RunningApp {
 
 	/** Runs git in the project, or in the folder of that name beside it, and gives what it says. */
 	git(...args: string[]): string {
-		const run = Bun.spawnSync(["git", ...args], { cwd: this.folder, env: this.surroundings });
+		// A question that also wrote the index anew would hold it for a moment, and a switch of the app's would be refused in it.
+		const run = Bun.spawnSync(["git", ...args], { cwd: this.folder, env: { ...this.surroundings, GIT_OPTIONAL_LOCKS: "0" } });
 		if (run.exitCode) throw new Error(`git ${args.join(" ")}: ${run.stderr.toString()}`);
 		return run.stdout.toString().trimEnd();
 	}
@@ -857,7 +879,7 @@ export class RunningApp {
 		})()`).catch((why) => `not to be read (${why})`);
 		// Which one GitHub has is written nowhere else, and versions differ in when they let go of a greyed-out button.
 		const { product } = await this.browser.send("Browser.getVersion").catch(() => ({ product: "a browser that does not say its version" }));
-		return `In ${product}. Keyboard: ${front.keyboard}. In front: ${front.dialogs.join(" | ") || "nothing"}. Notices: ${front.notices.join(" | ") || "none"}. Behind the bell: ${bell || "none"}. Thrown: ${this.thrown.join(" | ") || "nothing"}\nPicture: ${picture}\n${look.slice(0, 9000)}`;
+		return `In ${product}. Keyboard: ${front.keyboard}. In front: ${front.dialogs.join(" | ") || "nothing"}. Notices: ${front.notices.join(" | ") || "none"}. Behind the bell: ${bell || "none"}. Thrown: ${(await this.allThrown()).join(" | ") || "nothing"}\nPicture: ${picture}\n${look.slice(0, 9000)}`;
 	}
 
 	// ------------------------------------------------------------ what is on the disk
@@ -935,7 +957,7 @@ export const inApp = (setUp: SetUp, work: (app: RunningApp) => Promise<void>) =>
 	try {
 		app = await RunningApp.start(setUp);
 		await within(app, begun, setUp.lastWord ?? LAST_WORD, work);
-		if (app.thrown.length) throw new Error(`The page threw: ${app.thrown.join("\n")}`);
+		if (app.thrown.length) throw new Error(`The page threw: ${(await app.allThrown()).join("\n")}`);
 	} catch (why) {
 		await app?.failed();
 		throw why;

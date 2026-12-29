@@ -382,6 +382,7 @@ function createMockSideEditor() {
 			model = m;
 		},
 		focus: () => {},
+		getContribution: () => null,
 		createContextKey: () => ({ set() {}, reset() {}, get: () => true }),
 		onDidChangeModel: () => ({ dispose() {} }),
 		onDidChangeModelContent: () => ({ dispose() {} }),

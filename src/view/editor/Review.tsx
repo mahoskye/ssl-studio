@@ -32,6 +32,7 @@ import { languageFor } from "./languages";
 import { drawnMarkdown, finishMarkdown, hydrateMathInElement } from "./markdownHtml";
 import { monaco } from "./monaco";
 import { changeSize, changeStops, columnsChanged, CSV_DRAWN, diffCsvTables, filterDiffRows, firstChangeIn, levelHeights, partWith, reviewFlow, rowsDrawn, shouldCloseComparisonOnEscape, type DrawnPart } from "./reviewFlow";
+import { focusRenameBoxWhenDrawn } from "./renameBox";
 
 /** `ok: null` is a check that could not be made, or a fact to keep in mind: it is never shown as a pass. */
 export type Check = { label: string; ok: boolean | null; detail?: string };
@@ -787,6 +788,7 @@ export function ReviewView() {
 		// Ctrl+F12 goes to the definition here as it does in the editor: each side is told it is in a web view,
 		// which is where the editor keeps that key (see EditorGroup.tsx).
 		for (const side of [diff.getOriginalEditor(), diff.getModifiedEditor()]) side.createContextKey("isWeb", true);
+		focusRenameBoxWhenDrawn(diff.getModifiedEditor());
 		// How large the change is, kept up to date as the right side is edited.
 		// The first comparison also brings the first change into view: in a long script the top says nothing.
 		let shown = false;

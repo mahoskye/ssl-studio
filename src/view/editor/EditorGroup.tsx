@@ -53,6 +53,7 @@ import { useConflictMarks } from "./conflictMarks";
 import { useGitMarks } from "./gitMarks";
 import { installCommentCommands } from "./sslComments";
 import { installMenuOnHints } from "./hintMenu";
+import { focusRenameBoxWhenDrawn } from "./renameBox";
 import { installFormatterIndent, installPasteAndIndent } from "./sslIndent";
 import { installUndoStops } from "./undoStops";
 import { observeMarkerHoverSeverity } from "./hoverSeverity";
@@ -573,6 +574,7 @@ export function EditorGroup(props: { index: number }) {
 		const formatterIndent = installFormatterIndent(editor);
 		const pasteIndent = installPasteAndIndent(editor);
 		const hintMenu = installMenuOnHints(editor);
+		focusRenameBoxWhenDrawn(editor);
 		const undoStops = installUndoStops(editor, () => Boolean(shown && snapshot(state).dirty[shown]));
 		const stopHoverSeverity = observeMarkerHoverSeverity(editor);
 		setRoomy(editor.getLayoutInfo().width >= MINIMAP_FROM);

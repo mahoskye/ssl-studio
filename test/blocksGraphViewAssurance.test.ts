@@ -551,7 +551,7 @@ beforeAll(async () => {
 			createDiffEditor: () => ({
 				setModel() {},
 				getOriginalEditor: () => ({ createContextKey() {}, focus() {}, getModel: () => null }),
-				getModifiedEditor: () => ({ createContextKey() {}, focus() {}, getModel: () => null }),
+				getModifiedEditor: () => ({ createContextKey() {}, focus() {}, getModel: () => null, getContribution: () => null }),
 				onDidUpdateDiff: () => ({ dispose() {} }),
 				getLineChanges: () => [],
 				updateOptions() {},

@@ -911,7 +911,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 				createDiffEditor: () => ({
 					setModel() {},
 					getOriginalEditor: () => ({ createContextKey() {}, focus() {}, getModel: () => null }),
-					getModifiedEditor: () => ({ createContextKey() {}, focus() {}, getModel: () => null }),
+					getModifiedEditor: () => ({ createContextKey() {}, focus() {}, getModel: () => null, getContribution: () => null }),
 					onDidUpdateDiff: () => ({ dispose() {} }),
 					getLineChanges: () => [],
 					updateOptions() {},

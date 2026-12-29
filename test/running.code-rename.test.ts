@@ -68,6 +68,16 @@ test("undoing a rename asks for the other files: Cancel calls it off, one file a
 	await app.saved("src/Reports/Dry.ssl", DRY.replace("depthof", "DepthBelow"));
 }));
 
+test("the box for a new name has the keyboard also where the window is drawn late, and what is typed goes into it and not into the script", inApp({ files: WELLS }, async (app) => {
+	await app.open("Weekly.ssl");
+	await app.sees("PROCEDURE Weekly");
+	await app.goTo(7, 42);
+	// As on a machine that is busy: whatever is to be drawn is drawn 0.4 s after its time.
+	await app.measure("void ((draw) => (window.requestAnimationFrame = (what) => draw(() => setTimeout(() => what(performance.now()), 400))))(window.requestAnimationFrame.bind(window))");
+	await rename(app, "DepthOf", "DepthBelow");
+	await app.sees("Renamed “DepthOf” to “DepthBelow” in 2 files, which are not saved yet.");
+}));
+
 test("a name that cannot be is refused with its reason, and a parameter is renamed in its own procedure only", inApp({ files: WELLS }, async (app) => {
 	await app.open("Depths.ssl");
 	await app.sees("PROCEDURE IsDry");

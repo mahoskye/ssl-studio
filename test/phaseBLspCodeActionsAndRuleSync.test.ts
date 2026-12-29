@@ -276,6 +276,7 @@ const noopProxy = (extra: Record<string, any> = {}) =>
 	new Proxy(extra, { get: (target, prop) => (prop in target ? target[prop as any] : () => ({ dispose() {} })) });
 
 const makeSideEditor = () => ({
+	getContribution: () => null,
 	createContextKey: () => ({ set() {}, reset() {} }),
 	focus: () => {},
 	getDomNode: () => null,
