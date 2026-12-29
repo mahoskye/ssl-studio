@@ -30992,6 +30992,17 @@ export const breaks: readonly Break[] = [
 		test: "test/running.tables-shared.test.ts",
 		name: "whoever looks elsewhere in a long table stays there, and in a sorted one the row that is shown next is chosen for one that is gone",
 	},
+	{
+		task: "ticket",
+		what: "A release shows a registry as a table of six columns, with names that are too long for one",
+		spec: "working-documents-tickets-and-exports",
+		id: "CTR-01",
+		file: "src/shared/docExport.ts",
+		find: "\treturn rows.map((row) => {\n\t\tconst name = plain(row[0]);",
+		replace: "\tif (rows.length) return [headers, headers.map(() => \"---\"), ...rows].map((row) => `| ${row.map(plain).join(\" | \")} |`);\n\treturn rows.map((row) => {\n\t\tconst name = plain(row[0]);",
+		test: "test/r6ExportsAndDocx.test.ts",
+		name: "the lists of a release keep the rule for tables, however long the names in a registry are and however many columns it has",
+	},
 ];
 
 /** A file's text with the break in it. */

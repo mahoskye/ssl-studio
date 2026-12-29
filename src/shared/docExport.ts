@@ -2164,6 +2164,19 @@ export function inlineExportStyles(html: string): string {
 	return out + html.slice(lastEmit);
 }
 
+/**
+ * The rows of a registry, each on a line of its own: its name, and after it what the other columns say. A registry has more
+ * columns than a table in a document may have, and names that are too long for one, such as a script's (ADR 0008, ADR 0134).
+ */
+function registryLines({ headers, rows }: { headers: readonly string[]; rows: readonly (readonly string[])[] }): string[] {
+	const plain = (cell: string | undefined) => (cell ?? "").replace(/\s+/g, " ").trim();
+	return rows.map((row) => {
+		const name = plain(row[0]);
+		const more = headers.flatMap((header, at) => (at && plain(row[at]) ? [`${plain(header)}: ${plain(row[at])}`] : [])).join("; ");
+		return `- ${[name && `**${name}**`, more].filter(Boolean).join(" — ") || "—"}`;
+	});
+}
+
 /** Assembles a complete stakeholder release packet Markdown dossier for a ticket. */
 export function assembleTicketPacketMarkdown(input: TicketPacketInput): string {
 	const escCell = (v: string) => v.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
@@ -2367,12 +2380,7 @@ export function assembleTicketPacketMarkdown(input: TicketPacketInput): string {
 		for (const reg of input.registries) {
 			if (!reg.rows.length) continue;
 			parts.push(`### ${reg.title}`, "");
-			parts.push(`| ${reg.headers.map(escCell).join(" | ")} |`);
-			parts.push(`| ${reg.headers.map(() => "---").join(" | ")} |`);
-			for (const row of reg.rows) {
-				parts.push(`| ${reg.headers.map((_, idx) => escCell(row[idx] ?? "")).join(" | ")} |`);
-			}
-			parts.push("");
+			parts.push(...registryLines(reg), "");
 		}
 	}
 
@@ -3115,12 +3123,7 @@ export function assembleDeploymentManifestMarkdown(input: DeploymentManifestInpu
 		for (const reg of input.registries) {
 			if (!reg.rows.length) continue;
 			parts.push(`### ${reg.title}`, "");
-			parts.push(`| ${reg.headers.map(escCell).join(" | ")} |`);
-			parts.push(`| ${reg.headers.map(() => "---").join(" | ")} |`);
-			for (const row of reg.rows) {
-				parts.push(`| ${reg.headers.map((_, idx) => escCell(row[idx] ?? "")).join(" | ")} |`);
-			}
-			parts.push("");
+			parts.push(...registryLines(reg), "");
 		}
 	}
 
@@ -3470,12 +3473,7 @@ export function assembleReleaseBundleMarkdown(input: ReleaseBundleInput): string
 		parts.push("## Configuration & Registry Changes", "");
 		for (const reg of nonEmptyRegs) {
 			parts.push(`### ${reg.title}`, "");
-			parts.push(`| ${reg.headers.map(escCell).join(" | ")} |`);
-			parts.push(`| ${reg.headers.map(() => "---").join(" | ")} |`);
-			for (const row of reg.rows) {
-				parts.push(`| ${reg.headers.map((_, idx) => escCell(row[idx] ?? "")).join(" | ")} |`);
-			}
-			parts.push("");
+			parts.push(...registryLines(reg), "");
 		}
 	}
 
