@@ -34,7 +34,7 @@ jobs:
           {"os": "ubuntu-latest", "breaks": "3/4"}, {"os": "ubuntu-latest", "breaks": "4/4"},
           {"os": "windows-latest", "walks": "1/3"}, {"os": "windows-latest", "walks": "2/3"}, {"os": "windows-latest", "walks": "3/3"},
           {"os": "ubuntu-latest", "walks": "1/2"}, {"os": "ubuntu-latest", "walks": "2/2"},
-          {"os": "macos-latest", "walks": "1/2"}, {"os": "macos-latest", "walks": "2/2"}]') }}
+          {"os": "macos-latest", "walks": "1/3"}, {"os": "macos-latest", "walks": "2/3"}, {"os": "macos-latest", "walks": "3/3"}]') }}
     runs-on: ${{ matrix.os }}
     # Without this a stalled step waits for six hours.
     timeout-minutes: 45

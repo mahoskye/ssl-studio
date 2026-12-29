@@ -370,7 +370,7 @@ export const walkedIn = (group: string) => `running.keyboard-${group}.test.ts`;
 /** The test of a file: every press in the parts of its group leaves the keyboard where a person would look for it. */
 export function walkThrough(file: string) {
 	const [, group] = Object.entries(GROUPS).find(([name]) => walkedIn(name) === file)!;
-	test(`after everything that can be pressed the keyboard is where one was or where one goes: ${group.parts.map((part) => part.name).join(", ")}`, inApp(group.setUp, async (app) => {
+	test(`after everything that can be pressed the keyboard is where one was or where one goes: ${group.parts.map((part) => part.name).join(", ")}`, inApp({ ...group.setUp, lastWord: 880_000 }, async (app) => {
 		const { outcomes, unfit } = await pressEverything(app, group.parts, LEFT_OUT, group.begin);
 		expect(outcomes.filter((each) => each.wrong).map((each) => `${each.part}: ${each.says} by ${each.by}: ${each.wrong}`)).toEqual([]);
 		// The beginning came again after each press: otherwise the next one was asked of something else.

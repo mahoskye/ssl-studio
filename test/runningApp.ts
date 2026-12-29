@@ -398,6 +398,8 @@ export type SetUp = {
 	env?: Record<string, string>;
 	/** With the keys of a Mac, on whatever system this is. */
 	mac?: boolean;
+	/** For a test that has more time than the others: when it says where it stands, a little before that is up. */
+	lastWord?: number;
 };
 
 /** `dim` presses a button that is greyed out too. Otherwise a press waits until it is not, as a person does. */
@@ -883,7 +885,7 @@ export class RunningApp {
 /** When a test says where it stands, a little before Bun ends it without a word of that. */
 const LAST_WORD = Number(process.env.SSL_STUDIO_LAST_WORD) || 112_000;
 /** Does the work, and fails with what was asked of the app last where that has not come to an end. */
-async function within(app: RunningApp, begun: number, work: (app: RunningApp) => Promise<void>) {
+async function within(app: RunningApp, begun: number, lastWord: number, work: (app: RunningApp) => Promise<void>) {
 	let last = "nothing yet";
 	// Where the time went: one step that does not end, or a machine on which every step takes long.
 	const start = Date.now() - begun;
@@ -906,7 +908,7 @@ async function within(app: RunningApp, begun: number, work: (app: RunningApp) =>
 	let clock: Timer | undefined;
 	const say = async (no: (why: Error) => void) => no(new Error(`The time of this test is nearly up, and it is still at ${last}. ${spent()}\n${await Promise.race([app.told(2500), sleep(6000).then(() => "The page does not answer.")])}`));
 	try {
-		await Promise.race([work(watched), new Promise<never>((_, no) => (clock = setTimeout(say, Math.max(0, LAST_WORD - (Date.now() - begun)), no)))]);
+		await Promise.race([work(watched), new Promise<never>((_, no) => (clock = setTimeout(say, Math.max(0, lastWord - (Date.now() - begun)), no)))]);
 	} finally {
 		clearTimeout(clock);
 	}
@@ -917,7 +919,7 @@ export const inApp = (setUp: SetUp, work: (app: RunningApp) => Promise<void>) =>
 	let app: RunningApp | undefined;
 	try {
 		app = await RunningApp.start(setUp);
-		await within(app, begun, work);
+		await within(app, begun, setUp.lastWord ?? LAST_WORD, work);
 		if (app.thrown.length) throw new Error(`The page threw: ${app.thrown.join("\n")}`);
 	} catch (why) {
 		await app?.failed();

@@ -106,7 +106,8 @@ test("a paragraph that is wrapped in the file flows together in Read and not in 
 	await app.command("Toggle Markdown Live / Read view");
 	await app.until("it is on the top in Read", async () => (await app.measure<boolean>("Boolean(document.querySelector('.cm-md-read'))")) && onTop());
 	expect(await below("Mark 90 was", "Mark 91 was", "Mark 92 was")).toContain(false);
-	await app.measure("document.querySelector('.cm-md-host').scrollTop = 0");
+	// By hand: what a script scrolls is no wish to be elsewhere, and is put back while the page still takes its measures.
+	await app.until("the top of the page is there", async () => (await app.wheel(-3000, ".cm-md-host"), (await app.measure<number>("document.querySelector('.cm-md-host').scrollTop")) === 0));
 	await app.until("Read begins a line only where one is ended", async () => (await below(...words)).join() === "true,true,true,false");
 	// Going to a line in the middle of it goes there, and not to where the paragraph begins.
 	await app.keys("mod+p");
