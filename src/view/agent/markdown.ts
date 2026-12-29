@@ -95,6 +95,28 @@ const othersAsWords = (written: string) => {
 	return html.replace(/</g, (sign, at: number) => (isReplyHtml(html, at) ? sign : "&lt;"));
 };
 
+/** What of a token of Markdown is looked at and marked here. */
+type Drawn = { type?: string; raw?: string; within?: boolean; tokens?: Drawn[] };
+/** Marks all that stands in a link, at whatever depth: one that is written as Markdown, or as HTML between its two ends. */
+function markInLink(token: Drawn) {
+	let open = token.within || token.type === "link";
+	for (const inside of token.tokens ?? []) {
+		if (inside.type === "html") open = token.within || token.type === "link" || (/^<a\s/i.test(inside.raw ?? "") ? true : /^<\/a\b/i.test(inside.raw ?? "") ? false : open);
+		inside.within = open;
+	}
+}
+
+/** What a picture is called that the reply gives no words: its file's name as it is read, and nothing where it is written into the reply itself. */
+function pictureName(href: string): string {
+	if (/^data:/i.test(href)) return "";
+	const name = baseName(href.replace(/[?#].*$/s, ""));
+	try {
+		return decodeURIComponent(name);
+	} catch {
+		return name;
+	}
+}
+
 /**
  * Nothing that a reply says is lost without a word. A name in angle brackets (`<gauge>`), a tag that is cut short or that
  * nothing ends, and an element that hides or loads something are shown as the words they are, and what comes after them
@@ -107,15 +129,14 @@ const replyMarkdown = new Marked(DRAWN, {
 		tag: (text) => (isReplyHtml(text, 0) ? false : undefined),
 	},
 	// A picture that stands for the words of a link is those words: a link in a link is none.
-	walkTokens: (token) => {
-		if (token.type === "link") for (const inside of token.tokens ?? []) if (inside.type === "image") Object.assign(inside, { inLink: true });
-	},
+	walkTokens: (token) => markInLink(token as Drawn),
 	renderer: {
 		html: ({ text }) => othersAsWords(text),
-		// Nothing in a reply loads by itself (`FORBIDDEN`): a picture is a link to it, with what the reply calls it.
-		image: ({ href, text, inLink }: Tokens.Image & { inLink?: boolean }) => {
-			const said = escapeHtml(`Picture: ${text.trim() || baseName(href)}`);
-			return inLink ? said : `<a href="${escapeHtml(href)}">${said}</a>`;
+		// Nothing in a reply loads by itself (`FORBIDDEN`): a picture is a link to it, with what the reply calls it. One without
+		// an address, or that is written into the reply as data, has nowhere to go and is only its words.
+		image: ({ href, text, within }: Tokens.Image & Drawn) => {
+			const said = escapeHtml(["Picture", text.trim() || pictureName(href)].filter(Boolean).join(": "));
+			return within || !href.trim() || /^data:/i.test(href) ? said : `<a href="${escapeHtml(href)}">${said}</a>`;
 		},
 		// The words in a `<code>` or a `<pre>` that the reply wrote come here as they were written.
 		text: (token) => ("escaped" in token && token.escaped ? othersAsWords(token.text) : false),

@@ -67,7 +67,7 @@ import {
 	normalizeGlobalKeyForPlatform,
 	shellCommandOn,
 } from "./editor/editorKeys";
-import { bindable, conflict, displayKey, displayKeyForPlatform, isMacPlatform, isModifierKey, keyNamesForPlatform, keysOf, MAC_PHYSICAL_CTRL_KEYS, rebind, sharedKeyName, unbind } from "./keys";
+import { bindable, conflict, displayKey, displayKeyForPlatform, isMacPlatform, isModifierKey, editorKeyOfBoth, keyNamesForPlatform, keysOf, MAC_PHYSICAL_CTRL_KEYS, rebind, sharedKeyName, unbind } from "./keys";
 import { Modal } from "./modal";
 import { matchWords } from "./quickRank";
 import { AgentSettingsSection } from "./settings/AgentSettingsSection";
@@ -740,7 +740,12 @@ export function SettingsWorkspace(props: { embedded: boolean; onClose?: () => vo
 			return true;
 		}
 		const mac = isMacPlatform();
-		const names = keyNamesForPlatform(e, mac);
+		const both = editorKeyOfBoth(e, mac);
+		if (both && !isEditorCommand(id)) {
+			setRefused("Only a shortcut of the code editor can be held with both Ctrl and Cmd. Leave one of the two out.");
+			return true;
+		}
+		const names = both ? [both] : keyNamesForPlatform(e, mac);
 		if (!names.length) {
 			setRefused("On macOS, bare Ctrl+letter shortcuts are reserved for system text navigation. Use Cmd, Alt, or add Shift.");
 			return true;

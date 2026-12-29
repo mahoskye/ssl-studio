@@ -263,6 +263,8 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-28` | Tag left open | Hid what followed | It is shown as words, and what follows is laid out as ever (`REQ-10`). |
 | `2026-12-28` | Role in a reply | Read as an alert | A role or an `aria-` mark of its own is dropped, but for the box of a task (`REQ-10`). |
 | `2026-12-28` | Picture in a reply | Left out, no word | It is a link to it, with what the reply calls it. Nothing loads by itself (`REQ-10`). |
+| `2026-12-28` | Picture in a link | Broke the link | At any depth in a link it is only its words (`REQ-10`). |
+| `2026-12-28` | Name of a picture | Shown as encoded | It reads as a person wrote it. One given as data is “Picture” (`REQ-10`). |
 
 ## 6. Verification & Traceability
 

@@ -429,7 +429,7 @@ describe.skipIf(!hasGit)("3. a folder that becomes a repository after it was ope
 		expect(panel).toContain("onSettled(() => {\n\t\tvoid refreshGit();\n\t});");
 		// Its own refresh, the window come back to and a change among the files ask the same question.
 		const view = readSrc("src/view/git.ts");
-		expect(between(view, "export async function refreshGit(): Promise<void> {", "/** Asks git again soon")).toContain("const next = await backend.gitStatus();");
+		expect(between(view, "async function askGit(", "/** Asks git again soon")).toContain("const next = await backend.gitStatus();");
 		expect(between(view, "export function useGit() {", "export const branchText")).toContain('window.addEventListener("focus", focused);');
 	});
 });
@@ -761,9 +761,9 @@ describe.skipIf(!hasGit)("5. a folder in the workspace that is a repository of i
 		expect(menu).not.toContain("DISCARD");
 		expect(menu).not.toContain("OPEN");
 		expect(menu).not.toMatch(/\bSHOW\b/);
-		expect(between(panel, "const menu = async (file: GitFile, isStaged: boolean, at: Point) => {", "const make = async () => {")).toContain("const entries = !isStaged && isOwnRepository(file) ? ownRepositoryMenu(inWorkspace) : rowMenuEntries(file, isStaged, inWorkspace);");
+		expect(between(panel, "const menu = async (file: GitFile, isStaged: boolean, repoRoot: string, at: Point) => {", "const make = async (")).toContain("const entries = !isStaged && isOwnRepository(file) ? ownRepositoryMenu(inWorkspace) : rowMenuEntries(file, isStaged, inWorkspace);");
 		// "Stage all" stages the files, and says which folders it left.
-		const stageAll = between(panel, "const stageAllFiles = async (", "const makeForRepo = async");
+		const stageAll = between(panel, "const stageAllFiles = async (", "const draftMessageForRepo = ");
 		expect(stageAll).toContain("const stageable = all.filter((f) => !own.includes(f) && !open.includes(f));");
 		expect(stageAll).toContain("const own = all.filter(isOwnRepository);");
 		expect(stageAll).toContain("if (own.length) {\n\t\t\tnotify(");

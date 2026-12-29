@@ -12,7 +12,7 @@ import { closeReview, currentReviewSync, openComparison, openReview, review, typ
 import { gitStatus, gitVersion, refreshGit, repoForPath } from "../git";
 import { Icon } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
-import { activeDoc, activePath, applyText, canonical, documents, historyChanged, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, relativeInWorkspace, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
+import { activeDoc, activePath, applyText, canonical, documents, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, relativeInWorkspace, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
 import {
 	createHistoryReviewTracker,
 	filterHistoryTimeline,
@@ -41,12 +41,14 @@ import {
 import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";
 import { ReadOnlyLine, Row, Rows, type Point } from "./Rows";
 
-/** A row with the file it was loaded for: what the row does, it does to that file. */
-type Loaded<T> = T & { forPath: string };
+/** A row with the file it was loaded for: what the row does, it does to that file. A commit's has the folder by which its repository is named as well. */
+type Loaded<T> = T & { forPath: string; root?: string };
+
+const commitsOf = async (path: string, root?: string): Promise<Loaded<GitCommit>[]> => (await backend.gitLog(path, 50, root)).map((commit) => ({ ...commit, forPath: path, root }));
 
 type HistoryRev =
 	| { kind: "snapshot"; id: string; time: number; seq: number; label: string; key: string; forPath: string }
-	| { kind: "commit"; sha: string; shortSha: string; time: number; seq: number; subject: string; repoPath: string; label: string; key: string; forPath: string };
+	| { kind: "commit"; sha: string; shortSha: string; time: number; seq: number; subject: string; repoPath: string; label: string; key: string; forPath: string; root?: string };
 
 /** Whether what was loaded for one file may be shown, or acted on, while `activePath` is the file on screen. */
 export function stillFor(loadedPath: string | null | undefined, activePath: string | null | undefined): boolean {
@@ -275,8 +277,8 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 			| Promise<{ path: string; scopeKey: string; rows: Loaded<GitCommit>[] }>
 			| { path: string; scopeKey: string; rows: Loaded<GitCommit>[] } =>
 			inRepo && inWs && path
-				? backend.gitLog(path, 50).then(
-						(list) => ({ path, scopeKey, rows: list.map((commit): Loaded<GitCommit> => ({ ...commit, forPath: path })) }),
+				? commitsOf(path, folderForPath(path)?.path).then(
+						(rows) => ({ path, scopeKey, rows }),
 						() => ({ path, scopeKey, rows: [] as Loaded<GitCommit>[] }),
 					)
 				: { path: path ?? "", scopeKey, rows: [] as Loaded<GitCommit>[] },
@@ -399,6 +401,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 			label: commit.shortSha,
 			key: `git:${commit.sha}`,
 			forPath: commit.forPath,
+			root: commit.root,
 		};
 	};
 
@@ -420,7 +423,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		if (revCache.has(cacheKey)) return revCache.get(cacheKey)!;
 		const startGen = revCacheGen;
 		const startEpoch = workspaceResetEpoch();
-		const text = rev.kind === "snapshot" ? await backend.snapshot(path, rev.id) : await backend.gitShow(path, rev.sha, rev.repoPath);
+		const text = rev.kind === "snapshot" ? await backend.snapshot(path, rev.id) : await backend.gitShow(path, rev.sha, rev.repoPath, rev.root);
 		if (
 			text !== null &&
 			!disposed &&
@@ -602,7 +605,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		if (!doc || doc.model.isDisposed()) return notify("Open the file again to inspect its Git history.", "error");
 		if (doc.binary) return notify(`${baseName(path)} is not text: there is nothing of it to compare.`);
 		try {
-			const { before, after } = await backend.gitCommitFile(path, commit.sha, commit.path);
+			const { before, after } = await backend.gitCommitFile(path, commit.sha, commit.path, undefined, commit.root);
 			if (disposed || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc || doc.binary) return;
 			if (before === null && after === null) {
 				notify(`Could not read text diff for ${baseName(path)} at commit ${commit.shortSha}.`, "error");

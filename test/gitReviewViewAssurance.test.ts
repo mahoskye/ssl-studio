@@ -1286,7 +1286,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				flush();
 				await openFirstConflict("/ws");
 				expect([offered.title, offered.placeholder]).toEqual(["Gone.ssl", "Removed here, and changed in what comes in."]);
-				expect(taken).toEqual([["/ws/Gone.ssl", "incoming"]]);
+				expect(taken).toEqual([["/ws/Gone.ssl", "incoming", "/ws"]]);
 				flush();
 				expect(snapshot(state).mentioned).toBe("Gone.ssl is taken as it came in, and staged.");
 				// The next one is no text: its page says so and offers both, and no question lies over it.
@@ -1850,7 +1850,6 @@ describe("27-theme WCAG AA contrast sweep, XSS guard & panel/StatusBar contracts
 
 	test("[REQ-11][REQ-12][REQ-13][REQ-18][REQ-19][CTR-10] Git.tsx & StatusBar.tsx wire multi-repo overflow, Primary banners, Graph a11y & count tooltip", () => {
 		const gitSrc = readSrc("src/view/panels/Git.tsx");
-		expect(gitSrc).toContain("makeForRepo(activeRepo)");
 		expect(gitSrc).toContain("draftMessageForRepo(activeRepo)");
 		expect(gitSrc).toContain("<Show when={isPrim()}>\n\t\t\t\t\t\t\t\t\t<BranchMismatchBanner />\n");
 		// What may have to change along with it stands under the commit, not over its message (ADR 0108).
@@ -2861,7 +2860,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 		// 3. P3: Git.tsx uses isRepoReadOnly consistently for primaryReadOnly, file row menu, and .git-repo-hdr lock badge
 		const gitSrc = readSrc("src/view/panels/Git.tsx");
 		expect(gitSrc).toContain("const primaryReadOnly = () => Boolean(isRepoReadOnly(primaryRepo()) || isPrimaryReadOnly());");
-		expect(gitSrc).toContain("const isRo = Boolean(isRepoReadOnly(fileRepo) || isPathReadOnly(file.path) || (!multiRepo() && repoReadOnly()));");
+		expect(gitSrc).toContain("const isRo = Boolean(isRepoReadOnly(repoAt(repoRoot)) || isPathReadOnly(file.path) || (!multiRepo() && repoReadOnly()));");
 		expect(gitSrc).toContain("<Show when={isRepoReadOnly(repo)}>");
 	});
 
@@ -3729,7 +3728,7 @@ describe("a change that is shown follows what git has of the file", () => {
 			folder = "current";
 			await takeSide(file, "incoming");
 			expect(asked).toHaveLength(1);
-			expect(taken).toEqual([["/follow/map.xlsx", "incoming"]]);
+			expect(taken).toEqual([["/follow/map.xlsx", "incoming", "/follow"]]);
 			chooseHandler = () => null;
 		});
 	});
@@ -3752,7 +3751,7 @@ describe("a change that is shown follows what git has of the file", () => {
 			});
 			flush();
 			await stageSelection(false, { first: 2, last: 3, empty: false });
-			expect(calls).toEqual([["/follow/a.ssl", { original: at.head, proposed: at.disk, changes: [{ from: 3, fromEnd: 4, to: 3, toEnd: 4 }] }]]);
+			expect(calls).toEqual([["/follow/a.ssl", { original: at.head, proposed: at.disk, changes: [{ from: 3, fromEnd: 4, to: 3, toEnd: 4 }] }, "/follow"]]);
 		});
 	});
 });

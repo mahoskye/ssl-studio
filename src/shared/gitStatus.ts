@@ -26,6 +26,8 @@ export type GitFile = {
 	gone?: "here" | "there" | "both";
 	/** For a file in conflict: none of those marks is left in it. It only has to be staged. */
 	settled?: true;
+	/** The folder of the project in whose repository's list it stands: each step on it is that repository's (src/view/git.ts). */
+	root?: string;
 };
 
 export type GitStatus = {

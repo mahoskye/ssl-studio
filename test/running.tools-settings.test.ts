@@ -157,6 +157,30 @@ test("a shortcut that is set works at once and the next morning, says whose it w
 	await app.saved("src/Wells/Depths.ssl", DEPTHS);
 }));
 
+test("on a Mac a key with Ctrl and Cmd held is recorded for the code editor and works there, and for the window it is refused in words that are true", inApp({ files: WELLS, mac: true }, async (app) => {
+	const REFUSED = "Only a shortcut of the code editor can be held with both Ctrl and Cmd. Leave one of the two out.";
+	await app.keys("mod+,");
+	await search(app, "go to file");
+	await app.click("Set shortcut for Go to file…");
+	for (const press of ["ctrl+meta+shift+k", "ctrl+meta+up"]) {
+		await app.keys(press);
+		await app.sees(REFUSED);
+	}
+	// It goes on listening, and a letter with Ctrl alone is refused for a reason of its own.
+	await app.keys("ctrl+w");
+	await app.sees("On macOS, bare Ctrl+letter shortcuts are reserved for system text navigation.");
+	await app.seesNo(REFUSED);
+	await app.keys("escape");
+	await search(app, "toggle line comment");
+	await app.click("Set shortcut for Toggle line comment");
+	await app.keys("ctrl+meta+up");
+	await app.sees("Cmd+Ctrl+Up is the editor's key for “Move line up”. Use it for “Toggle line comment” instead?", "[role=dialog]");
+	await app.keys("enter");
+	await app.sees(/Code Editor\nUser\n/);
+	await keyed(app, "ctrl+meta+up");
+	await app.saved("src/Wells/Depths.ssl", COMMENTED);
+}));
+
 test("a key that another command of the same kind has is taken from it only after a question that names both", inApp({ files: WELLS }, async (app) => {
 	const asks = async (command: string, key: string, question: RegExp) => {
 		await search(app, command);

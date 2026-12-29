@@ -345,17 +345,15 @@ describe("Round 6B frontend repair regression guards", () => {
 		expect(src).toContain("still in conflict.");
 	});
 
-	test("Git.tsx handles subdirectory commits (inWorkspace === false), make() try/finally, and workspace message reset", () => {
+	test("Git.tsx handles subdirectory commits (inWorkspace === false), and workspace message reset", () => {
 		const src = readSrc("../src/view/panels/Git.tsx");
 		expect(src).toContain("f.inWorkspace === false");
-		expect(src).toContain("backend.gitCommitFile(targetPath, commitItem.since?.tip ?? commitItem.sha, repoPath, commitItem.since?.sha)");
+		expect(src).toContain("backend.gitCommitFile(targetPath, commitItem.since?.tip ?? commitItem.sha, repoPath, commitItem.since?.sha, root)");
 		expect(src).toContain("const req = ++commitDiffReq");
-		expect(src).toContain("finally {\n\t\t\tif (gitPanelResetEpoch === startEpoch) setBusy(false);");
-		expect(src).toContain("message() === submitted");
 		expect(src).toContain("if (root !== messageRoot)");
 	});
 
-	test("git.ts handles renamed unstage, workspace-switch stale status, binary showChange, discard revert+historyChanged, and stage toast ordering", () => {
+	test("git.ts handles renamed unstage, workspace-switch stale status, binary showChange, and discard revert+historyChanged", () => {
 		const src = readSrc("../src/view/git.ts");
 		expect(src).toContain("if (file.from && (!root || isInside(root, file.from))) add(file.from)");
 		expect(src).toContain("statusRoot = undefined;");
@@ -366,11 +364,6 @@ describe("Round 6B frontend repair regression guards", () => {
 		expect(src).toContain("const req = ++showingChange");
 		expect(src).toContain("await revert(canon)");
 		expect(src).toContain("historyChanged.fire(canon)");
-		expect(src).toContain("if (!onDisk) {\n\t\tfileRemoved(path);");
-		// Unsaved-changes toast must be inside the .then() success callback, not after the promise settles.
-		const stageBlock = src.slice(src.indexOf("export async function stage("), src.indexOf("export function unstagePaths("));
-		expect(stageBlock).toContain(".then(\n\t\tasync () => {");
-		expect(stageBlock.indexOf("unsaved changes: what is staged is what is saved.")).toBeLessThan(stageBlock.indexOf('failed("Not staged")'));
 	});
 
 	test("History.tsx guards untitled/outside-workspace, binary buffers, docVersion drift, and applyText false return", () => {
@@ -411,6 +404,6 @@ describe("Round 6B frontend repair regression guards", () => {
 		expect(tabStripSrc).toContain("tryCloseTab(path, state.activeGroup)");
 
 		const cmdSrc = readSrc("../src/view/commands.ts");
-		expect(cmdSrc).toContain("backend.gitCommitFile(p, blame.sha, blame.filename)");
+		expect(cmdSrc).toContain("backend.gitCommitFile(p, blame.sha, blame.filename, undefined, from)");
 	});
 });

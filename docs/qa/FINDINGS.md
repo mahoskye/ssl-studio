@@ -102,3 +102,13 @@ None open.
   repository's top.** Git's own files lie outside the open folder there, so the row of
   stashes is right again when the window has the focus back.
   *Seen by: the code, 2026-12-27.*
+- **A project folder that is a link cannot be read after another program turns the
+  link to another folder.** The app notices it and the language server starts anew, but
+  each file in it is refused with "outside the workspace" until the folder is taken out
+  of the project and added again. Where the link leads is asked once, when the folder is
+  opened, and the local history, the read-only checks and git go by it.
+  *Seen by: the backend, 2026-12-28.*
+- **An ordinary folder within a project that another program swaps whole is not
+  noticed.** The call graph goes on showing a script that is gone, and not the one that
+  came, until the language server is started again. A project folder is noticed
+  (ADR 0127). *Seen by: the running app, 2026-12-28.*
