@@ -14,6 +14,9 @@ Extends [ADR 0127](0127-a-replaced-folder-starts-the-language-server-anew.md)
   another folder. Where it leads was asked once, when the folder was opened. The
   check that keeps the app inside its folders went by that answer, and refused
   every file from then on.
+- A folder within a project may be swapped whole, renamed or taken away. The
+  system then names the folder, and no file that is gone with it. Windows does
+  not name the files that came either. The language server kept what was gone.
 
 ## Decision
 
@@ -27,8 +30,17 @@ Extends [ADR 0127](0127-a-replaced-folder-starts-the-language-server-anew.md)
 - **Everything goes by the one answer**: the check, the read-only folders, the
   local history, which folder lies in which, and the hold a window has on its
   folders. Git is asked again as soon as the folder is another place.
+- **Of a folder within a project that came, went or got another name the language
+  server is told as of a folder**: it forgets what was in it, and reads what is
+  there. It is not started anew, as it is for a project folder: a checkout in a
+  terminal makes and removes many folders. The app looks into such a folder once,
+  when the system names it, and keeps no list of its own.
+- **The server is told of no link this way.** It would read the scripts that the
+  link leads to, wherever they are.
 
 ## Consequences
 
 - Each of the folders a link leads to by turns has its own local history and its
   own unsaved text.
+- While the server reads a large folder again, a rename may leave out callers in
+  it, as after a checkout of many files.

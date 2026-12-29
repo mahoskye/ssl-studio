@@ -29299,6 +29299,17 @@ export const breaks: readonly Break[] = [
 		name: "[REQ-17] a project folder that is a link is read, written and asked git of where the link leads once another program has turned it, and nothing outside of that is",
 	},
 	{
+		task: "follow",
+		what: "The call graph keeps the scripts of a folder within the project that another program has swapped or renamed",
+		spec: "explorer-and-workspace-files",
+		id: "REQ-17",
+		file: "src/bun/workspace.ts",
+		find: "onChange(changedPath, renamed.has(changedPath) && !within(changedPath) ? this.folderMoved(changedPath) : undefined);",
+		replace: "onChange(changedPath);",
+		test: "test/running.unwatched.test.ts",
+		name: "a folder within a project in whose place another program puts another one, or that it gives another name, is in the call graph and in a rename as it is now",
+	},
+	{
 		task: "find",
 		what: "A link that is put in the place of a folder leads the app out of the project",
 		spec: "explorer-and-workspace-files",

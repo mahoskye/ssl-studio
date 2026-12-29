@@ -1024,8 +1024,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		}
 
 		const isStale = () => disposed || seq !== openSeq;
-		nextWs.watch((changed) => {
-			if (!isStale()) host.emit("fileChanged", { path: changed });
+		nextWs.watch((changed, folder) => {
+			if (!isStale()) host.emit("fileChanged", { path: changed, ...(folder ? { folder } : {}) });
 		}, () => {
 			if (!isStale()) host.emit("gitChanged", { outside: true });
 		}, () => {

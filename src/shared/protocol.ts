@@ -978,10 +978,16 @@ export interface BackendApi {
 	windowTitle(text: string): Promise<void>;
 }
 
+/**
+ * Of a path that came, went or got another name, and is no file: whether a folder stands there now, and one with scripts in it.
+ * Where none does, it may have been one. Nothing that was in it is there any more, and that is told of by nothing else.
+ */
+export type FolderMoved = { here: boolean; scripts: boolean };
+
 export type BackendEvents = {
 	lsp: string;
 	lspState: LspState;
-	fileChanged: { path: string };
+	fileChanged: { path: string; folder?: FolderMoved };
 	/** This folder of the project is gone, or another one stands in its place: what is in it now is told of by this alone. */
 	folderReplaced: { path: string };
 	/** Of these folders the system does not tell every change (`Workspace.unwatched`): of none, once they are watched again. */

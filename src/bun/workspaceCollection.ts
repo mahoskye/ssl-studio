@@ -5,7 +5,7 @@
 import { cpSync, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { cp, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { Entry, FileText, SearchHit, SearchScan, Settings, Unwatched, Workspace, WorkspaceFolder } from "../shared/protocol";
+import type { Entry, FileText, FolderMoved, SearchHit, SearchScan, Settings, Unwatched, Workspace, WorkspaceFolder } from "../shared/protocol";
 import type { OpenText, SearchOptions } from "../shared/searchPattern";
 import {
 	parseWorkspaceFile,
@@ -47,7 +47,7 @@ export class WorkspaceCollection {
 	private _extras: Record<string, unknown>;
 	private _folderExtras = new Map<string, Record<string, unknown>>();
 	private _rawPaths = new Map<string, string>();
-	private _watchCb?: (path: string) => void;
+	private _watchCb?: (path: string, moved?: FolderMoved) => void;
 	private _gitCb?: () => void;
 	private _unwatchedCb?: () => void;
 	private _replacedCb?: (folders: string[]) => void;
@@ -725,7 +725,7 @@ export class WorkspaceCollection {
 	 * `onReplaced` which folders of the project are gone or are other ones since (`WorkspaceFiles.wasReplaced`): nothing holds
 	 * any more that was known of what is in them, and that is told of whole and not file by file.
 	 */
-	watch(onChange: (path: string) => void, onGit?: () => void, onUnwatched?: () => void, onReplaced?: (folders: string[]) => void) {
+	watch(onChange: (path: string, moved?: FolderMoved) => void, onGit?: () => void, onUnwatched?: () => void, onReplaced?: (folders: string[]) => void) {
 		this._watchCb = onChange;
 		this._gitCb = onGit;
 		this._unwatchedCb = onUnwatched;
@@ -777,8 +777,8 @@ export class WorkspaceCollection {
 	}
 
 	/** A change in a folder that is watched. Where it is of a folder that holds another one of the project, that one may be another since. */
-	private changed(folder: ManagedWorkspaceFolder, path: string) {
-		this._watchCb?.(path);
+	private changed(folder: ManagedWorkspaceFolder, path: string, moved?: FolderMoved) {
+		this._watchCb?.(path, moved);
 		const replaced = this._folders.filter((other) => other !== folder && isWithin(path, other.realRoot) && other.files.wasReplaced);
 		if (replaced.length) this.watchAnew(replaced, replaced);
 	}
@@ -791,7 +791,7 @@ export class WorkspaceCollection {
 	private watchOne(folder: ManagedWorkspaceFolder) {
 		if (!this._watchCb) return;
 		if (this.covered(folder)) folder.files.know();
-		else folder.files.watch((path) => this.changed(folder, path), this._gitCb, () => this._unwatchedCb?.());
+		else folder.files.watch((path, moved) => this.changed(folder, path, moved), this._gitCb, () => this._unwatchedCb?.());
 	}
 
 	/** Whether `close()` ran: a closed collection refuses every mutation (`assertWritable`). */

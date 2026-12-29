@@ -687,6 +687,58 @@ test("[REQ-17] of the file of an open script that changed on the disk, or is the
 	expect([await after("Depth"), await after("Level")]).toEqual([["gone file:///wells/Depth.ssl"], ["gone file:///wells/Level.ssl"]]);
 });
 
+test("[REQ-17] of a folder that came, went or is another one it is told what it is now, also where the system names only the folder, as Windows does", async () => {
+	for (const each of ["wells/deep", "notes"]) mkdirSync(join(dir, each), { recursive: true });
+	writeFileSync(join(dir, "wells/deep/Level.ssl"), ":RETURN 1;\n");
+	writeFileSync(join(dir, "notes/Read.md"), "# Read\n");
+	without([]);
+	const { api, of, dispose: end } = await open();
+	/** What is said of these, each as the system names it, told in one breath. */
+	const says = async (...events: [event: string, path: string][]) => {
+		const from = of("fileChanged").length;
+		for (const [event, path] of [...events, ["change", "Last.md"]] as const) system.told!(event, join(path));
+		await until(() => of("fileChanged").at(-1)?.path === join(dir, "Last.md") && of("fileChanged").length > from);
+		return of("fileChanged").slice(from, -1).map(({ path, folder }) => [path.slice(dir.length + 1).replaceAll("\\", "/"), folder]);
+	};
+	const [scripts, none, gone] = [{ here: true, scripts: true }, { here: true, scripts: false }, { here: false, scripts: false }];
+	try {
+		expect(await says(["rename", "wells"], ["rename", "wells/deep"], ["rename", "wells/deep/Level.ssl"])).toEqual([["wells", scripts], ["wells/deep", undefined], ["wells/deep/Level.ssl", undefined]]);
+		// Windows says that a folder changed for each file that is made in it.
+		expect(await says(["change", "wells"], ["rename", "notes"], ["rename", "notes/Read.md"], ["rename", "wells-old"])).toEqual([["wells", undefined], ["notes", none], ["notes/Read.md", undefined], ["wells-old", gone]]);
+		// The language server would follow a link, and read what lies outside.
+		linkFolder(join(dir, "wells"), join(dir, "link"));
+		expect(await says(["rename", "link"])).toEqual([["link", gone]]);
+		// What the app itself has moved it knows.
+		await api.rename(join(dir, "wells"), join(dir, "gauges"));
+		expect(await says(["rename", "wells"], ["rename", "gauges"], ["rename", "gauges/deep"])).toEqual([["gauges/deep", undefined]]);
+	} finally {
+		await end();
+	}
+});
+
+test("[REQ-17] the language server forgets what was in a folder within the project that is another one since, and reads what is there and the open scripts in it, and the call graph is told", async () => {
+	setState((s) => void (s.workspace = inView("/wells")));
+	first.answers = settings;
+	await serverRuns((request) => (request.method === "initialize" ? handshake : SILENT));
+	await session.waitReady();
+	files.disk.set("/wells/deep/Depth.ssl", { text: PROCEDURE, mtime: 1 });
+	await openFile("/wells/deep/Depth.ssl", { keep: true });
+	await until(() => lsp.sent.some(({ method }) => method === "textDocument/didOpen"));
+	heard();
+	const graph: unknown[] = [];
+	const stop = scriptsChanged.listen(({ path, folder }) => graph.push([path, folder]));
+	const after = async (path: string, folder?: { here: boolean; scripts: boolean }) => (pushed("fileChanged", { path, folder }), await allAnswered(), heard());
+	const [here, gone] = [{ here: true, scripts: true }, { here: false, scripts: false }];
+	try {
+		expect(await after("/wells/deep", here)).toEqual(["gone file:///wells/deep", "made file:///wells/deep", "changed file:///wells/deep/Depth.ssl", "saved file:///wells/deep/Depth.ssl"]);
+		expect(await after("/wells/old", gone)).toEqual(["gone file:///wells/old"]);
+		expect(await after("/wells/notes")).toEqual([]);
+		expect(graph).toEqual([["/wells/deep", here], ["/wells/deep/Depth.ssl", undefined], ["/wells/old", gone]]);
+	} finally {
+		stop();
+	}
+});
+
 test("[REQ-17] a folder of the project that is another one since is read again by all who had read what is in it: its tabs, the call graph, the project's settings and what it is", async () => {
 	const project = inView("/wells");
 	project.folders.push({ path: "/stations", name: "stations", primary: false });

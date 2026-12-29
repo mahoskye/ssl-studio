@@ -3,7 +3,7 @@
 // (ADR 0002).
 import { OS } from "../shared/osWords";
 import { createSignal, createStore, flush, onFlush, reconcile, snapshot, untrack } from "solid-js";
-import { DEFAULT_SETTINGS, type Info, type KeptText, type LspState, type Project, type Settings, type SettingsPatch, type SettingsScope, type ThemeFile, type Workspace, type WorkspaceFolder } from "../shared/protocol";
+import { DEFAULT_SETTINGS, type FolderMoved, type Info, type KeptText, type LspState, type Project, type Settings, type SettingsPatch, type SettingsScope, type ThemeFile, type Workspace, type WorkspaceFolder } from "../shared/protocol";
 import {
 	folderForPath as findWorkspaceFolder,
 	isInsideAnyRoot,
@@ -4297,21 +4297,22 @@ export const historyChanged = (() => {
 /**
  * Notifies Call Graph when a workspace SSL/DS script changes on disk via local save,
  * move/copy, removal, or WebSocket peer/watcher `fileChanged` (`C3-BG-Q1` Option A), and
- * with the folder's own path when a folder of the project was replaced, with all scripts in it.
+ * with the folder's own path when a folder of the project was replaced, with all scripts in it. With
+ * `folder` it is a path within the project that may have been a folder: who listens knows whether it had scripts.
  * Filters out `.ssl-studio/` scratch files, non-script docs/configs, external paths,
  * and stale events from earlier workspace epochs.
  */
 export const scriptsChanged = (() => {
-	const listeners = new Set<(info: { path: string; epoch: number }) => void>();
+	const listeners = new Set<(info: { path: string; epoch: number; folder?: FolderMoved }) => void>();
 	return {
-		fire: (path: string, epoch = workspaceResetEpoch()) => {
+		fire: (path: string, epoch = workspaceResetEpoch(), folder?: FolderMoved) => {
 			const ws = snapshot(state).workspace;
-			if (!path || !(isCallGraphScriptPath(path) || workspaceFolders(ws).some((folder) => canonical(folder.path) === canonical(path)))) return;
+			if (!path || !(folder || isCallGraphScriptPath(path) || workspaceFolders(ws).some((folder) => canonical(folder.path) === canonical(path)))) return;
 			if (!ws || epoch !== workspaceResetEpoch() || !isInsideWorkspace(path, ws)) return;
-			const payload = { path: canonical(path), epoch };
+			const payload = { path: canonical(path), epoch, ...(folder ? { folder } : {}) };
 			for (const l of listeners) l(payload);
 		},
-		listen: (l: (info: { path: string; epoch: number }) => void) => (listeners.add(l), () => listeners.delete(l)),
+		listen: (l: (info: { path: string; epoch: number; folder?: FolderMoved }) => void) => (listeners.add(l), () => listeners.delete(l)),
 	};
 })();
 
@@ -4597,7 +4598,19 @@ function scheduleWatcherTreeRefresh(root: string | undefined, epoch = workspaceR
 	}, WATCHER_TREE_DEBOUNCE_MS);
 }
 
-on("fileChanged", ({ path }) => fileChangedOnDisk(path, { deferTree: true }));
+on("fileChanged", ({ path, folder }) => {
+	// Told before the open files in it are read, which the server then hears of one by one.
+	if (folder && !awaited.has(canonical(path))) folderMovedOnDisk(canonical(path), folder);
+	return fileChangedOnDisk(path, { deferTree: true });
+});
+/** A folder within the project came, went or is another one: what was read of the files in it is read again. No file that is gone with it is told of by itself. */
+function folderMovedOnDisk(path: string, folder: FolderMoved) {
+	invalidateImageCache();
+	bumpPlanDocVersion();
+	session.folderMoved(path, folder.here);
+	scriptsChanged.fire(path, workspaceResetEpoch(), folder);
+	recheckPlans();
+}
 /**
  * Another folder stands in the place of one of the project, or none. Of what is in it no file is told of by itself: what was
  * read of one is read again, as it is wanted. The language server is started anew by who tells this, and knows it from there.
