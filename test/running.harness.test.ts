@@ -1,7 +1,7 @@
 // The harness of the tests in the running app (test/runningApp.ts, ADR 0119): what it promises to the tests, and that nothing of it is
 // left when a run is stopped.
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser } from "../tools/workday/browser";
@@ -292,6 +292,23 @@ test("a walk through a part of the window that shows less than it is to show fai
 	const bar = { name: "Status bar", within: ".statusbar", least: 500, open: async () => {} };
 	const said = await pressEverything(app, [bar], []).then(() => "It passed.", (why: Error) => why.message);
 	expect(said).toMatch(/^Status bar: there are \d+ things to press, and at least 500 are to be there\.$/);
+}));
+
+test("a test that asks git for its status leaves the index alone, which the app may be writing", inApp({ files: WELLS, git: true }, async (app) => {
+	const index = join(app.folder, ".git", "index");
+	// The time of a file that has not changed is all that git would have to write down.
+	utimesSync(join(app.folder, "src/Wells/Depths.ssl"), new Date(), new Date(Date.now() - 86_400_000));
+	const before = readFileSync(index);
+	expect(app.git("status", "--porcelain")).toBe("");
+	expect(readFileSync(index).equals(before)).toBe(true);
+}));
+
+test("of an event that the page throws it is said what happened, and to what", inApp({ files: { "a.md": "" } }, async (app) => {
+	await app.measure(`void new Promise((_, no) => { const picture = new Image(); picture.onerror = no; picture.src = "/no-such-picture.png"; })`);
+	await app.until("it is thrown", () => app.thrown.length > 0);
+	const [said] = (await app.allThrown()).splice(0);
+	expect(said).toStartWith("Event: error, at <img src=\"/no-such-picture.png\">, ");
+	expect(said).toContain("Uncaught (in promise)");
 }));
 
 test("what fails says why: two files of one name, the line in which a file differs, and an app that has ended", async () => {
