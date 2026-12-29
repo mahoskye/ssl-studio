@@ -38,7 +38,7 @@ import { graphHas, registerGraphBridge, setGraphFocusId, setGraphHas } from "./g
 import { lspAnswering } from "../lsp/session";
 import { aroundFocus, buildImpactPickTargets, callList, choices, computeImpactAnalysis, formatImpactMarkdown, hasOwnBox, impactMarkdownBody, resolveImpactSeedMode, sameStep, dirId, graphIdle, keptFolds, resolveWorkspaceDisplayPath, withoutUnresolved, fold, gather, isFolderEnd, FOLD_ABOVE, foldId, isDir, isFold, RELATION_WORDS, scriptOf, ticketSubgraphFilter, topLabel, uncalledSaid, uncalledScripts, UNRESOLVED, visible, type Direction, type DrawnEdge, type Filter, type FocusLink, type Graph, type ImpactDocSummary, type ImpactNode, type ImpactPickTarget, type ImpactReport, type ListedProc, relationOf, type Relation } from "./model";
 import { asksFirst, chosenKey, layoutGate, openedFoldedNote, openingFolds, openingSize, pictureSize, shownWords, sizeOf, unfoldQuestion, type Chosen, type PictureSize } from "./unfold";
-import { baseName, dirName, joinPath } from "../../shared/paths";
+import { baseName, dirName, isInside, joinPath } from "../../shared/paths";
 import { submenuOrInline, type RowMenuEntry } from "../../shared/contextMenu";
 import { byName } from "../../shared/nameOrder";
 import { isDataSourceName } from "../../shared/lexicalTokens";
@@ -949,9 +949,11 @@ export function GraphView() {
 		},
 	);
 	onCleanup(
-		scriptsChanged.listen(({ path, epoch }) => {
+		scriptsChanged.listen(({ path, epoch, folder }) => {
 			if (closed || epoch !== workspaceResetEpoch()) return;
 			if (!untrack(() => state.workspace?.root) || !untrack(() => isInsideWorkspace(path))) return;
+			// A folder without a script that has none in the picture either changes nothing in it.
+			if (folder && !folder.scripts && !untrack(graph)?.scripts.some((script) => isInside(path, script.path))) return;
 			scriptChangeSeq++;
 			if (untrack(graph)) setScriptsStale(true);
 		}),

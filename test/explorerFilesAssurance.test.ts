@@ -358,6 +358,17 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 					git(root, ...args);
 					expect([root, args[0], await wait()]).toEqual([root, args[0], true]);
 				}
+				// A stash is of the whole repository, and dropping one changes nothing but the list of them.
+				for (const text of ["two", "three"]) {
+					writeFileSync(join(root === top ? join(top, "sub") : root, root === tree ? "sub/a.ssl" : "a.ssl"), `${text}\n`);
+					git(root, "stash");
+				}
+				await Bun.sleep(400);
+				for (const which of ["stash@{1}", "stash@{0}"]) {
+					const wait = await heard();
+					git(root, "stash", "drop", "-q", which);
+					expect([root, which, await wait()]).toEqual([root, which, true]);
+				}
 				// To ask git changes nothing: no question leads to the next one.
 				const before = told;
 				await new Git(root).status();
@@ -367,7 +378,7 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 				ws.close();
 			}
 		}
-	});
+	}, 60_000);
 
 	test("watch() emits visible external files while filtering UNLISTED dirs and *.ssl-studio-tmp", async () => {
 		const root = fresh("b5-git-rename");

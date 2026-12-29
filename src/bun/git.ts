@@ -118,6 +118,15 @@ export function nearestDotGit(from: string): string | null {
 	}
 }
 
+/** The real path of a folder, or null where there is none. */
+function realOf(path: string): string | null {
+	try {
+		return realpathSync.native(path);
+	} catch {
+		return null;
+	}
+}
+
 /** Whether a path is a folder with a `.git` of its own in it: a repository of its own, whatever git here has of it. */
 export function holdsOwnRepository(path: string): boolean {
 	try {
@@ -504,6 +513,8 @@ export class Git {
 	private repoInit?: Promise<string | null>;
 	/** The nearest folder with a `.git`, as the file system showed it just before git was last asked what the repository is. */
 	private sawDotGit: string | null = null;
+	/** Where the workspace's folder was then: it may be a link, which another program can turn. */
+	private sawRoot: string | null = null;
 	/** The question git is answering now, or answered last: the next one waits for it. */
 	private last: Promise<unknown> = Promise.resolve();
 	/** Active git child processes killed on `dispose()` (removed only once `proc.exited` settles). */
@@ -522,7 +533,7 @@ export class Git {
 
 	/** Returns the last discovered repository top-level synchronously without spawning git (`undefined` if never probed). */
 	peekTop(): string | null | undefined {
-		return this.top;
+		return this.turned() ? undefined : this.top;
 	}
 
 	/** Terminates any active git child processes (including Windows trees / POSIX SIGKILL) and prevents new ones from starting. */
@@ -670,6 +681,12 @@ export class Git {
 		return now !== this.sawDotGit || (this.top === null && now !== null);
 	}
 
+	/** Whether the workspace's folder is another place than when git was asked. One that is gone is not. */
+	private turned(): boolean {
+		const now = realOf(this.root);
+		return now !== null && now !== this.sawRoot;
+	}
+
 	/**
 	 * The repository's top folder, or null when the workspace is not in one (or there is no git to ask).
 	 *
@@ -680,7 +697,8 @@ export class Git {
 	 */
 	async repository(again = false): Promise<string | null> {
 		if (this.disposed) throw new Error("git helper has been disposed.");
-		if (again && this.top !== undefined && this.moved()) {
+		// Asked each time: what a folder is that is read-only, and what lies in the repository, goes by the answer that is kept.
+		if (this.top !== undefined && (this.turned() || (again && this.moved()))) {
 			this.top = undefined;
 			this.repoInit = undefined;
 			this.gitDir = undefined;
@@ -689,6 +707,7 @@ export class Git {
 		if (!this.repoInit) {
 			// Looked at before git is asked: a `.git` that appears while git answers is then new the next time.
 			this.sawDotGit = nearestDotGit(this.root);
+			this.sawRoot = realOf(this.root);
 			this.repoInit = (async () => {
 				try {
 					const ran = await this.run(["rev-parse", "--show-toplevel"]);
@@ -718,11 +737,7 @@ export class Git {
 							prefix = said.slice(0, Math.max(last, 0)).replace(/\r$/, "");
 							this.gitDir = said.slice(last + 1);
 						}
-						try {
-							this.realTop = realpathSync.native(top);
-						} catch {
-							this.realTop = top;
-						}
+						this.realTop = realOf(top) ?? top;
 					} else {
 						this.realTop = null;
 					}

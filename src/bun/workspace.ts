@@ -20,7 +20,7 @@ import {
 import { cp, open, rm, stat, writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { Entry, FileText, SearchHit, SearchScan } from "../shared/protocol";
+import type { Entry, FileText, FolderMoved, SearchHit, SearchScan } from "../shared/protocol";
 import {
 	excerptForMatch,
 	matchesOn,
@@ -39,6 +39,7 @@ import { replaceSafeInText } from "../shared/menuBar";
 import { heldElsewhere, heldError, heldFolderNote, heldNote, renameReplacing, saveReplacing } from "./atomic";
 import { decode, encode, encodingOf, isEncoding, looksBinary, textIn, type Encoding } from "./encoding";
 import { imageType, sizeText, SNIFF_BYTES } from "../shared/fileKind";
+import { languageFor } from "../shared/languages";
 import { byName } from "../shared/nameOrder";
 import { UNLISTED } from "../shared/paths";
 import { Serial } from "./serial";
@@ -525,6 +526,12 @@ function whichFolder(path: string): string {
 	return at?.isDirectory() ? `${at.dev} ${at.ino}` : "";
 }
 
+/** The links that a path leads through: itself, and the folders above it. One that cannot be looked at counts as one. */
+function linksOn(path: string): string[] {
+	const above = dirname(path);
+	return [...(attempt(() => lstatSync(path).isSymbolicLink()) === false ? [] : [path]), ...(above === path ? [] : linksOn(above))];
+}
+
 /** The system's reason for not telling of a folder. "No space left on device" is how Linux says that no watch is left, and it reads as if the disk were full. */
 function whyNotWatched(e: unknown): string {
 	const { code, message } = (e ?? {}) as { code?: string; message?: string };
@@ -547,9 +554,17 @@ export function gitFolderOutside(root: string): string | null {
 	}
 }
 
+/** The folder with what all worktrees of a repository have in common, by the one git keeps for one of them. */
+function gitFolderShared(at: string): string {
+	const named = attempt(() => readFileSync(join(at, "commondir"), "utf8").trim());
+	return named ? resolve(at, named) : at;
+}
+
 export class WorkspaceFiles {
 	readonly root: string;
-	readonly realRoot: string;
+	private _realRoot: string;
+	/** The links on the way to the folder when it was opened. Where they lead is followed, and no link that stands there since. */
+	private readonly links: string[];
 	private watcher?: FSWatcher;
 	private _unwatched?: string;
 	/** Which folder stood here when it was looked at last: another one may be put in its place. None yet, before the first look. */
@@ -560,10 +575,12 @@ export class WorkspaceFiles {
 	private seen?: Map<string, string>;
 	private looking?: Promise<void>;
 	private onUnwatched?: () => void;
-	private gitWatcher?: FSWatcher;
+	private gitWatchers: FSWatcher[] = [];
 	private gitTimer?: ReturnType<typeof setTimeout>;
 	private watchTimer?: ReturnType<typeof setTimeout>;
 	private watchPending = new Set<string>();
+	/** What came, went or got another name since what is pending was last told of. */
+	private renamed = new Set<string>();
 	private askedAgain = new Map<string, ReturnType<typeof setTimeout>>();
 	/** How long work on a folder waits for the saves inside it to stop coming, in milliseconds. */
 	static quietMs = 10_000;
@@ -581,7 +598,33 @@ export class WorkspaceFiles {
 	constructor(root: string) {
 		this.root = resolve(root);
 		if (!statSync(this.root).isDirectory()) throw new Error(`not a folder: ${root}`);
-		this.realRoot = realpathSync.native(this.root);
+		this.links = linksOn(this.root);
+		this._realRoot = realpathSync.native(this.root);
+	}
+
+	/** Where the folder is. Everything that is read or written has to lie in it. Another one only after `follow()`. */
+	get realRoot(): string {
+		return this._realRoot;
+	}
+
+	/**
+	 * Where the folder is now. A link that the folder was opened by may lead elsewhere since, and that is the folder that was
+	 * asked for. A link that somebody has put in the place of a folder is not followed: that would let it lead out of the project.
+	 */
+	private leads(): string {
+		const now = attempt(() => (linksOn(this.root).every((link) => this.links.includes(link)) ? realpathSync.native(this.root) : undefined));
+		const fold = folding(this.root);
+		return now === undefined || fold(now) === fold(this._realRoot) ? this._realRoot : now;
+	}
+
+	/** Whether the folder is another place now than the one everything is held to (`realRoot`). */
+	get turned(): boolean {
+		return this.leads() !== this._realRoot;
+	}
+
+	/** Holds everything to where the folder is now. */
+	follow() {
+		this._realRoot = this.leads();
 	}
 
 	inside(path: string): string {
@@ -1458,7 +1501,7 @@ export class WorkspaceFiles {
 	 * watch ended, never by a date. A new date on a folder says that a file was made in it, or nothing at all.
 	 */
 	get wasReplaced(): boolean {
-		return this.known !== undefined && (this.ended || this.known !== whichFolder(this.root));
+		return this.known !== undefined && (this.ended || this.known !== whichFolder(this.root) || this.turned);
 	}
 
 	/**
@@ -1542,7 +1585,7 @@ export class WorkspaceFiles {
 	 * hears that not every change will be told of (`unwatched` says why). Linux gives out a limited number of watches,
 	 * one for each folder within: with too few left some folders are watched, and of the others nothing is heard.
 	 */
-	watch(onChange: (path: string) => void, onGit?: () => void, onUnwatched?: () => void) {
+	watch(onChange: (path: string, folder?: FolderMoved) => void, onGit?: () => void, onUnwatched?: () => void) {
 		this.close();
 		this.know();
 		this.onUnwatched = onUnwatched;
@@ -1566,7 +1609,7 @@ export class WorkspaceFiles {
 				key,
 				setTimeout(() => {
 					this.askedAgain.delete(key);
-					if (sharedOwnWrites.get(key)?.left !== standsAt(path)) onChange(path);
+					if (sharedOwnWrites.get(key)?.left !== standsAt(path)) onChange(path, this.folderMoved(path));
 				}, WorkspaceFiles.askAgainMs),
 			);
 			return true;
@@ -1579,25 +1622,28 @@ export class WorkspaceFiles {
 				if (onGit && isGitState(rel)) return gitSoon();
 				if (shouldIgnoreWatchEvent(event, rel)) return;
 				const path = join(this.root, rel);
-				if (ownJustNow(path)) return;
+				const own = ownJustNow(path);
 				const delay = WorkspaceFiles.watchCoalesceMs;
 				if (delay <= 0) {
-					onChange(path);
+					if (!own) onChange(path, event === "rename" ? this.folderMoved(path) : undefined);
 					return;
 				}
-				this.watchPending.add(path);
+				if (event === "rename") this.renamed.add(path);
+				if (!own) this.watchPending.add(path);
 				if (this.watchTimer !== undefined) return;
 				this.watchTimer = setTimeout(() => {
 					this.watchTimer = undefined;
-					if (this.watcher !== watcher) {
-						this.watchPending.clear();
-						return;
-					}
-					const batch = [...this.watchPending];
+					const [batch, renamed] = [[...this.watchPending], new Set(this.renamed)];
 					this.watchPending.clear();
+					this.renamed.clear();
+					/** Whether a folder above it moved as well: what is told of that one is told of all in it. */
+					const within = (path: string) => {
+						for (let above = dirname(path); above.length > this.root.length; above = dirname(above)) if (renamed.has(above)) return true;
+						return false;
+					};
 					for (const changedPath of batch) {
 						if (this.watcher !== watcher) return;
-						if (!ownJustNow(changedPath)) onChange(changedPath);
+						if (!ownJustNow(changedPath)) onChange(changedPath, renamed.has(changedPath) && !within(changedPath) ? this.folderMoved(changedPath) : undefined);
 					}
 				}, delay);
 			});
@@ -1614,15 +1660,34 @@ export class WorkspaceFiles {
 		}
 	}
 
+	/**
+	 * What stands at a path that came, went or got another name, where that is a folder or nothing any more. Of what was in it
+	 * the system says nothing by itself, and Windows not of what is in it now either. A link counts as nothing: the language
+	 * server would read the scripts that it leads to, wherever they are.
+	 */
+	private folderMoved(path: string): FolderMoved | undefined {
+		if (basename(path) === ".git") return;
+		const here = attempt(() => lstatSync(path));
+		if (here && !here.isDirectory() && !here.isSymbolicLink()) return;
+		if (!here?.isDirectory()) return { here: false, scripts: false };
+		for (const file of this.files(path)) if (languageFor(file) === "ssl") return { here: true, scripts: true };
+		return { here: true, scripts: false };
+	}
+
 	private watchGitOutside(changed: () => void) {
 		try {
 			const at = gitFolderOutside(this.root);
 			if (!at) return;
-			const watcher = watch(at, (_event, name) => {
-				if (this.gitWatcher === watcher && name && isGitStateFile(String(name))) changed();
-			});
-			watcher.on("error", () => {});
-			this.gitWatcher = watcher;
+			const tellOf = (folder: string, counts: (name: string) => boolean) => {
+				const watcher = watch(folder, (_event, name) => {
+					if (this.gitWatchers.includes(watcher) && name && counts(String(name))) changed();
+				});
+				watcher.on("error", () => {});
+				this.gitWatchers.push(watcher);
+			};
+			tellOf(at, isGitStateFile);
+			// The stashes are the whole repository's, also in a worktree. Whichever is dropped, git writes this one file anew.
+			tellOf(join(gitFolderShared(at), "refs"), (name) => name === "stash");
 		} catch {
 			// Not to be watched: coming back to the window asks git again.
 		}
@@ -1630,13 +1695,13 @@ export class WorkspaceFiles {
 
 	close() {
 		clearTimeout(this.gitTimer);
-		this.gitWatcher?.close();
-		this.gitWatcher = undefined;
+		for (const watcher of this.gitWatchers.splice(0)) watcher.close();
 		if (this.watchTimer !== undefined) {
 			clearTimeout(this.watchTimer);
 			this.watchTimer = undefined;
 		}
 		this.watchPending.clear();
+		this.renamed.clear();
 		for (const timer of this.askedAgain.values()) clearTimeout(timer);
 		this.askedAgain.clear();
 		// It says that it is closed, and that is not its end by itself.
