@@ -1,0 +1,67 @@
+// Keys pressed before the box, the list or the file that they are meant for has the keyboard (ADR 0130), in the running app.
+import { expect, test } from "bun:test";
+import { inApp, type RunningApp } from "./runningApp";
+import { DEPTHS, REPORT, WELLS } from "./runningProject";
+
+const RENAMED = REPORT.replace("DepthOf", "DepthBelow");
+const letters = (word: string) => [...word].map((each) => (each === each.toLowerCase() ? each : `shift+${each.toLowerCase()}`));
+/** From now on what the page asks the language server under this name goes out so many ms later, or never. */
+const late = (app: RunningApp, method: string, ms: number | null) =>
+	app.measure(`void ((send) => (WebSocket.prototype.send = function (said) { if (!String(said).includes(${JSON.stringify(method)})) return send.call(this, said); ${ms === null ? "window.neverSent = true;" : `setTimeout(() => send.call(this, said), ${ms});`} }))(WebSocket.prototype.send)`);
+const atTheCall = async (app: RunningApp) => {
+	await app.open("Weekly.ssl");
+	await app.sees("PROCEDURE Weekly");
+	await app.goTo(7, 42);
+};
+
+test("a new name typed right after F2, with no pause at all, is the new name, and nothing of it goes into the script", inApp({ files: WELLS }, async (app) => {
+	await atTheCall(app);
+	await app.quickly("f2", "mod+a", ...letters("DepthOver"), "backspace", "backspace", "backspace", "backspace", ...letters("Below"), "enter");
+	await app.sees("Renamed “DepthOf” to “DepthBelow” in 2 files, which are not saved yet.");
+	await app.keys("mod+alt+s");
+	await app.saved("src/Reports/Weekly.ssl", RENAMED);
+	// The server takes its time: the same.
+	await app.goTo(7, 42);
+	await late(app, "prepareRename", 700);
+	await app.quickly("f2", "mod+a", ...letters("DepthOf"), "enter");
+	await app.sees("Renamed “DepthBelow” to “DepthOf” in 2 files");
+	await app.keys("mod+alt+s");
+	await app.saved("src/Reports/Weekly.ssl", REPORT);
+	await app.saved("src/Wells/Depths.ssl", DEPTHS);
+}));
+
+test("what is typed for a name that cannot be changed, or after Escape, is written nowhere, and what is typed afterwards is", inApp({ files: WELLS }, async (app) => {
+	await atTheCall(app);
+	await app.goTo(2, 1);
+	await late(app, "prepareRename", 300);
+	// There is nothing to rename on an empty line. A shortcut that is pressed meanwhile does what it does.
+	await app.quickly("f2", "mod+a", "x", "y", "enter", "mod+b");
+	// The editor says it over the line, where the words of the screen do not have it.
+	await app.until("it is said that there is nothing to rename", () => app.measure<boolean>(`document.querySelector(".monaco-editor-overlaymessage")?.textContent.includes("Nothing to rename here.") ?? false`));
+	await app.until("the side bar is put away", () => app.measure<boolean>("!document.querySelector('aside.sidebar')"));
+	await app.goTo(2, 1);
+	await app.quickly("f2", "x", "escape", "/", "*", "k", "e", "p", "t", ";");
+	await app.keys("mod+s");
+	await app.saved("src/Reports/Weekly.ssl", REPORT.replace("\n\n", "\n/*kept;\n"));
+}));
+
+test("a language server that does not answer holds the keys for some seconds and no longer, and it is said that they are lost", inApp({ files: WELLS }, async (app) => {
+	await atTheCall(app);
+	await late(app, "prepareRename", null);
+	await app.quickly("f2", "mod+a", ...letters("Lost"), "enter");
+	expect(await app.measure("window.neverSent ?? false")).toBe(true);
+	await app.sees("what was typed meanwhile was let go of");
+	await app.goTo(2, 1);
+	await app.type("/* Kept;");
+	await app.keys("mod+s");
+	await app.saved("src/Reports/Weekly.ssl", REPORT.replace("\n\n", "\n/* Kept;\n"));
+}));
+
+test("a name that is pasted right after F2 is the new name", inApp({ files: WELLS }, async (app) => {
+	await atTheCall(app);
+	await app.measure(`navigator.clipboard.writeText("DepthBelow")`);
+	await app.quickly("f2", "mod+v", "enter");
+	await app.sees("Renamed “DepthOf” to “DepthBelow” in 2 files, which are not saved yet.");
+	await app.keys("mod+s");
+	await app.saved("src/Reports/Weekly.ssl", RENAMED);
+}));

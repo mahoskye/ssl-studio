@@ -1,3 +1,4 @@
+import { keysWaitFor } from "../typedAhead";
 import type { monaco } from "./monaco";
 
 /** What this needs of the editor's own box for a new name. */
@@ -16,8 +17,12 @@ interface RenameBox {
  * script.
  */
 export function focusRenameBoxWhenDrawn(editor: monaco.editor.ICodeEditor) {
-	const box = editor.getContribution<monaco.editor.IEditorContribution & { _renameWidget?: RenameBox }>("editor.contrib.renameController")?._renameWidget;
+	const rename = editor.getContribution<monaco.editor.IEditorContribution & { _renameWidget?: RenameBox; run?: () => Promise<unknown> }>("editor.contrib.renameController");
+	const box = rename?._renameWidget;
 	if (!box) return;
+	// The language server is asked first. What is typed meanwhile is the new name, or nothing where there is to be none.
+	const run = rename.run?.bind(rename);
+	if (run) rename.run = () => keysWaitFor(run, ".rename-box input");
 	let waits = false;
 	// The editor's own, but for the clock.
 	box._show = () => {

@@ -30959,6 +30959,17 @@ export const breaks: readonly Break[] = [
 		test: "test/running.git.test.ts",
 		name: "a commit that was refused is made as soon as its words are put right, also while the files are still being read again",
 	},
+	{
+		task: "rename",
+		what: "A new name typed right after F2 goes into the script, and with Ctrl+A in between it replaces the whole of it",
+		spec: "code-editor-lsp-and-formatting",
+		id: "REQ-05",
+		file: "src/view/editor/renameBox.ts",
+		find: "if (run) rename.run = () => keysWaitFor(run, \".rename-box input\");",
+		replace: "if (run) rename.run = () => (keysWaitFor(() => {}), run());",
+		test: "test/running.typed-ahead.test.ts",
+		name: "a new name typed right after F2, with no pause at all, is the new name, and nothing of it goes into the script",
+	},
 ];
 
 /** A file's text with the break in it. */

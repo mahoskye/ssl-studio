@@ -97,6 +97,7 @@ import { activeBlocksView } from "./blocks/blocksBridge";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, manageTemplates, newNoteFromTemplate } from "./templater";
 import { defaultKeysForPlatform, displayKeyForPlatform, editorKeyLeft, effectiveKeys, isMacPlatform, isModifierKey, keyNamesByLetter, keyNamesForPlatform, keysOf, type KeyPress } from "./keys";
 import { anyMenuOpen, modalOpen, setFocusFallback, setPaletteKeys } from "./modal";
+import { setTypedAhead } from "./typedAhead";
 import { noteUsed } from "./quickRank";
 import { clampScale, stepScale, UI_SCALE } from "./uiScale";
 import {
@@ -3915,6 +3916,14 @@ let stopEnterGuard: (() => void) | null = null;
 
 export function installKeys() {
 	setFocusFallback(focusEditor);
+	setTypedAhead(
+		(at, text) => {
+			const editor = monaco.editor.getEditors().find((each) => each.getDomNode()?.contains(at));
+			editor?.trigger("keyboard", "type", { text });
+			return Boolean(editor);
+		},
+		() => notify("That took too long to wait for: what was typed meanwhile was let go of, and is written nowhere."),
+	);
 	setPaletteKeys((e) => {
 		if (e.getModifierState?.("AltGraph")) return null;
 		const { id } = resolveCommandKey(e, keymap(), undefined, state.settings.keys ?? {});
