@@ -19814,7 +19814,7 @@ export const breaks: readonly Break[] = [
 		find: "if (!known || known.mark !== searchedAs[path]) {",
 		replace: "if (!known) {",
 		test: "test/running.search-moves.test.ts",
-		name: "lines that are moved, commented out and in, or deleted and brought back stay in the results, a new one is under its heading, and Replace all leaves none of them out",
+		name: "lines that are moved, commented out and in, or deleted and brought back stay in the results, a new one has the name of its heading, and Replace all leaves none of them out",
 	},
 	{
 		task: "write",
@@ -19825,7 +19825,7 @@ export const breaks: readonly Break[] = [
 		find: "const same = was.get(says(line)) ?? line;",
 		replace: "const same = line;",
 		test: "test/running.search-moves.test.ts",
-		name: "lines that are moved, commented out and in, or deleted and brought back stay in the results, a new one is under its heading, and Replace all leaves none of them out",
+		name: "lines that are moved, commented out and in, or deleted and brought back stay in the results, a new one has the name of its heading, and Replace all leaves none of them out",
 	},
 	{
 		task: "close",
@@ -30958,6 +30958,17 @@ export const breaks: readonly Break[] = [
 		replace: "",
 		test: "test/running.git.test.ts",
 		name: "a commit that was refused is made as soon as its words are put right, also while the files are still being read again",
+	},
+	{
+		task: "find",
+		what: "The names of procedures come after the results and push them down under the mouse",
+		spec: "search-and-replace",
+		id: "REQ-09",
+		file: "src/view/style.css",
+		find: ".search-results .tree-row.hit .label { flex: 1 1 auto; }",
+		replace: ".search-results .tree-row.hit { flex-wrap: wrap; } .search-results .tree-row.hit .label { flex: 1 0 100%; }",
+		test: "test/running.search.test.ts",
+		name: "the names of procedures come after the results and move none of them",
 	},
 ];
 

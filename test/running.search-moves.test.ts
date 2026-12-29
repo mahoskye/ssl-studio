@@ -15,7 +15,7 @@ const opened = (app: RunningApp, ...expected: string[]) => {
 };
 /** The results, as "line text" under the name of their file and of the heading they stand under. */
 const results = (app: RunningApp) =>
-	app.measure<string[]>(`[...document.querySelectorAll('[data-panel="search"] .tree-row')].map((row) => (row.querySelector(".search-line-num")?.textContent ?? "") + " " + row.querySelector(".search-file-name, .label").textContent.trim())`);
+	app.measure<string[]>(`[...document.querySelectorAll('[data-panel="search"] .tree-row')].map((row) => (row.querySelector(".search-line-num")?.textContent ?? "") + " " + row.querySelector(".search-file-name, .label").textContent.trim() + (row.querySelector(".search-line-place") ? " @ " + row.querySelector(".search-line-place").textContent : ""))`);
 const lists = (app: RunningApp, ...expected: string[]) => {
 	let there = "";
 	return app.until(() => `the results ${expected.join(" / ")}. There: ${there}`, async () => (there = (await results(app)).join(" / ")) === expected.join(" / "));
@@ -90,7 +90,7 @@ test("the results of a search go along with the text that is typed above them, a
 	expect([app.disk("creek.ssl"), app.disk("wells.ssl")]).toEqual(["/* level;\n", "/* High level;\n"]);
 }));
 
-test("lines that are moved, commented out and in, or deleted and brought back stay in the results, a new one is under its heading, and Replace all leaves none of them out", inApp({
+test("lines that are moved, commented out and in, or deleted and brought back stay in the results, a new one has the name of its heading, and Replace all leaves none of them out", inApp({
 	files: {
 		"docs/rounds.md": "# Rounds\n\n## North\n\nThe level at Wye.\n\n## South\n\nA level a day.\n",
 		"gauge.ssl": "/* level one;\nnLevel := 2;\n/* level three;\n/* level four;\n",
@@ -99,7 +99,7 @@ test("lines that are moved, commented out and in, or deleted and brought back st
 }, async (app) => {
 	await app.keys("mod+shift+f");
 	await app.type("level");
-	const [rounds, well] = [[" rounds.md", " North", "5 The level at Wye.", " South", "9 A level a day."], [" well.ssl", "1 nLevel := 7;"]];
+	const [rounds, well] = [[" rounds.md", "5 The level at Wye. @ North", "9 A level a day. @ South"], [" well.ssl", "1 nLevel := 7;"]];
 	await lists(app, ...rounds, " gauge.ssl", "1 /* level one;", "2 nLevel := 2;", "3 /* level three;", "4 /* level four;", ...well);
 	await app.open("gauge.ssl");
 	await app.toStart();
@@ -119,11 +119,11 @@ test("lines that are moved, commented out and in, or deleted and brought back st
 	await app.type(" deep");
 	await lists(app, ...rounds, " gauge.ssl", "1 nLevel := 2;", "2 /* level one;", "3 /* level three;", "4 /* level four; deep", ...well);
 	expect(await app.measure<string[]>(`[...document.querySelectorAll('[data-panel="search"] .label')].filter((label) => ![...label.childNodes].every((part) => part.seen)).map((label) => label.textContent)`)).toEqual(["/* level four; deep"]);
-	// A match that is typed anew is listed as well, under its heading, and what was there keeps its own.
+	// A match that is typed anew is listed as well, with the name of its heading, and what was there keeps its own.
 	await app.open("rounds.md");
 	await app.toEnd();
 	await app.type("\n## West\n\nNo level.");
-	await lists(app, ...rounds, " West", "13 No level.", " gauge.ssl", "1 nLevel := 2;", "2 /* level one;", "3 /* level three;", "4 /* level four; deep", ...well);
+	await lists(app, ...rounds, "13 No level. @ West", " gauge.ssl", "1 nLevel := 2;", "2 /* level one;", "3 /* level three;", "4 /* level four; deep", ...well);
 	await app.click("Replace across files");
 	await app.click("[data-replace-input]");
 	await app.type("Stage");

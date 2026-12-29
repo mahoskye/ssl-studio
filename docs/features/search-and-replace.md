@@ -53,7 +53,7 @@ confirmed product decisions (`Q1`–`Q6`).
 | `REQ-06` | Scopes & open tabs | Funnel / `book` btn | Scopes All, Code only, Docs only, This ticket & Open Editors w/ removable chips. |
 | `REQ-07` | Doc filter grammar | `tag:`/`status:` etc | Filters docs by tags, status, ticket, props, headings & tasks; off in Code/regex. |
 | `REQ-08` | List & tree views | Tree btn / click | Filename-first list or compacted folder tree, badges, guides & collapse all. |
-| `REQ-09` | Context places | Async breadcrumbs | Groups hits by SSL region/proc, MD heading, CSV row/col & `.plan.json` node. |
+| `REQ-09` | Context places | Async breadcrumbs | Names SSL region/proc, MD heading, CSV row/col or plan step in the row, moving none (ADR 0134). |
 | `REQ-10` | Result navigation | Click / Enter / `F4` | Preview/keep/side open w/ selection reveal; `F4`/`Shift+F4` wraps & expands. |
 | `REQ-11` | Dismiss & menus | `Del` / right-click | Dismisses line/file/folder w/ `Restore N`; row menus copy line/match/paths/reveal. |
 | `REQ-12` | Inline diff preview | Open Replace row | Shows `<del>` + `<ins>` (`becomesFound`, groups, Preserve Case) for `<400`-char lines. |
@@ -124,8 +124,8 @@ confirmed product decisions (`Q1`–`Q6`).
   filename-first groups (`splitResultPath`) and compacted folder trees
   (`buildSearchTree`, persisted in `localStorage["search.viewMode"]`), with
   collapsible file/folder rows, indent guides, and match-count pills that yield
-  to zero-width hover/focus action overlays. `places` computes contextual
-  sub-headers asynchronously for Markdown headings (`formatPlaceTrail` with
+  to zero-width hover/focus action overlays. `places` computes the names
+  of places, shown at the right of the first line in each (ADR 0134), asynchronously for Markdown headings (`formatPlaceTrail` with
   `dropRootTitle: true`), CSV/TSV (`Row Key · Column`), `.plan.json`
   (`planLineBreadcrumb` / `nodeLines`), and up to 60 SSL/DS files via
   `session.scratchSymbols`. Clicking opens a preview tab; double-click/Enter
@@ -321,6 +321,7 @@ Append-only log of changes from the initial living spec.
 | `2026-12-28` | Order of files | Unsaved ones last | Files stand in the order of their paths, whether their text is saved or not (`REQ-08`). |
 | `2026-12-28` | First match typed | Not listed | An open file that belongs to what was searched is looked through after the last key (`REQ-10`). |
 | `2026-12-28` | Match dismissed | Was back at once | The next one has the keyboard, and a second press does not bring the first back (`REQ-11`). |
+| `2026-12-29` | Names of places | Pushed rows down | They stand within the rows, and nothing moves when they come (`REQ-09`, ADR 0134). |
 
 ---
 

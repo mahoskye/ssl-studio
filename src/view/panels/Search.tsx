@@ -1517,11 +1517,6 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		},
 	);
 	const place = (line: LineHit) => places()?.get(line.matches[0]!.id!) ?? "";
-	const byPlace = (list: LineHit[]) => {
-		const map = new Map<string, LineHit[]>();
-		for (const line of list) map.set(place(line), [...(map.get(place(line)) ?? []), line]);
-		return [...map];
-	};
 	/** The switches that narrow a search, by the names on their buttons: what to try without when nothing is found. */
 	const switchesOn = () => [caseSensitive() ? "Aa" : "", wholeWord() ? "ab" : "", regex() ? ".*" : ""].filter(Boolean);
 	const narrowed = () => Boolean(searched().include?.trim() || searched().exclude?.trim() || searched().paths !== undefined || searched().openEditorsOnly);
@@ -2441,8 +2436,9 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		</Show>
 	);
 
-	const HitRow = (props: { line: LineHit; depth: number }) => {
+	const HitRow = (props: { line: LineHit; depth: number; begins: boolean }) => {
 		const rowKey = () => `${props.line.path}:${props.line.line}`;
+		const innermost = () => place(props.line).split(" › ").at(-1)!;
 		const isActive = () => props.line.matches.some((match) => match.id === activeMatch());
 		/** The line's parts, each marked match with the column it starts at. */
 		const parts = () => {
@@ -2474,7 +2470,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 				key={rowKey()}
 				style={{ "padding-left": `${8 + props.depth * 14}px` }}
 				label={props.line.text.trim()}
-				title={`Line ${props.line.line}${props.line.matches.length > 1 ? `, ${props.line.matches.length} matches` : ""}: ${props.line.text.trim()}`}
+				title={`Line ${props.line.line}${props.line.matches.length > 1 ? `, ${props.line.matches.length} matches` : ""}: ${props.line.text.trim()}${place(props.line) ? `\n${place(props.line)}` : ""}`}
 				// To stay or for a look, a result opens at its match.
 				onKeep={() => openMatch(props.line, true)}
 				onActivate={() => openMatch(props.line, false)}
@@ -2506,6 +2502,9 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 						}
 					</For>
 				</span>
+				<Show when={props.begins && !props.line.text.includes(innermost())}>
+					<span class="search-line-place">{innermost()}</span>
+				</Show>
 				<span class="search-row-actions">
 					<Show when={canReplace()}>
 						<button
@@ -2542,35 +2541,16 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		);
 	};
 
-	const FilePlaces = (props: { list: LineHit[]; depth: number }) => {
-		const grouped = createMemo(() => byPlace(props.list));
-		return (
-			<For each={grouped()} keyed={([where]) => where}>
-				{(entry) => {
-					const where = () => entry()[0];
-					const lines = () => entry()[1];
-					return (
-						<Show
-							when={where()}
-							fallback={
-								<For each={lines()} keyed={(line) => line.matches[0]!.id}>
-									{(line) => <HitRow line={line()} depth={props.depth} />}
-								</For>
-							}
-						>
-							<div class="tree-row place" style={{ "padding-left": `${8 + props.depth * 14}px` }} title={where()} aria-hidden="true">
-								<IndentGuides depth={props.depth} />
-								<span class="label">{where()}</span>
-							</div>
-							<For each={lines()} keyed={(line) => line.matches[0]!.id}>
-								{(line) => <HitRow line={line()} depth={props.depth} />}
-							</For>
-						</Show>
-					);
-				}}
-			</For>
-		);
-	};
+	/**
+	 * The name of a place comes a moment after the results, so it stands on the first line that lies in it, to the right: a row
+	 * of its own would move the rows below it under the mouse (ADR 0134). It is the innermost name, for there is little room, and
+	 * the row's title has the others. A line that says the name itself goes without.
+	 */
+	const FileLines = (props: { list: LineHit[]; depth: number }) => (
+		<For each={props.list} keyed={(line) => line.matches[0]!.id}>
+			{(line, at) => <HitRow line={line()} depth={props.depth} begins={place(line()) !== (at() ? place(props.list[at() - 1]!) : "")} />}
+		</For>
+	);
 
 	const FileGroupView = (props: { path: string; relPath: string; list: LineHit[]; depth: number; showDir: boolean }) => {
 		const foldKey = () => `file:${props.path}`;
@@ -2654,7 +2634,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 					</span>
 				</Row>
 				<Show when={open()}>
-					<FilePlaces list={props.list} depth={props.depth + 1} />
+					<FileLines list={props.list} depth={props.depth + 1} />
 				</Show>
 			</>
 		);
