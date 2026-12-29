@@ -197,6 +197,7 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | 2026-12-28 | Menu of a row | It acts on that row, wherever it is by then, and on none once it is gone (`REQ-08`). |
 | 2026-12-28 | Copied rows | In a table they are pasted without the column names, which a sheet still gets (`REQ-07`). |
 | 2026-12-28 | Cut, then changed | What is cut goes along with its rows when somebody else writes the file (`REQ-07`). |
+| 2026-12-29 | A long table | What is in sight stays there when somebody else adds or takes rows (`REQ-06`, ADR 0134). |
 
 ---
 

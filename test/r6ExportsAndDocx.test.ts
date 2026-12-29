@@ -797,3 +797,18 @@ describe("Wave 3.3 — Ordered STARLIMS Deployment Runbook, FK Topological Sort,
 		expect(csvRows.some((r) => r[1] === "Registry: Application settings" && r[2] === "RUSH_MODE")).toBe(true);
 	});
 });
+
+test("the lists of a release keep the rule for tables, however long the names in a registry are and however many columns it has", () => {
+	const registries = [{ title: "Reports and labels", headers: ["report", "kind", "used by", "ticket", "status", "note"], rows: [["Reports.CalibrationSheet", "report", "Gauges.PrintCalibration", "WL-7", "new", "One page | A4\nfor each gauge"], ["Reports.Levels", "", "", "WL-7", "", ""]] }];
+	const scripts = [{ ref: "src/Reports/CalibrationSheet.ssl", kind: "SSL script", ticket: "WL-7" }];
+	const about = { projectName: "Wells", generatedOn: "2026-12-29", ticketKey: "WL-7", ticketTitle: "Calibration", scopeTickets: [], tickets: [], releaseName: "R1" };
+	const none = { ticketBody: "", specs: [], plans: [], testScripts: [], subtickets: [], related: [], decisions: [], questions: [], ticketFiles: [] };
+	for (const text of [
+		assembleTicketPacketMarkdown({ ...about, ...none, status: "open", registries }),
+		assembleDeploymentManifestMarkdown({ ...about, scripts, sqlArtifacts: [], registries }),
+		assembleReleaseBundleMarkdown({ ...about, scripts, sqlArtifacts: [], registries }),
+	]) {
+		expect(checkTables(text)).toEqual([]);
+		expect(text).toContain("### Reports and labels\n\n- **Reports.CalibrationSheet** — kind: report; used by: Gauges.PrintCalibration; ticket: WL-7; status: new; note: One page | A4 for each gauge\n- **Reports.Levels** — ticket: WL-7\n");
+	}
+});

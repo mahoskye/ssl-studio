@@ -28,8 +28,35 @@ const finds = async (app: RunningApp, says: string, list: string[]) => {
 		return (now = `${status}: ${(await files(app)).join(", ")}`) === wanted;
 	});
 };
-/** Until the results stand under the names of their procedures. Those come after the results, and move them down under the pointer. */
-const placed = (app: RunningApp, name: string) => app.sees(new RegExp(`^${name}$`, "m"), "[aria-label='Search results']");
+/** Until the results have the names of their procedures, which come after them. */
+const placed = (app: RunningApp, name: string) => app.until(`the name ${name} is in the results`, () => app.measure<boolean>(`[...document.querySelectorAll(".search-line-place")].some((name) => name.innerText === ${JSON.stringify(name)})`));
+
+test("the names of procedures come after the results and move none of them", inApp({ files: { ...STATIONS, "src/Snow/Melt.ssl": ":PROCEDURE Melt;\n:DECLARE nRain;\n\n\tnRain := 1;\n\n\t:RETURN nRain;\n:ENDPROC;\n" } }, async (app) => {
+	await app.keys("mod+shift+f");
+	// Where each row stood when it was drawn first, and whether it was ever seen elsewhere, by the browser's own frames.
+	await app.measure(`(() => {
+		const first = new Map(), moved = (window.movedRows = new Set());
+		const look = () => {
+			const rows = [...document.querySelectorAll(".search-results [role=treeitem]")];
+			// While the word is typed there are other searches, with other rows.
+			if (rows.length !== first.size) first.clear();
+			for (const [at, row] of rows.entries()) {
+				const top = Math.round(row.getBoundingClientRect().top);
+				if ((first.get(at) ?? top) !== top) moved.add(row.innerText + " from " + first.get(at) + " to " + top);
+				if (!first.has(at)) first.set(at, top);
+			}
+			requestAnimationFrame(look);
+		};
+		look();
+	})()`);
+	await app.type("rain");
+	await app.sees("14 results in 6 files");
+	await placed(app, "Melt");
+	await placed(app, "S-01 · Kind");
+	expect(await app.measure<string[]>("[...window.movedRows]")).toEqual([]);
+	// The name stands on the first line that lies in the procedure, and not beside a line that says it.
+	expect((await rows(app)).filter((row) => /(Melt|RainOf)$/.test(row))).toEqual(["2 :DECLARE nRain; Melt"]);
+}));
 
 test("a search takes the case, whole words, a pattern and the files that are named into account, each by itself and together", inApp({ files: STATIONS }, async (app) => {
 	await app.keys("mod+shift+f");
@@ -74,14 +101,14 @@ test("a file of the results is folded and opened, F4 goes through the matches, a
 	await app.keys("mod+shift+f");
 	await app.type("rain");
 	await app.sees("11 results in 5 files");
-	await placed(app, "RainOf");
+	await placed(app, "S-01 · Kind");
 	const all = await rows(app);
 	expect(all).toHaveLength(15);
 	await app.click("Totals.ssl src/Rain");
 	await app.seesNo("RainOf", "[aria-label='Search results']");
-	expect((await rows(app)).filter((row) => /^\d+ /.test(row))).toEqual(["1 # Rain", "3 The rain gauge.", "2 S-01,rain", "1 /* rain;", "1 /* Snow and rain;"]);
+	expect((await rows(app)).filter((row) => /^\d+ /.test(row))).toEqual(["1 # Rain", "3 The rain gauge.", "2 S-01,rain S-01 · Kind", "1 /* rain;", "1 /* Snow and rain;"]);
 	// F4 opens the fold it goes into.
-	for (const seen of [/1 # Rain".*selected/, /3 The rain gauge.*selected/, /2 S-01,rain".*selected/, /1 \/\* rain;".*selected/, /1 \/\* Rain by day;".*selected/]) {
+	for (const seen of [/1 # Rain".*selected/, /3 The rain gauge.*selected/, /2 S-01,rain S-01 · Kind".*selected/, /1 \/\* rain;".*selected/, /1 \/\* Rain by day;".*selected/]) {
 		await app.keys("f4");
 		await app.sees(seen, "[aria-label='Search results']");
 	}
@@ -207,7 +234,7 @@ test("the word chosen in the editor is what is searched for, in the folder that 
 	await app.click('3 :RETURN "gauge";');
 	await app.sees('3 | :RETURN "gauge";');
 	await app.sees(/tab "Depths\.ssl, opened for a look/);
-	await app.keyboardOn('treeitem "3 :RETURN "gauge";"');
+	await app.keyboardOn('treeitem "3 :RETURN "gauge"; DepthOf"');
 	// So Delete takes the match off the list, and nothing out of the file.
 	await app.keys("delete");
 	await app.sees("3 results in 3 files");

@@ -2445,7 +2445,7 @@ describe("Cycle 3 Adversarial QA View Ratchets [REQ-03][REQ-06][REQ-15][REQ-16][
 			if (typeof one === "function" && !one.length) return look(untrack(one));
 			if (!one || typeof one !== "object" || !one.props) return;
 			if (one.type?.name === "For") return (one.props.each ?? []).forEach((item: unknown) => look(one.props.children(one.props.keyed ? () => item : item, () => 0)));
-			if (["FileGroupView", "FilePlaces", "HitRow"].includes(one.type?.name)) return look(one.type(one.props));
+			if (["FileGroupView", "FileLines", "HitRow"].includes(one.type?.name)) return look(one.type(one.props));
 			if (fits(one.props)) found.push(one.props);
 			look("fallback" in one.props && !one.props.when ? one.props.fallback : one.props.children);
 		};

@@ -230,7 +230,7 @@ test("a folder within a project in whose place another program puts another one,
 	await app.open("Reports/Weekly.ssl");
 	// No list of the callers is opened first: a script that was read for it is told of by itself when it is gone.
 	// The graph is there while it happens. It says that it is not as the scripts are, and is right once it is read again.
-	await app.keys("mod+shift+g");
+	await app.keys("ctrl+shift+g");
 	await app.until("the graph is drawn", async () => (await inGraph(app)) === "DepthOf,Dry,Old,Weekly");
 	// Both come from and go to a place that the app does not watch.
 	const [away, other] = [`${app.folder}-away`, `${app.folder}-other`];
@@ -244,7 +244,7 @@ test("a folder within a project in whose place another program puts another one,
 	await app.until("the graph has the script that came, and not the one that is gone", async () => (await inGraph(app)) === "DepthOf,Dry,Rain,Weekly");
 	await moved(app.path("src/Reports"), app.path("src/Papers"));
 	await app.sees("Weekly.ssl, no longer on disk");
-	await app.keys("mod+shift+g");
+	await app.keys("ctrl+shift+g");
 	await known(app, ["DepthOf", "Dry", "Rain", "Weekly"], "Papers");
 	await named(app);
 	await app.keys("enter");

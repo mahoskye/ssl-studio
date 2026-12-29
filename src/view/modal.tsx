@@ -2,6 +2,8 @@
 // style profile. It names the dialog, takes the keyboard when it opens and
 // gives it back when it closes, keeps Tab inside, closes on Escape or a click
 // on the overlay, and makes the rest of the app inert meanwhile.
+// First, so that a key that waits is seen by no other listener.
+import "./typedAhead";
 import { createSignal, onSettled } from "solid-js";
 import { dynamic, Portal, type JSX } from "@solidjs/web";
 import { bringKeyboardTo, keyboardPlace } from "./keyboardHome";
