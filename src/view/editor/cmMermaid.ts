@@ -2073,7 +2073,8 @@ export async function mermaidSvgToPngBlob(svg: string, mode?: "dark" | "light"):
 	const svgDataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(xml)}`;
 	const dark = mode ? mode === "dark" : isDarkEditorTheme();
 	return new Promise<Blob | null>((resolve) => {
-		const img = new Image();
+		// Not `new Image()`: while another chart is drawn that one takes no address (`withMermaidRenderSandbox`).
+		const img = document.createElement("img");
 		img.onload = () => {
 			try {
 				const scale = 2;

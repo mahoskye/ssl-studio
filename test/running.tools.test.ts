@@ -225,6 +225,8 @@ test("a breakpoint stays with its line while others come above it, takes a condi
 	await app.saved("src/v1.2/Depths.ssl", DEPTHS.replace(":DECLARE nDepth;\n", ":DECLARE nDepth;\n/* one;\n/* two;\n"));
 	await app.again();
 	await are([`${AT} 10 on`, `${AT} 19 off`]);
+	// The parameter of the procedure comes once the language server has read the script, and its row moves the breakpoints down.
+	await app.sees('textbox "Parameter name" (= "sWell")', "aside");
 	await app.click("Depths.ssl src/v1.2 :10 if");
 	await app.sees("Line 10, column 1");
 	await app.click(".debug-bp-glyph", RIGHT);

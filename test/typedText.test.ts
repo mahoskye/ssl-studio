@@ -98,8 +98,11 @@ describe("what is typed in a box while somebody else changes a file", () => {
 			// One that has waited behind another call has had its time, and is not kept waiting for as long again.
 			waits.typing = 5000;
 			expect(await edit(() => true, performance.now() - 5000)).toEqual(refused);
-			// The turn is stopped: whoever comes next does not wait behind it.
-			expect((await edit(() => false)).text).not.toContain("NOT CHANGED");
+			// The turn is stopped: whoever comes next does not wait behind it. It is answered before one that has a second left.
+			waits.typing = 60_000;
+			const waiting = edit(() => true, performance.now() - 59_000).then(() => "the one with a second left");
+			expect(await Promise.race([waiting, edit(() => false).then(({ text }) => text)])).toBe("The user stopped this.");
+			await waiting;
 			expect([line.open, text(LEVELS)]).toEqual([true, "nLevel := 1;\n"]);
 			waits.typing = 5000;
 			const made = edit();

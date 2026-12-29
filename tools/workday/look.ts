@@ -140,7 +140,7 @@ function inPage() {
 	};
 
 	/** The element a person means: by its number, or by the words on it. */
-	const find = (what: string): { x: number; y: number; says: string } | { error: string } => {
+	const find = (what: string): { x: number; y: number; says: string; dim: boolean } | { error: string } => {
 		let el: Element | undefined;
 		if (/^\d+$/.test(what)) {
 			el = refs.get(Number(what));
@@ -160,7 +160,7 @@ function inPage() {
 		const cover = over(el);
 		const says = `${roleOf(el)} "${cut(nameOf(el), 80)}"`;
 		if (cover) return { error: `${says} is covered by ${cover.tagName.toLowerCase()}.${String((cover as HTMLElement).className).split(" ")[0]} "${cut(clean((cover as HTMLElement).innerText ?? ""), 60)}".` };
-		return { ...middle(el), says };
+		return { ...middle(el), says, dim: el.matches(":disabled") };
 	};
 
 	/** Takes one from a list that drops down. Its items are drawn by the system, where no mouse of a page reaches them. */

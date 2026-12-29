@@ -5,6 +5,31 @@ import { inApp, type RunningApp } from "./runningApp";
 const ONE = "/* one;\n:PROCEDURE One;\n:RETURN 1;\n:ENDPROC;\n";
 const at = (app: RunningApp, entry: string) => app.until(`the keyboard is on ${entry}`, async () => (await app.keyboard()).startsWith(`menuitem "${entry}`));
 
+test("what is typed into Search as soon as it has the keyboard stays there, and the words in the box of a panel that is asked for again are chosen", inApp({ files: { "one.ssl": ONE } }, async (app) => {
+	// What the page does a moment later comes seconds later, as on a machine that has much to do, until it is let go.
+	await app.measure("void (() => { const wait = window.setTimeout, held = []; window.setTimeout = (run, ms, ...rest) => (ms ? wait(run, ms, ...rest) : (held.push(() => run(...rest)), 0)); window.letGo = () => ((window.setTimeout = wait), held.forEach((run) => run())); })()");
+	await app.keys("mod+shift+f");
+	await app.until("the box has the keyboard", async () => (await app.keyboard()) === 'textbox "Search"');
+	await app.type("wei");
+	await app.measure("window.letGo()");
+	await app.type("r");
+	const box = () => app.measure<string>("document.querySelector('#search-input').value");
+	expect(await box()).toBe("weir");
+	await app.keys("mod+shift+f");
+	await app.type("rain");
+	expect(await box()).toBe("rain");
+	// Out of the palette the keyboard is back in the box before the panel takes it.
+	for (const word of ["Abs", "Len"]) {
+		await app.command("View: Show Reference");
+		await app.until("the box of the Reference has the keyboard", () => app.measure<boolean>("document.activeElement.matches('[data-panel=reference] input') && getSelection().toString() === document.activeElement.value"));
+		await app.type(word);
+		expect(await app.measure<string>("document.activeElement.value")).toBe(word);
+	}
+	// One that comes in its place takes the keyboard, though it has no box that somebody could have typed in.
+	await app.command("View: Show Run and Debug");
+	await app.until("Run and Debug has the keyboard", () => app.measure<boolean>("document.activeElement.matches('[data-panel=debug] [data-autofocus]')"));
+}));
+
 test("the menu bar is gone through by the keyboard, its Edit menu is for the box or the script the keyboard came from, and it goes back there", inApp({ files: { "one.ssl": ONE } }, async (app) => {
 	await app.open("one.ssl");
 	await app.sees("1 | /* one;");

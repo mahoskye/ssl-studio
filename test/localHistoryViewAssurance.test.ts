@@ -799,13 +799,13 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 		return found;
 	}
 
-	/** Runs `fn` connected to a loopback mock WS backend inside try/finally (3-OS alphabetical CI safe). */
-	/** Once the file's two snapshots are in the panel: 25 ms were too few on a busy machine. */
+	/** Once the file's snapshots are in the panel: 25 ms were too few on a busy machine. */
 	const listed = async (ctrl: import("../src/view/panels/History").HistoryController) => {
 		for (let i = 0; i < 300 && !ctrl.snapshots()[0]; i++) await Bun.sleep(10), flush();
 		expect(ctrl.snapshots()[0]).toBeDefined();
 	};
 
+	/** Runs `fn` connected to a loopback mock WS backend inside try/finally (3-OS alphabetical CI safe). */
 	async function withMockBackendWs<T>(
 		handler: (method: string, args: unknown[]) => unknown | Promise<unknown>,
 		fn: (pushEvent: (event: string, payload: unknown) => void) => Promise<T>,
@@ -1114,6 +1114,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 						flush();
 						expect(ctrl.isWorkspaceFile()).toBe(true);
 						expect(ctrl.isReadOnlyFile()).toBe(false);
+						await listed(ctrl);
 						expect(ctrl.snapshots().length).toBe(1);
 						expect(fakeSlider.value).toBe("1");
 
