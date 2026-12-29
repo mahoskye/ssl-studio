@@ -1,5 +1,7 @@
 // Keys pressed before the box, the list or the file that they are meant for has the keyboard (ADR 0130), in the running app.
 import { expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { inApp, type RunningApp } from "./runningApp";
 import { DEPTHS, REPORT, WELLS } from "./runningProject";
 
@@ -121,4 +123,49 @@ test("letters typed before the list of branches is there choose that branch, fro
 	await app.sees("Branch main,");
 	expect(app.git("branch", "--show-current")).toBe("main");
 	expect(app.disk("src/Reports/Weekly.ssl")).toBe(REPORT);
+}));
+
+test("what is typed before the list for a stash is there chooses from it, and the message that comes after it is taken", inApp({ files: WELLS, git: true, before: (folder) => writeFileSync(join(folder, "AGENTS.md"), "# Rain\n") }, async (app) => {
+	await app.open("Weekly.ssl");
+	await app.sees("PROCEDURE Weekly");
+	await late(app, "gitStash", 700);
+	await askFor(app, "mod+shift+p", "Git: Stash", "Git: Stash");
+	await app.quickly("enter", ...letters("changes"), "enter");
+	await app.sees("What is it? (optional)");
+	await app.keys("mod+a");
+	await app.quickly(...letters("rain"), "enter");
+	await app.until("it is stashed", () => /: rain$/.test(app.git("stash", "list")));
+	expect(app.disk("src/Reports/Weekly.ssl")).toBe(REPORT);
+}));
+
+test("a name typed before the box for a new branch is there is the name of the branch", inApp({ files: WELLS, git: true, before: (_folder, git) => {
+	git("switch", "-q", "-c", "WL-9-rain");
+	git("commit", "-q", "--allow-empty", "-m", "Rain");
+	git("switch", "-q", "main");
+} }, async (app) => {
+	await app.open("Weekly.ssl");
+	await app.sees("PROCEDURE Weekly");
+	await late(app, "gitHeadSha", 700);
+	await askFor(app, "mod+shift+p", "Git: Create Branch From", "Create Branch From");
+	await app.keys("enter");
+	await app.sees("WL-9-rain", "[role=dialog]");
+	await app.type("WL-9-rain");
+	await app.quickly("enter", ...letters("snow"), "enter");
+	await app.sees("Branch snow,");
+	expect(app.git("rev-parse", "snow")).toBe(app.git("rev-parse", "WL-9-rain"));
+	expect(app.disk("src/Reports/Weekly.ssl")).toBe(REPORT);
+}));
+
+test("what is typed for the first list and for the one after it, in one go, chooses in both", inApp({ files: WELLS, git: true, beside: { tides: { "Tides.txt": "One\n" } }, before: (folder, git) => {
+	git("branch", "WL-9-rain");
+	for (const args of [["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "First"]]) git("-C", join(folder, "..", "tides"), ...args);
+} }, async (app) => {
+	await app.open("Weekly.ssl");
+	await app.sees("PROCEDURE Weekly");
+	await late(app, "gitBranches", 700);
+	await askFor(app, "mod+shift+p", "Git: Switch Branch", "Switch Branch");
+	await app.quickly("enter", ...letters("wells"), "enter", ...letters("rain"), "enter");
+	await app.until("wells is on the other branch", () => app.git("branch", "--show-current") === "WL-9-rain");
+	expect(app.disk("src/Reports/Weekly.ssl")).toBe(REPORT);
+	await app.seesNo("unsaved changes");
 }));

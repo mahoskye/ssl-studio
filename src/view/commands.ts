@@ -97,7 +97,7 @@ import { activeBlocksView } from "./blocks/blocksBridge";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, manageTemplates, newNoteFromTemplate } from "./templater";
 import { defaultKeysForPlatform, displayKeyForPlatform, editorKeyLeft, effectiveKeys, isMacPlatform, isModifierKey, keyNamesByLetter, keyNamesForPlatform, keysOf, type KeyPress } from "./keys";
 import { anyMenuOpen, modalOpen, setFocusFallback, setPaletteKeys } from "./modal";
-import { keysWaitForList, setTypedAhead } from "./typedAhead";
+import { keysWaitForList, keysWaitOn, setTypedAhead } from "./typedAhead";
 import { noteUsed } from "./quickRank";
 import { clampScale, stepScale, UI_SCALE } from "./uiScale";
 import {
@@ -2992,6 +2992,7 @@ async function resolveGitCommandRepo(
 			})),
 		});
 		if (!chosen || isStale()) return null;
+		keysWaitOn();
 		const hit = ordered.find((r) => canonical(r.root) === canonical(chosen));
 		return { root: chosen, name: hit?.name, readOnly: Boolean(hit && locked(hit)) };
 	}
@@ -3121,8 +3122,10 @@ const otherBranches = (info: GitBranchesResult, icon: "git-branch" | "git-merge"
 	...remoteBranches({ ...info, further: info.further.filter((each) => each.of !== info.current || !info.branches.find((branch) => branch.current)?.upstream) }),
 ];
 
+export const gitReviewBranchForRepo = (explicitRepoRoot?: string) => keysWaitForList(() => reviewOneBranch(explicitRepoRoot));
+
 /** Shows in Source control all that a branch brings, against the main one: how a colleague's work is read before it is merged. */
-export async function gitReviewBranchForRepo(explicitRepoRoot?: string) {
+async function reviewOneBranch(explicitRepoRoot?: string) {
 	const target = await gitCommandAt("Review Branch", explicitRepoRoot, undefined, true);
 	if (!target) return;
 	const { isStale } = target;
@@ -3188,8 +3191,10 @@ async function mayChangeLocked(target: { root?: string; name?: string }, what: s
 
 const gitFailed = (e: any) => ({ ok: false, message: String(e?.message ?? e) });
 
+export const gitCreateTagForRepo = (explicitRepoRoot?: string, at?: GitPlace) => keysWaitForList(() => createTag(explicitRepoRoot, at));
+
 /** Names a commit, the last one unless another is given. With a remote, the notice offers to send the tag: a push of the branch leaves it here. */
-export async function gitCreateTagForRepo(explicitRepoRoot?: string, at?: GitPlace) {
+async function createTag(explicitRepoRoot?: string, at?: GitPlace) {
 	const git = await gitCommandAt("Create Tag", explicitRepoRoot);
 	if (!git) return;
 	const typed = await ask(at ? `Name of the new tag at ${at.name}` : "Name of the new tag, at the last commit", "");
@@ -3338,11 +3343,13 @@ async function checkoutAt(explicitRepoRoot?: string, place?: GitPlace, typed = "
 	await doneByGit(git, () => backend.gitCheckoutAt(at.ref, git.root, may === "locked"));
 }
 
+export const gitCreateBranchForRepo = (explicitRepoRoot?: string, at?: GitPlace, name = ""): Promise<boolean> => keysWaitForList(() => createBranch(explicitRepoRoot, at, name));
+
 /**
  * Makes a branch where the folder stands, or at another place, for a name that is typed, and switches to it. What is not
  * committed comes along, as with git itself. True when it is there. `name` is the one that the box begins with.
  */
-export async function gitCreateBranchForRepo(explicitRepoRoot?: string, at?: GitPlace, name = ""): Promise<boolean> {
+async function createBranch(explicitRepoRoot?: string, at?: GitPlace, name = ""): Promise<boolean> {
 	const target = await gitCommandAt("Create Branch", explicitRepoRoot);
 	if (!target) return false;
 	const { isStale } = target;
@@ -3662,7 +3669,9 @@ export async function gitLastCommitCommand(step: "amend" | "undo") {
 	await (step === "amend" ? startAmend(target.root) : undoLastCommit(target.root));
 }
 
-export async function gitStashForRepo(explicitRepoRoot?: string) {
+export const gitStashForRepo = (explicitRepoRoot?: string) => keysWaitForList(() => stashOrBringBack(explicitRepoRoot));
+
+async function stashOrBringBack(explicitRepoRoot?: string) {
 	const target = await gitCommandAt("Git Stash", explicitRepoRoot, STASHES_OR_CHANGES, true);
 	if (!target) return;
 	const { isStale } = target;

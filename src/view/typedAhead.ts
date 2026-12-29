@@ -17,6 +17,8 @@ type Wait = { box?: string; late?: ReturnType<typeof setTimeout> };
 type Held = KeyboardEvent | string;
 
 const waits = new Set<Wait>();
+/** Work that keys wait for, or waited for until it opened its first list. The last one begun is the last. */
+const working = new Set<Wait>();
 let held: Held[] = [];
 /** Whether the keys are being pressed again just now. What is typed meanwhile comes after them. */
 let giving = false;
@@ -41,6 +43,16 @@ function letGo() {
 	held = [];
 }
 
+function begin(wait: Wait) {
+	if (!waits.size && !giving) turned = false;
+	waits.add(wait);
+	wait.late = setTimeout(() => {
+		const lost = held.length > 0;
+		stopWaiting(wait, false);
+		if (lost && !waits.size) sayLate();
+	}, LONGEST);
+}
+
 function stopWaiting(wait: Wait, isThere: boolean) {
 	clearTimeout(wait.late);
 	if (!waits.delete(wait) || waits.size) return;
@@ -55,22 +67,25 @@ function stopWaiting(wait: Wait, isThere: boolean) {
  */
 export async function keysWaitFor<T>(work: () => T | Promise<T>, box?: string): Promise<T> {
 	const wait: Wait = { box };
-	if (!waits.size && !giving) turned = false;
-	waits.add(wait);
-	wait.late = setTimeout(() => {
-		const lost = held.length > 0;
-		stopWaiting(wait, false);
-		if (lost && !waits.size) sayLate();
-	}, LONGEST);
+	working.add(wait);
+	begin(wait);
 	let isThere = false;
 	try {
 		const done = await work();
 		isThere = !box && done !== false;
 		return done;
 	} finally {
+		working.delete(wait);
 		stopWaiting(wait, isThere);
 	}
 }
+
+/** Between two lists of the same work: what is typed after a choice in the first is for the second. Nothing for work that no key waited for. */
+export function keysWaitOn() {
+	const wait = [...working].findLast(({ box }) => box);
+	if (wait && !waits.has(wait)) begin(wait);
+}
+
 /** The same for work that ends by opening a list or a question. */
 export const keysWaitForList = <T>(work: () => Promise<T>) => keysWaitFor(work, ASKED);
 

@@ -48,3 +48,5 @@ keyboard.
   list has the keyboard.
 - `test/running.typed-ahead.test.ts` presses the keys with no pause, with a language
   server that is late, and with one that never answers.
+- Work that asks which repository first, and then something else, says
+  `keysWaitOn` after the first answer: what is typed on is for the second list.
