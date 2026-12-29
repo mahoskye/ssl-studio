@@ -19,6 +19,10 @@ const at = async (app: RunningApp, folder: string, file: string, place: string) 
 	expect(await app.keyboard()).toBe("the code editor");
 };
 
+/** The files that the list beside the code names: the one it shows, in its head, and those of its rows. */
+const listed = (app: RunningApp) =>
+	app.measure<string[]>(`[...document.querySelectorAll(".reference-zone-widget .peekview-title, .reference-zone-widget .reference-file")].map((file) => [file.querySelector(".filename, .label-name").innerText, file.querySelector(".dirname, .label-description").innerText].join(" ").trim())`);
+
 test("a call leads to its own procedure, that one to its callers, and Back and Forward go the same way again", inApp({ files: FILES }, async (app) => {
 	await app.open("Weekly.ssl");
 	await app.sees("PROCEDURE Weekly");
@@ -30,6 +34,7 @@ test("a call leads to its own procedure, that one to its callers, and Back and F
 	const rows = () => app.measure<string[]>(`[...document.querySelectorAll(".reference-zone-widget .monaco-list-row")].map((row) => row.getAttribute("aria-label").replace(/, full path .*/, ""))`);
 	await app.until("the callers are listed", async () => (await rows()).length === 4);
 	expect(await rows()).toEqual(["1 symbol in Weekly.ssl", "2 symbols in Depths.ssl", "PROCEDURE DepthOf; in Depths.ssl on line 6 at column 12", 'DoProc("DepthOf", {sWell}); in Depths.ssl on line 17 at column 20']);
+	expect(await listed(app)).toEqual(["Depths.ssl src/Wells", "Weekly.ssl src/Reports", "Depths.ssl src/Wells"]);
 	await app.click(".reference-zone-widget .monaco-list-row:last-child", DOUBLE);
 	// The name in the call is chosen, and the cursor is behind it.
 	await at(app, "src/Wells", "Depths.ssl", "Line 17, column 27.");
@@ -105,4 +110,13 @@ test("the breadcrumbs and the outline say where the cursor is and lead to a name
 	await app.sees("IsDry The cursor is in here 8", OUTLINE);
 	await app.sees(/Line 14, column \d+\./);
 	expect(await app.keyboard()).toBe("the code editor");
+}));
+
+test("with several folders open, the list of callers names each file with its folder in front", inApp({ files: FILES, beside: { stations: { "src/Sites.ssl": "/* The stations;\n:PROCEDURE Sites;\n:RETURN 0;\n:ENDPROC;\n" } } }, async (app) => {
+	await app.open("Weekly.ssl");
+	await app.sees("PROCEDURE Weekly");
+	await app.goTo(7, 42);
+	await app.keys("shift+f12");
+	await app.until("the callers are listed", async () => (await listed(app)).length === 3);
+	expect(await listed(app)).toEqual(["Weekly.ssl wells/src/Reports", "Weekly.ssl wells/src/Reports", "Depths.ssl wells/src/Wells"]);
 }));

@@ -10,3 +10,5 @@ declare module "monaco-editor/languages/definitions/sql/sql" {
 	export const language: import("monaco-editor/editor/editor.api").languages.IMonarchLanguage;
 }
 declare module "monaco-editor/editor/standalone/common/monarch/*";
+declare module "monaco-editor/editor/standalone/browser/standaloneServices";
+declare module "monaco-editor/platform/label/common/label";

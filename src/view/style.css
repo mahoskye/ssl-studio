@@ -1727,6 +1727,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .blocks { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg); container-type: inline-size; container-name: blocks; }
 .blocks-bar { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-5); border-bottom: 1px solid var(--border); background: var(--panel-bg); min-width: 0; flex-wrap: wrap; }
 .wb-stats { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); font-weight: 500; color: var(--muted); font-family: var(--ui-font); }
+.wb-chosen { flex: none; white-space: nowrap; font-size: var(--text-sm); font-weight: 500; color: var(--strong-fg); font-family: var(--ui-font); font-variant-numeric: tabular-nums; }
 .blocks-bar-acts { display: inline-flex; align-items: center; gap: var(--space-2); flex: none; margin-left: auto; }
 .blocks-bar-btn,
 .wb-add-menu > button { display: inline-flex; align-items: center; gap: var(--space-2); flex: none; white-space: nowrap; min-height: var(--target); padding: 0 var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--side-bg); color: var(--fg); font-size: var(--text-sm); font-family: var(--ui-font); line-height: 1.3; }
@@ -1788,6 +1789,10 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .wb-card.selected { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
 .wb-card > .block-head,
 .wb-card-drop-surface > .block-head { border-radius: var(--radius-lg) var(--radius-lg) 0 0; padding: var(--space-2) var(--space-3); }
+.wb-card.chosen { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
+/* A card that is its one line. Those that follow each other stand close, so that a whole script can be seen at once. */
+.wb-card.is-small > .wb-card-drop-surface > .block-head { min-height: var(--target); padding: 1px var(--space-3); border-bottom: 0; border-radius: var(--radius-lg); }
+:is(.wb-drop-host, .b-proc-group):has(> .is-small, > .wb-drop-host > .is-small) + :is(.wb-drop-host, .b-proc-group):has(> .is-small, > .wb-drop-host > .is-small) { margin-top: calc(-1 * var(--space-1)); }
 .wb-banner { border-left: 3px solid var(--accent); }
 .wb-class { border-left: 3px solid var(--info); }
 .wb-main-body { border-left: 3px solid var(--accent); }
@@ -1940,6 +1945,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .b-drop-end-label { font: 500 var(--text-xs)/1.4 var(--ui-font); color: var(--strong-fg); pointer-events: none; }
 .selected > .block-head,
 .selected > .wb-card-drop-surface > .block-head,
+.chosen > .wb-card-drop-surface > .block-head,
 .b-text.selected { box-shadow: inset 2px 0 0 var(--accent); background: var(--selected); }
 .drop { box-shadow: inset 0 2px 0 var(--accent) !important; }
 .b-edit { width: 100%; font: inherit; background: var(--input-bg); color: var(--input-fg); border: 1px solid var(--accent); border-radius: var(--radius-sm); padding: var(--space-1) var(--space-3); resize: vertical; }
