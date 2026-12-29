@@ -393,6 +393,7 @@ and crash recovery.
 | `2026-12-28` | Tab in front | Pushed out of sight | It stays in sight when a lock, a mark or a pin makes one beside it wider (`REQ-12`). |
 | `2026-12-28` | Ctrl+Cmd+G on a Mac | Opened Go to line | It selects all occurrences: the window takes no key with both held (`REQ-13`). |
 | `2026-12-28` | Table in two halves | Both at one cell | Each half has its own cell after a restart (`REQ-12`). |
+| `2026-12-28` | Lines that lead on | Gone when typed | They stay under what fits and take the words along to the next list or box (`REQ-09`, ADR 0126). |
 
 ---
 

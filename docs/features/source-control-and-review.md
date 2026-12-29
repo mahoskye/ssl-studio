@@ -104,7 +104,7 @@ Feature-owned settings, UI toggles, constants (`KNOB-*`), and technical/safety b
 | `KNOB-04` | `review.layout.md` | `rendered` def | `review.layout.markdown`: `"rendered"`, `"split"`, `"inline"`; invalid falls back. |
 | `KNOB-05` | `review.layout.csv` | `table` def | `review.layout.csv`: `"table"`, `"split"`, `"inline"`; invalid falls back. |
 | `KNOB-06` | Review diff filter | `false` def, `true` | Ephemeral `mdOnlyChanged` / `csvOnlyChanged` checkboxes hide unchanged rows. |
-| `KNOB-07` | Ticket log scope | `active` def, `file` | Switches Ticket commits between `activeTicket` and active file's linked ticket. |
+| `KNOB-07` | Ticket log scope | `active` def, `file` | Switches Ticket commits: ticket at work, the active one, the open file's (ADR 0126). |
 | `KNOB-08` | Caps & timeouts | Module constants | `100` batch; `30s`/`120s`/`300s`; `20 MiB` out; `500` rows; `4M` cells; `300/400ms`. |
 | `CTR-01` | Never-forced Git | ADR 0022 env/argv | No shell, force, rebase or hard reset; `GIT_TERMINAL_PROMPT=0`, `LC_MESSAGES=C`. |
 | `CTR-02` | Arg & ref safety | Strict validators | `--literal-pathspecs`, `--`, `--end-of-options`, branch/range/SHA/stash/path checks. |
@@ -318,6 +318,12 @@ Append-only log of changes from the initial design.
 | `2026-12-28` | Folder while pulling | Pulling, for ever | The step ends with what git said when a folder comes to the project meanwhile (`REQ-21`). |
 | `2026-12-28` | Folder while at work | Git's answer lost | A commit, stash or tag is told of when a folder comes to the project meanwhile (`REQ-21`). |
 | `2026-12-28` | Formula, compared | Marks inside, pieces | A formula is drawn whole and marked whole, also in a list or a callout (`REQ-15`). |
+| `2026-12-28` | Long list of changes | Heads scrolled away | A group's head stays over its rows with its buttons, below its repository's (`REQ-11`, `REQ-19`). |
+| `2026-12-28` | Commit brought over | Did not say from | Where a remote has it, git's line "(cherry picked from commit …)" is written (`REQ-31`, ADR 0126). |
+| `2026-12-28` | Ticket at work | Three found three | One rule: the changed files', the active, the branch's, the one in progress (`REQ-13`, ADR 0126). |
+| `2026-12-28` | Ticket commits | Active or open file | The ticket at work; the active one, where that is another, has a button (`REQ-13`, `KNOB-07`). |
+| `2026-12-28` | Message of a stash | Active ticket | It begins with the ticket of the files that go into it, as for a commit (`REQ-09`, `REQ-13`). |
+| `2026-12-28` | Number of a commit | Found nothing | It leads from the list of branches to that commit, as a tag's name does (`REQ-08`, `REQ-34`). |
 
 ## 6. Verification & Traceability
 
