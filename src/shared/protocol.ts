@@ -787,6 +787,8 @@ export interface BackendApi {
 	 * window closes, and the view puts the text in its document and keeps it.
 	 */
 	typingChanged(held: boolean): Promise<void>;
+	/** The colour of the window's tray, for the next start: the window is there before the page is (ADR 0136). */
+	windowColour(tray: string): Promise<void>;
 	/** Closes the app whatever is unsaved: its text has been kept, or the user has just said what to do with it. */
 	closeWindow(): Promise<void>;
 	/**

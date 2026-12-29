@@ -1985,6 +1985,17 @@ export const breaks: readonly Break[] = [
 	},
 	{
 		task: "write",
+		what: "In a dark theme the window is a white flash as it opens on Windows",
+		spec: "shell-chrome-menus-and-navigation",
+		id: "REQ-13",
+		file: "src/bun/windowsWindow.ts",
+		find: "\tsafely(() => on!.emptyPage(`0xff${colour!.map(hex).join(\"\")}`));\n",
+		replace: "",
+		test: "test/windowsDeveloper.test.ts",
+		name: "the window has the tray's colour before there is a page, and is made whatever becomes of that",
+	},
+	{
+		task: "write",
 		what: "After Alt+Tab on Windows, what is typed goes nowhere until the page is clicked",
 		spec: "shell-chrome-menus-and-navigation",
 		id: "REQ-13",

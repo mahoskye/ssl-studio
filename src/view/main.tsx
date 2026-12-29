@@ -17,6 +17,7 @@ import { syncWorkspaceThreads } from "./agent/store";
 import { flushDebugPersistedState, hydrateActiveDebugSession, syncDebugWorkspace } from "./debug/store";
 import { canonical, keepUnsavedOnLeave, loadProject, loadRecentFilesForWorkspace, loadSettings, log, notify, refreshRecentFolders, relativeInWorkspace, restoreTabs, setState, state, workspaceKey } from "./state";
 import { applyFonts, applyTheme, resolveTheme, shapeEditorMenus } from "./themes/themes";
+import { tellTrayTo } from "../shared/firstLook";
 import { redactSecrets } from "../shared/redact";
 import { errorCard } from "./errorCard";
 import { errors } from "./errors";
@@ -60,6 +61,7 @@ async function start() {
 	await Promise.all([loadGrammar(), loadLanguageConfiguration(), loadSettings(true)]);
 	applyEditorKeys();
 	applyFonts(state.settings);
+	if (inApp) tellTrayTo((tray) => void backend.windowColour(tray).catch(() => undefined));
 	applyTheme(resolveTheme(state.settings.theme, state.themes, undefined, state.settings.themeMaterial));
 	shapeEditorMenus();
 	registerProviders((text) => notify(text));
