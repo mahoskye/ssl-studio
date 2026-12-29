@@ -62,3 +62,17 @@ test("the run button stays where it is when the procedures of a script are liste
 test("a run asked for by the button before the procedures of a script are known is one of its procedure, not of the whole script", isOfTheProcedure((app) => app.click(".debug-run-btn")));
 
 test("a run asked for by the command before the procedures of a script are known is one of its procedure, not of the whole script", isOfTheProcedure((app) => app.command("Debug: Run / Debug current file")));
+
+test("the command runs the first procedure of a script that has nothing outside its procedures, while Run and Debug was never open", inApp(setUp, async (app) => {
+	const ran = async (count: number) => {
+		await app.command("Debug: Run / Debug current file");
+		await app.until("the script was run", () => asked.length === count);
+	};
+	asked.length = 0;
+	await app.open("Depths.ssl");
+	await ran(1);
+	// The next script has a choice of its own, not what the one before it left.
+	await app.open("Weekly.ssl");
+	await ran(2);
+	expect(asked.map(({ scriptName, procedure }) => [scriptName, procedure])).toEqual([["Wells.Depths", "DepthOf"], ["Reports.Weekly", "Weekly"]]);
+}));

@@ -30947,7 +30947,18 @@ export const breaks: readonly Break[] = [
 		replace: "",
 		test: "test/running.debug-start.test.ts",
 		name: "a run asked for by the command before the procedures of a script are known is one of its procedure, not of the whole script",
+	},	{
+		task: "data-source",
+		what: "The command to run the current file runs the whole script while Run and Debug was never open",
+		spec: "debugger-and-datasource-runner",
+		id: "REQ-16",
+		file: "src/view/debug/store.ts",
+		find: 'if (targetKind === "script" && !procedureKnown && (!(await (await import("./procedures")).chooseWithoutPanel(candidate)) || target() !== candidate)) return;',
+		replace: "",
+		test: "test/running.debug-start.test.ts",
+		name: "the command runs the first procedure of a script that has nothing outside its procedures, while Run and Debug was never open",
 	},
+
 	{
 		task: "commit",
 		what: "A commit whose words were put right after a hook refused it is not made while the files are still being read again",
