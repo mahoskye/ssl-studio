@@ -556,8 +556,10 @@ describe("Blocks — a fold stays on its block when lines are added or removed a
 
 	test("BlocksView keeps its folds by that name (source only: the view needs a DOM and Monaco to run)", () => {
 		const src = readSrc("src/view/blocks/BlocksView.tsx");
-		expect(src).toContain("const isCollapsed = (n: Node) => (collapseVersion(), Boolean(n.fold && collapsed().has(n.fold)));");
-		expect(src).toContain("collapsed().has(n.fold) ? collapsed().delete(n.fold) : collapsed().add(n.fold);");
+		expect(src).toContain("const isFolded = (fold: string | undefined) => (collapseVersion(), Boolean(fold && collapsed().has(fold)));");
+		expect(src).toContain("const isCollapsed = (n: Node) => isFolded(n.fold);");
+		expect(src).toContain("collapsed().has(fold) ? collapsed().delete(fold) : collapsed().add(fold);");
+		expect(src).toContain("const toggle = (n: Node) => toggleFold(n.fold);");
 		expect(src).toContain("if (openFolds(collapsedByPath, path, root, model.getLineCount())) setCollapseVersion((v) => v + 1);");
 		// Nothing is kept, or looked up, by the key that holds the line.
 		expect(src).not.toMatch(/collapsed\(\)\.(has|add|delete)\((n|c|banner)\.key\)/);
@@ -590,10 +592,10 @@ describe("Blocks — the lines an edit leaves to be formatted (finding 5b)", () 
 
 	test("BlocksView formats after each of the four edits, a range and never the file, and only with the server running (source only, as above)", () => {
 		const src = readSrc("src/view/blocks/BlocksView.tsx");
-		const format = between(src, "const formatLines = async (start: number, end: number, raw: Span[] = []) => {", "const formatEdited = async (span: Span, raw: Span[] = []) => {");
+		const format = between(src, "const formatLines = async (start: number, end: number, raw: Span[] = []): Promise<", "const formatEdited = async (span: Span, raw: Span[] = []) => {");
 		// Asked of a running server only, and before the request is made; the undo step is closed either way.
-		expect(format.indexOf('if (state.lsp.state !== "running") return;')).toBeGreaterThan(0);
-		expect(format.indexOf('if (state.lsp.state !== "running") return;')).toBeLessThan(format.indexOf("session.formatRanges(model, [[run.start - 1, run.end - 1]], model.getOptions())"));
+		expect(format.indexOf('if (state.lsp.state !== "running") return asWritten;')).toBeGreaterThan(0);
+		expect(format.indexOf('if (state.lsp.state !== "running") return asWritten;')).toBeLessThan(format.indexOf("session.formatRanges(model, [[run.start - 1, run.end - 1]], model.getOptions())"));
 		// Each run of lines is asked on its own, what the server could not read cut out of it, and an answer is applied
 		// only when it changes no line outside its run (pass 4, M1; the functions are run in pass4Regressions.test.ts).
 		expect(format).toContain("for (const run of cutOut({ start: Math.max(1, start), end: Math.min(end, model.getLineCount()) }, raw)) {");

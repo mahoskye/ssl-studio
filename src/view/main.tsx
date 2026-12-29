@@ -8,13 +8,14 @@ import { altForTheMenuBar, keepBrowserKeysOut, noSelectingTheWindow, oneAnswerTo
 import { installKeys, menuBarByAlt } from "./commands";
 import { installContextMenu } from "./contextMenu";
 import { applyEditorKeys, readEditorKeys } from "./editor/editorKeys";
+import { nameFilesBy } from "./editor/fileLabels";
 import { loadLanguageConfiguration, setEditorKeys } from "./editor/monaco";
 import "./editor/opener";
 import { loadGrammar } from "./editor/textmate";
 import { registerProviders, session } from "./lsp/session";
 import { syncWorkspaceThreads } from "./agent/store";
 import { flushDebugPersistedState, hydrateActiveDebugSession, syncDebugWorkspace } from "./debug/store";
-import { canonical, keepUnsavedOnLeave, loadProject, loadRecentFilesForWorkspace, loadSettings, log, notify, refreshRecentFolders, restoreTabs, setState, state, workspaceKey } from "./state";
+import { canonical, keepUnsavedOnLeave, loadProject, loadRecentFilesForWorkspace, loadSettings, log, notify, refreshRecentFolders, relativeInWorkspace, restoreTabs, setState, state, workspaceKey } from "./state";
 import { applyFonts, applyTheme, resolveTheme, shapeEditorMenus } from "./themes/themes";
 import { redactSecrets } from "../shared/redact";
 import { errorCard } from "./errorCard";
@@ -52,6 +53,7 @@ async function start() {
 	// A window that was reloaded starts with no view open that holds typed text, and the backend still has what the
 	// page before it said (state.ts, `tellHolding`): told now, a close is not sent round by the view for nothing.
 	void backend.typingChanged(false).catch(() => undefined);
+	nameFilesBy(relativeInWorkspace);
 	setEditorKeys();
 	// The editor's keys as they come, read before any change of the user's is put on them (ADR 0039).
 	readEditorKeys();

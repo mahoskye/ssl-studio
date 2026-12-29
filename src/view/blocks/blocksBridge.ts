@@ -9,6 +9,10 @@ export type BlocksBridgeHandle = {
 	/** Puts text in at the chosen block. A procedure goes behind the whole of what holds that block. */
 	insertText(text: string, asProcedure?: boolean): boolean;
 	openFilter?: () => boolean;
+	/** Asks for a region and brings the chosen procedures there. */
+	moveToRegion?: () => void;
+	/** Asks for a name and puts a region around what is chosen. */
+	wrapInRegion?: () => void;
 	/** Gives the view the keyboard: at once, or when its structure has been read. */
 	takeKeyboard?: () => void;
 };

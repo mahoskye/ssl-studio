@@ -94,6 +94,7 @@ import {
 	updateCatalogs,
 	updateManifest,
 } from "./projectDocs";
+import { activeBlocksView } from "./blocks/blocksBridge";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, manageTemplates, newNoteFromTemplate } from "./templater";
 import { defaultKeysForPlatform, displayKeyForPlatform, editorKeyLeft, effectiveKeys, isMacPlatform, isModifierKey, keyNamesByLetter, keyNamesForPlatform, keysOf, type KeyPress } from "./keys";
 import { anyMenuOpen, modalOpen, setFocusFallback, setPaletteKeys } from "./modal";
@@ -667,7 +668,8 @@ export const commands: Command[] = [
 	{ id: "copy-code-citation", label: "Copy Markdown code citation", detail: "Copy a [file#L10-L25](path#L10-L25) link for the active file and selection", run: () => void copyCodeCitation(false) },
 	{ id: "copy-code-citation-excerpt", label: "Copy Markdown code citation + excerpt", detail: "Copy a Markdown code citation followed by a fenced excerpt of the selected lines", run: () => void copyCodeCitation(true) },
 	{ id: "find-in-docs", label: "Find references in Docs", detail: "Search for the selected text, word at cursor, or file stem across docs/", run: () => void findReferencesInDocs() },
-	{ id: "wrap-region", label: "Wrap in region…", detail: "The selected lines", run: () => void wrapInRegion() },
+	{ id: "wrap-region", label: "Wrap in region…", detail: "The selected lines, or in Blocks what is chosen", run: () => (activeBlocksView()?.wrapInRegion ?? wrapInRegion)() },
+	{ id: "blocks-move-to-region", label: "Move to region…", detail: "The chosen procedures of the Blocks view, into a region or out of one", names: ["Blocks: Move to region"], run: moveToRegion },
 	{ id: "insert-procedure", label: "Insert procedure", run: () => insertTemplate(TEMPLATES.find((t) => t.id === "procedure")!) },
 	// The project
 	{ id: "setup-project", label: "Set up project", detail: "Settings, README, AGENTS", run: () => void setUpProject() },
@@ -1306,6 +1308,13 @@ async function toggleMenuBar() {
 		restore();
 		queueMicrotask(restore);
 	}
+}
+
+/** Cards go from region to region in the Blocks view, which has the chosen ones. */
+function moveToRegion() {
+	const blocks = activeBlocksView();
+	if (blocks?.moveToRegion) blocks.moveToRegion();
+	else notify("Procedures are moved from region to region in the Blocks view of a script. Open it and choose them there.");
 }
 
 /** Puts the selected lines inside a new comment region (a frame in blocks mode). */

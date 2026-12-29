@@ -17,6 +17,8 @@ export type Node = {
 	keyword?: string;
 	/** A comment the server says is the doc block of the procedure below it. */
 	doc?: boolean;
+	/** One of the comments a file begins with, when it is known to be the first of the first procedure's own, and not of the file's header (`settleHeader`). */
+	head?: boolean;
 	/** The head of a class file: `:CLASS`, with the `:INHERIT` and field `:DECLARE` lines under it. */
 	classHead?: boolean;
 	/** A container's closing line (`:ENDPROC;`, `:ENDIF;`, `/* endregion;`, etc.), kept in place. */
@@ -113,6 +115,11 @@ export function dropLine(parent: Node, node: Node): number {
 	return cardOf(parent, node).start;
 }
 
+/** The cards in a node, each with all its parts. Blank lines and a container's closing line are none. */
+const cardsIn = (parent: Node): Node[][] => procedureGroups(parent.children).filter((g) => g.length > 1 || (g[0]!.kind !== "blank" && !g[0]!.closer));
+/** From the first line of some nodes in a row to the last. */
+const spanOver = (nodes: readonly Node[]): Span => ({ start: nodes[0]!.start, end: nodes.at(-1)!.end });
+
 /**
  * A move of a node's card past the card next to it: the two runs of lines to swap (`a` above `b`), and the line
  * the node's own first line is on once they are swapped. The neighbour is the next card, not the next node: a
@@ -120,12 +127,11 @@ export function dropLine(parent: Node, node: Node): number {
  * over and stay where they are, as `neighbour` has it. Undefined when there is nothing that way to move past.
  */
 export function cardMove(parent: Node, node: Node, direction: -1 | 1): { a: Span; b: Span; line: number } | undefined {
-	const movable = procedureGroups(parent.children).filter((g) => g.length > 1 || (g[0]!.kind !== "blank" && !g[0]!.closer));
+	const movable = cardsIn(parent);
 	const index = movable.findIndex((g) => g.includes(node));
 	const other = index < 0 ? undefined : movable[index + direction];
 	if (!other) return undefined;
-	const span = (g: Node[]): Span => ({ start: g[0]!.start, end: g.at(-1)!.end });
-	const [own, there] = [span(movable[index]!), span(other)];
+	const [own, there] = [spanOver(movable[index]!), spanOver(other)];
 	// Moved up, the card starts where the other did; moved down, it ends where the other did.
 	const start = direction < 0 ? there.start : there.end - (own.end - own.start);
 	const line = start + (node.start - own.start);
@@ -228,6 +234,30 @@ export function spanAfterSwap(span: Span, a: Span, b: Span): Span {
 	const inside = (outer: Span) => span.start >= outer.start && span.end <= outer.end;
 	const by = inside(b) ? a.start - b.start : inside(a) ? b.end - a.end : span.start > a.end && span.end < b.start ? b.end - b.start - (a.end - a.start) : 0;
 	return { start: span.start + by, end: span.end + by };
+}
+
+/**
+ * The line that a line has become once a formatter's edits are made. An edit above it moves it by as many lines as that
+ * is longer. In one that takes it in, it begins with the same character as before: a formatter moves the blanks between
+ * them. The edits do not overlap, and are given for the text as `lines` has it.
+ */
+export function lineAfter(line: number, lines: readonly string[], edits: readonly RangeEdit[]): number {
+	const breaks = (text: string) => text.split("\n").length - 1;
+	const solid = (text: string) => text.replace(/\s+/g, "").length;
+	let now = line;
+	for (const { range, text } of edits) {
+		const put = (text ?? "").replace(/\r\n?/g, "\n");
+		if (range.startLineNumber > line || (range.startLineNumber === line && range.startColumn > 1)) continue;
+		if (range.endLineNumber < line || (range.endLineNumber === line && range.endColumn === 1)) {
+			now += breaks(put) - (range.endLineNumber - range.startLineNumber);
+			continue;
+		}
+		const above = [(lines[range.startLineNumber - 1] ?? "").slice(range.startColumn - 1), ...lines.slice(range.startLineNumber, line - 1)];
+		let left = range.startLineNumber === line ? 0 : solid(above.join(""));
+		const at = [...put].findIndex((char) => char.trim() !== "" && left-- === 0);
+		now += range.startLineNumber + breaks(at < 0 ? put : [...put].slice(0, at).join("")) - line;
+	}
+	return now;
 }
 
 /**
@@ -449,8 +479,11 @@ function viewKind(kind: string, hasChildren: boolean): NodeKind {
 
 const lastLine = (r: { start: Position; end: Position }) => (r.end.character === 0 && r.end.line > r.start.line ? r.end.line - 1 : r.end.line);
 
-/** The blocks tree from a syntax tree; gaps the tree leaves are filled, so coverage still holds. */
-export function treeFromSyntax(lines: string[], nodes: SyntaxNodeIn[], paramsOf?: (procedure: string) => string[] | undefined): Node {
+/**
+ * The blocks tree from a syntax tree; gaps the tree leaves are filled, so coverage still holds. `heads` is what is
+ * remembered of this file's cards from one reading to the next (`settleHeader`).
+ */
+export function treeFromSyntax(lines: string[], nodes: SyntaxNodeIn[], paramsOf?: (procedure: string) => string[] | undefined, heads?: CardHeads): Node {
 	const count = lines.length;
 	const root: Node = { kind: "file", start: 1, end: count, children: [], key: "file" };
 	const statementRanges = new WeakMap<Node, RangeIn>();
@@ -495,8 +528,43 @@ export function treeFromSyntax(lines: string[], nodes: SyntaxNodeIn[], paramsOf?
 	for (const n of nodes) convert(n, root);
 	groupClassHead(root, statementRanges);
 	fill(root, lines, closers);
+	settleHeader(root, lines, heads);
 	nameFolds(root);
 	return root;
+}
+
+/** The procedures of a script that were seen with comments on them, by how such a card begins, and how many lines under the first one the doc block does. */
+export type CardHeads = Map<string, number>;
+
+/**
+ * Whose the comments are that a file begins with. With an empty line under them they are its header, all of them: the
+ * server says so of one, and calls the last of several the doc block of the first procedure. Without one the text does
+ * not say it, and the upper ones are taken for the header (`procedureGroups`). But a procedure that was seen with its
+ * comments elsewhere in the script has them here too, when it was moved up or what stood above it is gone. Without that a
+ * step up to the first line and a step down again left its first comment behind, on its neighbour.
+ */
+function settleHeader(root: Node, lines: string[], heads: CardHeads = new Map()) {
+	const headOf = (card: Node[]) => {
+		const [top, procedure] = [card[0]!, card.at(-1)!];
+		return [procedure.name, procedure.start - top.start, ...lines.slice(top.start - 1, top.end).map((line) => line.trim())].join("\n");
+	};
+	const first = root.children.slice(0, root.children.findIndex((n) => n.kind !== "comment" && n.kind !== "blank") + 1);
+	const own = first.at(-1)?.kind === "procedure" ? first.findIndex((n, i) => n.kind === "comment" && heads.has(headOf(first.slice(i)))) : -1;
+	if (own >= 0) {
+		const doc = first[own]!.start + heads.get(headOf(first.slice(own)))!;
+		first[own]!.head = true;
+		for (const n of first) if (n.start === doc) n.doc = true;
+	} else {
+		const under = first.findIndex((n) => n.kind !== "comment");
+		if (under > 1 && first[under]!.kind === "blank") first[under - 1]!.doc = false;
+	}
+	const walk = (parent: Node) => {
+		for (const card of procedureGroups(parent.children)) {
+			if (card[0]!.kind === "region") walk(card[0]!);
+			else if (card.length > 1) heads.set(headOf(card), card.find((n) => n.doc)!.start - card[0]!.start);
+		}
+	};
+	walk(root);
 }
 
 /** What may sit under `:CLASS` in a class's head. */
@@ -530,19 +598,33 @@ function groupClassHead(root: Node, ranges: WeakMap<Node, RangeIn>) {
 /**
  * What a view draws as one card: a procedure with the doc block the server
  * says is its own, and whatever sits between the two (a visibility
- * annotation, blank lines). Every other node is a group of one. The tree is
- * not changed: each line still belongs to the node it did.
+ * annotation, blank lines). Comments that stand on the doc block without an
+ * empty line between belong to it: the server names only the last of them.
+ * Such a stack that begins in the first line is the file's header, and the
+ * procedure has its doc block alone, unless it is known to be the procedure's
+ * (`settleHeader`). Every other node is a group of one. The tree is not changed:
+ * each line still belongs to the node it did.
  */
 export function procedureGroups(children: Node[]): Node[][] {
 	const groups: Node[][] = [];
 	for (let i = 0; i < children.length; i++) {
 		const child = children[i]!;
+		if (child.head) {
+			const at = children.findIndex((n) => n.kind === "procedure");
+			groups.push(children.slice(i, at + 1));
+			i = at;
+			continue;
+		}
 		if (child.kind === "comment" && child.doc) {
 			let j = i + 1;
 			// Between a doc block and its procedure: blank lines, and comments of one line (the annotation).
 			while (j < children.length && (children[j]!.kind === "blank" || (children[j]!.kind === "comment" && !children[j]!.doc && children[j]!.start === children[j]!.end))) j++;
 			if (children[j]?.kind === "procedure") {
-				groups.push(children.slice(i, j + 1));
+				let top = i;
+				while (top > 0 && children[top - 1]!.kind === "comment" && children[top - 1]!.end === children[top]!.start - 1) top--;
+				if (children[top]!.start === 1) top = i;
+				groups.splice(groups.length - (i - top));
+				groups.push(children.slice(top, j + 1));
 				i = j;
 				continue;
 			}
@@ -550,6 +632,16 @@ export function procedureGroups(children: Node[]): Node[][] {
 		groups.push([child]);
 	}
 	return groups;
+}
+
+/** The last line of the file's header: of the comments the file begins with, one on the other, that are no procedure's own. 0 without one. */
+function headerEnd(root: Node): number {
+	let end = 0;
+	for (const [node, ...more] of procedureGroups(root.children)) {
+		if (more.length || node!.kind !== "comment" || node!.start !== end + 1) break;
+		end = node!.end;
+	}
+	return end;
 }
 
 /** What a node is in, and the procedure whose card it is drawn on when it is not that procedure itself. */
@@ -1045,11 +1137,139 @@ export function relocateCard(lines: string[], card: Span, targetLine: number): R
 	};
 }
 
+/** The line that closes a region, as a card can be put above it. One that shares its line with code has none. */
+const closerOf = (region: Node): Node | undefined => region.children.findLast((c) => c.closer);
+
+/**
+ * A step of cards that stand one behind the other: past the card beside them, or over the edge of a region, into an open
+ * one that is next to them and out of the one they are in. A region is entered at the side they come from. Folded, it is
+ * one card like another, and it is passed. Regions themselves do not go into each other (`canRelocateSpan`).
+ *
+ * Past a card the two change places. So do a statement or a comment and the line that opens or closes the region; a
+ * procedure has an empty line on either side there, as where it is dropped (`relocateCard`).
+ *
+ * What a file has to begin with stays above the procedures and the regions: its header, and the head of a class, which
+ * has nothing but comments above it.
+ *
+ * "apart" when the cards do not stand one behind the other, and null when there is nothing that way.
+ */
+export function stepCards(lines: string[], places: ReadonlyMap<Node, NodePlace>, cards: readonly Node[], direction: -1 | 1, isFolded: (region: Node) => boolean): RelocatedCard | "apart" | null {
+	const parent = cards.length ? places.get(cards[0]!)?.parent : undefined;
+	if (!parent) return null;
+	const all = cardsIn(parent);
+	const at = cards.map((card) => all.findIndex((group) => group.includes(card)));
+	const [first, last] = [Math.min(...at), Math.max(...at)];
+	if (first < 0 || last - first + 1 > new Set(at).size) return cards.length > 1 ? "apart" : null;
+	const own = spanOver(all.slice(first, last + 1).flat());
+	const next = all[direction < 0 ? first - 1 : last + 1];
+	const [upper, lower] = direction < 0 ? [next ?? [], all.slice(first, last + 1).flat()] : [all.slice(first, last + 1).flat(), next ?? []];
+	const header = parent.kind === "file" ? headerEnd(parent) : 0;
+	if (upper.some((n) => n.classHead) && lower.some((n) => n.kind !== "comment")) return null;
+	if (upper.some((n) => n.end <= header) && lower.some((n) => n.kind === "procedure" || n.kind === "region" || n.classHead)) return null;
+	const past = (other: Span): RelocatedCard => {
+		const [a, b] = direction < 0 ? [other, own] : [own, other];
+		const swapped = swapLines(lines, a, b);
+		// A procedure that comes to stand on the header takes it for its own comment: an empty line keeps them apart.
+		const apart = header > 0 && a.start === header + 1 && lower.some((n) => n.kind === "procedure") ? 1 : 0;
+		const mapSpan = (span: Span) => {
+			const there = spanAfterSwap(span, a, b);
+			return { start: there.start + apart, end: there.end + apart };
+		};
+		return { ...swapped, lines: apart ? ["", ...swapped.lines] : swapped.lines, newStart: mapSpan(own).start, mapSpan };
+	};
+	const goesIn = cards.every((card) => card.kind !== "region" && !card.classHead);
+	const into = goesIn && next?.length === 1 && next[0]!.kind === "region" && !isFolded(next[0]!) ? next[0]! : undefined;
+	const outOf = goesIn && !next && parent.kind === "region" ? parent : undefined;
+	const region = into ?? outOf;
+	const closer = region && closerOf(region);
+	if (!region || !closer) return next ? past(spanOver(next)) : null;
+	const overTop = into ? direction > 0 : direction < 0;
+	if (!cards.some((card) => places.get(card)!.group.some((n) => n.kind === "procedure"))) return past(overTop ? { start: region.start, end: region.start } : closer);
+	const target = outOf ? (overTop ? region.start : region.end + 1) : overTop ? spanOver(cardsIn(region)[0] ?? [closer]).start : closer.start;
+	return relocateCard(lines, own, target);
+}
+
+/** Lines as they are after a move of several cards, and where a run of them has gone. */
+export type MovedCards = { lines: string[]; at: (span: Span) => Span };
+
+/** Puts cards one behind the other before a line, in the order given. One that stands there already stays as it is. */
+export function gatherCards(lines: string[], cards: readonly Span[], target: number): MovedCards {
+	const steps: ((span: Span) => Span)[] = [];
+	const at = (span: Span) => steps.reduce((now, step) => step(now), span);
+	let [now, before] = [lines, target];
+	for (const card of cards) {
+		const own = at(card);
+		const moved = relocateCard(now, own, before);
+		if (!moved) {
+			before = Math.max(before, own.end + 1);
+			continue;
+		}
+		now = [...now.slice(0, moved.start - 1), ...moved.lines, ...now.slice(moved.end)];
+		const behind = moved.start + moved.lines.length;
+		const more = behind - (moved.end + 1);
+		const step = (span: Span): Span => (span.start > moved.end ? { start: span.start + more, end: span.end + more } : span.end < moved.start ? span : moved.mapSpan(span));
+		before = own.start < before ? behind : step({ start: before, end: before }).start;
+		steps.push(step);
+	}
+	return { lines: now, at };
+}
+
+/** The regions that a card can stand in, in the order of the text, and what each is in. One within the code of a procedure is none of them. */
+export function regionsOf(root: Node): { region: Node; within: Node[] }[] {
+	const walk = (parent: Node, within: Node[]): { region: Node; within: Node[] }[] =>
+		parent.children.flatMap((n) => (n.kind === "region" ? [...(closerOf(n) ? [{ region: n, within }] : []), ...walk(n, [...within, n])] : []));
+	return walk(root, []);
+}
+
+/**
+ * Brings cards into a region, as its last ones and in the order of the text, or with null out of every region: each then
+ * stands behind the outermost one it was in. Null when all of them are there already.
+ */
+export function cardsToRegion(lines: string[], places: ReadonlyMap<Node, NodePlace>, cards: readonly Node[], region: Node | null): MovedCards | null {
+	const outermost = (card: Node) => {
+		let top: Node | undefined;
+		for (let up = places.get(card)?.parent; up && up.kind !== "file"; up = places.get(up)?.parent) top = up;
+		return top;
+	};
+	/** Where they go, by the region they go into or come out of. */
+	const going = new Map<Node, Span[]>();
+	for (const card of [...cards].sort((a, b) => a.start - b.start)) {
+		const place = places.get(card);
+		const by = region ?? outermost(card);
+		if (!place || !by || place.parent === region) continue;
+		going.set(by, [...(going.get(by) ?? []), spanOver(place.group)]);
+	}
+	if (!going.size) return null;
+	let moved: MovedCards = { lines, at: (span) => span };
+	for (const [by, spans] of going) {
+		const target = region ? closerOf(region)?.start : by.end + 1;
+		if (!target) return null;
+		const before = moved;
+		const gathered = gatherCards(before.lines, spans.map(before.at), before.at({ start: target, end: target }).start);
+		moved = { lines: gathered.lines, at: (span) => gathered.at(before.at(span)) };
+	}
+	return moved;
+}
+
+/** The one run of lines in which a text has changed, and what stands there now. Never none: an empty run is no place for an edit of whole lines. */
+export function changedLines(before: readonly string[], left: readonly string[]): { start: number; end: number; lines: string[] } | null {
+	// A text that nothing is left of still has its one empty line.
+	const after = left.length ? left : [""];
+	const most = Math.min(before.length, after.length);
+	let top = 0;
+	while (top < most && before[top] === after[top]) top++;
+	if (top === before.length && top === after.length) return null;
+	let below = 0;
+	while (below < most - top && before[before.length - 1 - below] === after[after.length - 1 - below]) below++;
+	if (top + below === before.length || top + below === after.length) top > 0 ? top-- : below--;
+	return { start: top + 1, end: before.length - below, lines: after.slice(top, after.length - below) };
+}
+
 /**
  * Reports whether a dragged `procedure` or `region` card can legally land at `targetLine`
  * (1-based line before which it will be inserted, or `lineCount + 1` for EOF):
  * - Never a no-op drop inside or immediately adjacent to itself (`card.start..card.end + 1`).
- * - Never inside a procedure body or class header.
+ * - Never inside a procedure body or class header, and never above the file's header or the head of its class.
  * - For a dragged `region`, never inside another region (prevents accidental nesting) —
  *   dropping at `otherRegion.start` (above it) or after `otherRegion.end` IS allowed.
  */
@@ -1075,8 +1295,8 @@ export function canRelocateSpan(
 		if (!hasContentBetween) return false;
 	}
 	if (!root) return true;
-	const first = root.children[0];
-	if (first && first.kind === "comment" && first.start === 1 && targetLine === 1) return false;
+	const head = root.children.find((n) => n.classHead);
+	if (targetLine <= headerEnd(root) || (head && targetLine <= head.start && card.start > head.start)) return false;
 	const blockedInside = (n: Node): boolean => {
 		for (const c of n.children) {
 			if (targetLine > c.start && targetLine <= c.end) {
@@ -1590,6 +1810,9 @@ export type BlockKeyAction =
  * Resolves the keyboard action for a selected visible node in Blocks View (N2, Q4).
  * Never returns `edit-node` or `edit-cond` when the node's inline editor is unmounted
  * (closed ProcedureCard, closed ClassCard declaration, closed EntryCard body, or Includes bar).
+ *
+ * A card has three sizes: its one line (`isCollapsed`), what there is to say of it, and that with its code. Right goes
+ * through them to the larger, Left back to the smaller, and Enter shows the code or hides it.
  */
 export function resolveBlockKeyAction(
 	node: Node,
@@ -1603,16 +1826,20 @@ export function resolveBlockKeyAction(
 		hasHeaderCond: boolean;
 	},
 ): BlockKeyAction {
+	/** Left and Right on a card whose code is shown or not. */
+	const resized = (open: boolean, code: BlockKeyAction): BlockKeyAction => {
+		if (key === "ArrowLeft") return open ? code : ctx.isCollapsed ? { type: "none" } : { type: "toggle-fold" };
+		return open ? { type: "none" } : ctx.isCollapsed ? { type: "toggle-fold" } : code;
+	};
+	const sideways = key === "ArrowLeft" || key === "ArrowRight";
 	if (node.kind === "procedure") {
-		if (key === "ArrowLeft") return ctx.isProcOpen ? { type: "toggle-proc" } : { type: "none" };
-		if (key === "ArrowRight") return !ctx.isProcOpen ? { type: "toggle-proc" } : { type: "none" };
+		if (sideways) return resized(ctx.isProcOpen, { type: "toggle-proc" });
 		if (key === "Enter" || key === " " || key === "F2") return { type: "toggle-proc" };
 		if (key === "Delete") return { type: "delete" };
 		return { type: "none" };
 	}
 	if (node.kind === "block" && node.classHead) {
-		if (key === "ArrowLeft") return ctx.isClassOpen ? { type: "toggle-class" } : { type: "none" };
-		if (key === "ArrowRight") return !ctx.isClassOpen ? { type: "toggle-class" } : { type: "none" };
+		if (sideways) return resized(ctx.isClassOpen, { type: "toggle-class" });
 		if (key === " ") return { type: "toggle-class" };
 		if (key === "Enter" || key === "F2") {
 			if (!ctx.isClassOpen) return { type: "toggle-class" };
@@ -1628,7 +1855,8 @@ export function resolveBlockKeyAction(
 			return { type: "none" };
 		}
 		if (ctx.entry.kind === "main" && !ctx.entry.open) {
-			if (key === "ArrowRight" || key === "Enter" || key === " " || key === "F2") return { type: "toggle-entry" };
+			if (sideways) return resized(false, { type: "toggle-entry" });
+			if (key === "Enter" || key === " " || key === "F2") return { type: "toggle-entry" };
 			if (key === "Delete") return { type: "delete" };
 			return { type: "none" };
 		}
