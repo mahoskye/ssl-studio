@@ -101,8 +101,11 @@ wrong is what a set of checks is worth.
   the application had and did not pass on.
 - **Rank** by how often a developer meets it, times how much it costs. Defects are ranked
   as in [README.md](README.md#how-harm-is-ranked).
-- **At most ten changes** to a round, then the trial before and after them, and the same
-  project by the same kind of developer again. One day against one is a direction, not a
+- **At most ten changes** to a round, picked by its clock, in two hours
+  ([ADR 0129](../adr/0129-a-round-has-two-hours-and-the-tool-holds-it-to-them.md)). They are read
+  once. What a change brings in and one try does not mend is taken back out.
+- **What a change is worth** says the trial before and after it, and the same project by the
+  same kind of developer again. One day against one is a direction, not a
   measure.
 - **Nothing is made to fit a project.** The checks, the papers and the names in them never
   go into a prompt of the application.

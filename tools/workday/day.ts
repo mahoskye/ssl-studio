@@ -2,7 +2,7 @@
 // projects here, and a record of what happened that does not depend on what the developer remembers of it.
 //
 //   bun tools/workday/day.ts app <folder>                          a copy of the app as it is now, for every day of a round
-//   bun tools/workday/day.ts start <project> <folder> --app <copy> [--by name] [--knows newcomer|regular|old-hand]
+//   bun tools/workday/day.ts start <project> <folder> --app <copy> [--by name] [--knows newcomer|regular|old-hand] [--minutes 45]
 //   <folder>/brief.md                                              what the developer is told, and <folder>/day what they use
 //   bun tools/workday/day.ts report <folder> [...]                 what the record says
 //   bun tools/workday/day.ts compare <folder> <folder> ...         days beside each other
@@ -84,16 +84,30 @@ function copyApp(to: string) {
 export const KNOWS = { newcomer: "Newcomer", regular: "Regular", "old-hand": "Old hand" } as const;
 export type Knows = keyof typeof KNOWS;
 
+/** How long somebody works in the app. The first days had no end, took one to three hours, and found the most in the first (ADR 0129). */
+export const DAY_MINUTES = 45;
+/** What can still be done when the time is up: write down what happened, and close. */
+const AFTER_HOURS = new Set(["note", "stop", "help"]);
+/**
+ * Whether there is time left for what is asked. Raises when there is none, and gives what is said beside the answer in the
+ * last ten minutes.
+ */
+export function clock(what: string | undefined, workedMs: number, minutes: number): string {
+	const left = Math.ceil(minutes - workedMs / 60_000);
+	if (left <= 0 && !AFTER_HOURS.has(what ?? "help")) throw new Error(`The ${minutes} minutes of this day are over. Write what is missing into the ledger (note) and give your report. What is not done is told as not done.`);
+	return left > 0 && left <= 10 ? `${left} minute${left === 1 ? "" : "s"} left: commit what works, then leave the note of where things stand.` : "";
+}
+
 /** What the developer of a day is told: the skill's text, with this day's folder and what this one knows of the app. */
-export function brief(folder: string, knows: Knows): string {
+export function brief(folder: string, knows: Knows, minutes = DAY_MINUTES): string {
 	const text = readFileSync(join(REPO, ".agents/skills/ssl-studio-workday/references/developer.md"), "utf8");
 	const [told, levels] = text.slice(text.indexOf("\n---\n") + 5).split("\n## What you know\n") as [string, string];
 	const level = levels.split(/\n(?=\*\*)/).find((part) => part.trimStart().startsWith(`**${KNOWS[knows]}.**`))!;
 	const secret = /<(Do not look[^>]*)>/;
-	return `${(knows === "old-hand" ? told.replace(secret, "Of SSL Studio's own files read the four documents named below and nothing else.") : told.replace(secret, "$1")).replaceAll("<folder>", folder).replaceAll("<250>", "250").replaceAll("<75>", "75").trim()}\n\n## What you know\n\n${level.trim().replaceAll("<repository>", REPO)}\n`;
+	return `${(knows === "old-hand" ? told.replace(secret, "Of SSL Studio's own files read the four documents named below and nothing else.") : told.replace(secret, "$1")).replaceAll("<folder>", folder).replaceAll("<250>", "250").replaceAll("<45>", String(minutes)).trim()}\n\n## What you know\n\n${level.trim().replaceAll("<repository>", REPO)}\n`;
 }
 
-type Start = { knows: Knows; project: string; folder: string; app: string; by: string; model: string; reasoning?: string; size: { width: number; height: number } };
+type Start = { knows: Knows; project: string; folder: string; app: string; by: string; model: string; reasoning?: string; minutes: number; size: { width: number; height: number } };
 
 async function start(s: Start) {
 	const info = projectInfo(s.project);
@@ -115,7 +129,7 @@ async function start(s: Start) {
 	script(join(s.folder, "bin/lims"), `export LIMS_CODE=${q(codeOf(s.folder, s.project))} LIMS_SETUP=${q(setup.join(delimiter))} LIMS_DB=${q(join(s.folder, "log/lims.db"))} LIMS_CLOCK=${q(info.clock)}\nexec ${q(process.execPath)} ${q(join(HERE, "lims.ts"))} "$@"`);
 	script(join(s.folder, "day"), `exec ${q(process.execPath)} ${q(join(HERE, "day.ts"))} do ${q(s.folder)} "$@"`);
 	writeFileSync(join(s.folder, "log/day.json"), JSON.stringify({ ...s, desk, version: existsSync(join(s.app, "VERSION")) ? readFileSync(join(s.app, "VERSION"), "utf8").trim() : "", begun: new Date().toISOString() }, null, 1));
-	writeFileSync(join(s.folder, "brief.md"), brief(s.folder, s.knows));
+	writeFileSync(join(s.folder, "brief.md"), brief(s.folder, s.knows, s.minutes));
 	const out = Bun.file(join(s.folder, "log/host.log"));
 	const host = Bun.spawn([process.execPath, join(HERE, "day.ts"), "host", s.folder], { stdin: "ignore", stdout: out, stderr: out, detached: true } as any);
 	host.unref();
@@ -468,7 +482,10 @@ async function host(folder: string) {
 		async fetch(req) {
 			const args = (await req.json()) as string[];
 			// Only the end of the day does not wait its turn: a wait for the agent can take minutes.
-			const mine = (args[0] === "stop" ? Promise.resolve() : turn).then(() => act(args)).then(
+			const mine = (args[0] === "stop" ? Promise.resolve() : turn).then(async () => {
+				const hurry = clock(args[0], Date.now() - began, day.minutes);
+				return [await act(args), hurry].filter(Boolean).join("\n");
+			}).then(
 				(text) => new Response(text),
 				(e) => {
 					log("miss", { asked: args.join(" ").slice(0, 200), text: String(e.message).slice(0, 400) });
@@ -501,11 +518,13 @@ if (import.meta.main) {
 			const app = resolve(option("app"));
 			const by = option("by", "somebody");
 			const reasoning = option("reasoning");
+			const minutes = Number(option("minutes", String(DAY_MINUTES)));
+			if (!(minutes > 0)) throw new Error("--minutes is how long the day lasts, such as 45.");
 			const knows = option("knows", "newcomer") as Knows;
 			if (!(knows in KNOWS)) throw new Error(`--knows is one of ${Object.keys(KNOWS).join(", ")}.`);
 			if (!existsSync(join(app, "dist/index.html"))) throw new Error(`There is no app in ${app}. Make one: day.ts app <folder>`);
 			if (!projects().includes(rest[0]!)) throw new Error(`There is no project "${rest[0]}". There are: ${projects().join(", ")}.`);
-			await start({ knows, project: rest[0]!, folder: resolve(rest[1]!), app, by, model, ...(reasoning ? { reasoning } : {}), size: { width: width!, height: height! } });
+			await start({ knows, project: rest[0]!, folder: resolve(rest[1]!), app, by, model, minutes, ...(reasoning ? { reasoning } : {}), size: { width: width!, height: height! } });
 		} else if (what === "host") await host(rest[0]!);
 		else if (what === "do") {
 			const file = join(rest[0]!, "log/port");

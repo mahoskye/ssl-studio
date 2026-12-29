@@ -9,7 +9,9 @@ description: Verification commands, source-invariant test contracts, ADR and doc
 
 SSL Studio targets a **single Bun runtime**: the pinned **Bun 1.4.4** toolchain used by CI and shipped by Electrobun (`~/.hutch/toolchains/bun/1.4.4/linux-x64/bun` on Linux when PATH `bun` is older). Do not run dual-runtime test loops against older Bun versions (e.g. 1.3.3).
 
-Run all three checks before declaring any code change complete:
+While working, `bun scripts/check.ts` is the check: the types, the tests that have to do with the changed files, and the breaks that are new. It takes one to three minutes where the whole takes ten, runs the twelve files of the running app that hold the most, and says how many it leaves to GitHub. GitHub runs everything for the pull request, on three systems, so do not run it here as well for each mend (ADR 0129).
+
+Before a change is merged without GitHub's run, all three:
 
 ```bash
 node node_modules/typescript/bin/tsc --noEmit -p .

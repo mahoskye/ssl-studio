@@ -6,14 +6,16 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseCsv } from "../src/shared/csv";
+import { APPS, runHere, takenIn, testsFor } from "../scripts/check";
 import { ticketsFromTable } from "../src/shared/ticketImport";
 import { keyFor, parseCombo } from "../tools/workday/browser";
-import { brief, KNOWS, projectInfo, projects, type Knows } from "../tools/workday/day";
+import { brief, clock, KNOWS, projectInfo, projects, type Knows } from "../tools/workday/day";
 import { outside, usesIn } from "../tools/workday/honest";
 import { differs, type Check, type Fault } from "../tools/workday/judge";
 import { isSql, scriptsIn } from "../tools/workday/lims";
 import { connectionFor, opencodeConfig, readStream, startRelay, type ModelTurn } from "../tools/workday/relay";
 import { numbers } from "../tools/workday/report";
+import { begin, due, found, later, MOST, next, say, STAGES } from "../tools/workday/round";
 
 const root = join(import.meta.dir, "..");
 const kit = (project: string, ...path: string[]) => join(root, "tools/workday/projects", project, ...path);
@@ -80,6 +82,98 @@ describe("the developer's brief", () => {
 			expect(text.match(/<(?:folder|repository|\d+|Do not[^>]*)>/g)).toBeNull();
 			expect(text.includes("Do not look for the source code")).toBe(knows !== "old-hand");
 		}
+	});
+});
+
+describe("the time a day has", () => {
+	const min = 60_000;
+	test("the brief says as many minutes as the day has", () => expect(brief("/scratch/day-1", "regular", 30)).toContain("and 30 minutes."));
+	test("near the end each answer says what is left, and after it only the ledger is open", () => {
+		expect(clock("click", 34.9 * min, 45)).toBe("");
+		expect(clock("click", 35 * min, 45)).toStartWith("10 minutes left: ");
+		expect(clock("click", 44.5 * min, 45)).toStartWith("1 minute left: ");
+		expect(() => clock("click", 45 * min, 45)).toThrow("The 45 minutes of this day are over.");
+		expect(() => clock("work", 90 * min, 45)).toThrow("are over");
+		expect([clock("note", 45 * min, 45), clock("stop", 45 * min, 45)]).toEqual(["", ""]);
+	});
+});
+
+describe("a round", () => {
+	const min = 60_000;
+	test("takes two hours, and has each stage once", () => {
+		expect(STAGES.reduce((sum, each) => sum + each.minutes, 0)).toBe(120);
+		const round = begin(0);
+		for (const _ of STAGES) next(round, 0);
+		expect(round.stages.map((each) => each.name)).toEqual(["app", "mend", "read", "settle", "ship"]);
+		expect(() => next(round, 0)).toThrow("This round is over");
+		expect(() => found(round, 1, "one more")).toThrow("belongs to the next one");
+	});
+
+	test("mends the ten worst of the days, and puts the others off", () => {
+		const round = begin(0);
+		for (let i = 1; i <= 9; i++) found(round, 3, `a detour ${i}`);
+		found(round, 2, "a task blocked");
+		found(round, 1, "work lost");
+		next(round, 0);
+		found(round, 1, "seen while mending");
+		expect(due(round).map((each) => each.n)).toEqual([11, 10, 1, 2, 3, 4, 5, 6, 7, 8]);
+		expect(due(round).length).toBe(MOST);
+		expect(later(round).map((each) => each.text)).toEqual(["a detour 9", "seen while mending"]);
+	});
+
+	test("does not go out with what its own change brought in, and is not held up by what is older", () => {
+		const round = begin(0);
+		next(round, 0);
+		next(round, 0);
+		found(round, 1, "an old fault");
+		const own = found(round, 2, "brought in", true);
+		found(round, 3, "a small one", true);
+		next(round, 0);
+		expect(due(round)).toEqual([own]);
+		expect(() => next(round, 0)).toThrow("what it brought in: 2.");
+		own.gone = true;
+		expect(next(round, 0).stages.at(-1)!.name).toBe("ship");
+		expect(later(round).map((each) => each.n)).toEqual([1, 3]);
+	});
+
+	test("says how long each stage took, and when to stop", () => {
+		const round = begin(0);
+		expect(say(round, 45 * min)).toContain("app: Up to three developers");
+		expect(say(round, 50 * min)).toContain("app is 5 min over its time. Leave what is not done, and go on: next.");
+		next(round, 50 * min);
+		expect(say(round, 60 * min)).toContain("app      50 of 45 min  over\nmend     10 of 35 min\nround    60 of 120 min");
+	});
+});
+
+describe("what is checked of a change", () => {
+	const tests = [
+		{ path: "test/a.test.ts", text: "", takesIn: new Set(["src/view/keys.ts"]) },
+		{ path: "test/b.test.ts", text: 'read("src/view/panels/Debug.tsx")', takesIn: new Set<string>() },
+		{ path: "test/running.c.test.ts", text: "", takesIn: new Set(["test/runningApp.ts"]) },
+		{ path: "test/d.test.ts", text: 'new Bun.Glob("**/*.{md,markdown}")', takesIn: new Set<string>() },
+	];
+	const of = (...changed: string[]) => testsFor(changed, tests, [{ file: "src/bun/git.ts", test: "test/running.c.test.ts" }]);
+	test("are the tests that take the file in, name it, hold a break of it, or are changed themselves", () => {
+		expect(of("src/view/keys.ts")).toEqual(["test/a.test.ts"]);
+		expect(of("src/view/panels/Debug.tsx")).toEqual(["test/b.test.ts"]);
+		expect(of("src/bun/git.ts", "test/a.test.ts")).toEqual(["test/a.test.ts", "test/running.c.test.ts"]);
+		expect(of("test/runningApp.ts")).toEqual(["test/running.c.test.ts"]);
+		expect(of("docs/qa/WORKDAY.md")).toEqual(["test/d.test.ts"]);
+		expect(of("src/view/unheard.ts")).toEqual([]);
+	});
+	test("the running app's tests are the changed ones first, then those that hold the most, and the walks are left", () => {
+		const apps = Array.from({ length: APPS + 2 }, (_, i) => `test/running.${String(i).padStart(2, "0")}.test.ts`);
+		const held = apps.flatMap((test, i) => Array.from({ length: i + 1 }, () => ({ file: "src/a.ts", test })));
+		const mine = ["test/a.test.ts", ...apps, "test/running.keyboard-home.test.ts", "test/running.stands-on-it.test.ts"];
+		// The last two hold nothing of it. Of the others the first was changed, so the second and the third have to wait.
+		const { here, left } = runHere(mine, ["src/a.ts", apps[0]!], held);
+		expect(here).toEqual(["test/a.test.ts", apps[0]!, ...apps.slice(3)]);
+		expect(left).toEqual([apps[1]!, apps[2]!, "test/running.keyboard-home.test.ts", "test/running.stands-on-it.test.ts"]);
+		expect(runHere(["test/running.keyboard-home.test.ts"], ["test/running.keyboard-home.test.ts"], []).left).toEqual([]);
+	});
+	test("a file is taken in through others too, and a ring of them ends", () => {
+		const imports: Record<string, string[]> = { a: ["b"], b: ["c", "a"], c: [] };
+		expect([...takenIn("a", (path) => imports[path]!)].sort()).toEqual(["a", "b", "c"]);
 	});
 });
 
