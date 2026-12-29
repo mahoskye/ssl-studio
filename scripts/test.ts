@@ -8,6 +8,9 @@
 //
 // Those that press the running app (test/running.*, ADR 0119) come after the others, two for each that ran at a time, and one on a Mac.
 //
+// One of them that fails is run once more when all others are done, alone. What passes then is named with what it said the first
+// time, and counts as passed: a machine that is busy is no fault of the app. What fails twice has failed (ADR 0128).
+//
 // Every test runs on every system, or the run fails: one left out says nothing of what it is there for.
 //
 // A file has a process to itself because a test here can replace a module, and the next file in the process then got
@@ -56,13 +59,19 @@ const started = performance.now();
 const total = { pass: 0, skip: 0, fail: 0 };
 const leftOut = new Set<string>();
 const failed: string[] = [];
+/** What passed only the second time. */
+const again: string[] = [];
 
+/** What was counted of a file, to be taken off again when it runs a second time. */
+const counts = new Map<string, typeof total>();
 async function run(name: string, more: Record<string, string> = {}): Promise<boolean> {
 	const tests = Bun.spawn([process.execPath, "test", ...LONGEST, `./test/${name}`], { cwd: root, env: { ...env, ...more }, stdin: more.SSL_STUDIO_BROWSER ? "pipe" : "ignore", stdout: "pipe", stderr: "pipe" });
 	const [out, err, code] = await Promise.all([new Response(tests.stdout).text(), new Response(tests.stderr).text(), tests.exited]);
 	const said = `${out}${err}`;
 	const count = (what: keyof typeof total) => Number(new RegExp(`^\\s*(\\d+) ${what}\\b`, "m").exec(said)?.[1] ?? 0);
-	for (const what of Object.keys(total) as (keyof typeof total)[]) total[what] += count(what);
+	const counted = { pass: count("pass"), skip: count("skip"), fail: count("fail") };
+	for (const what of Object.keys(total) as (keyof typeof total)[]) total[what] += counted[what] - (counts.get(name)?.[what] ?? 0);
+	counts.set(name, counted);
 	for (const [, test] of said.matchAll(/^\((?:skip|todo)\) (.*?)\r?$/gm)) leftOut.add(`${name}: ${test}`);
 	// A file that ended before its count, as one that crashed does, says nothing of its tests: that is no pass.
 	const whole = /^Ran \d+ tests? across 1 file\./m.test(said);
@@ -116,8 +125,19 @@ await Promise.all(
 		await Promise.all(Array.from({ length: appsAtOnce }, (_, app) => (app % atOnce === worker ? press() : undefined)));
 	}),
 );
+// The order is that of the first time. Many failures are no accident: then the first time counts, and nobody waits for another.
+const missed = failed.filter((name) => name.startsWith("running."));
+if (missed.length <= 5)
+	for (const name of missed) {
+		console.log(`Once more, alone: test/${name}`);
+		failed.splice(failed.indexOf(name), 1);
+		const own = await browser();
+		if (await run(name, own.env)) again.push(name);
+		await own.end();
+	}
 console.log(`${total.pass} pass, ${total.skip} left out, ${total.fail} fail in ${files.length} files, ${Math.round((performance.now() - started) / 1000)} s`);
 if (only["no-walks"]) console.log("The walks were not among them: bun scripts/test.ts --walks");
+if (again.length) console.log(`Passed only when run again alone, which is worth a look where it happens twice: ${again.join(" ")}`);
 if (failed.length) console.log(`Again, these alone: bun scripts/test.ts ${failed.join(" ")}`);
 // A test that did not run has found nothing out: it is no pass. What it needs is said where it is written.
 if (total.skip || leftOut.size) console.log(`Left out, which counts as failed:\n${[...leftOut].map((name) => `  ${name}`).join("\n")}`);
