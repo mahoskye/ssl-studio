@@ -3801,7 +3801,7 @@ export function BlocksView(props: { path: string; group: number }) {
 			<Show
 				when={tree.root}
 				fallback={
-					<Show when={failed()} fallback={<p class="hint">{state.lsp.state !== "running" ? "Blocks need the language server, which is not running. Restart it from the status bar, or switch to Text." : lspAnswering() ? "Reading the structure…" : "Blocks need the language server, which is not answering. Restart it from the status bar, or switch to Text."}</p>}>
+					<Show when={failed()} fallback={<p class="hint">{state.lsp.state === "starting" ? "The language server is starting. The blocks come from it." : state.lsp.state !== "running" ? "Blocks need the language server, which is not running. Restart it from the status bar, or switch to Text." : lspAnswering() ? "Reading the structure…" : "Blocks need the language server, which is not answering. Restart it from the status bar, or switch to Text."}</p>}>
 						<div class="hint" role="alert">
 							<p>The language server could not give this file's structure: {failed()}</p>
 							<button class="link" onClick={() => (setFailed(null), setVersion((v) => v + 1))}>

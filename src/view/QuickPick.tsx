@@ -693,13 +693,14 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 			}
 		},
 	);
+	const noServer = () => (state.lsp.state === "starting" ? "The language server is starting." : "The language server is not running.");
 	/** What the list says when it has no rows: why, and what to do. */
 	const status = () => {
 		if (items().length) return "";
 		if (loading()) return "Loading…";
 		if (mode() === "files" && failed()) return failed();
 		if (mode() === "files") return !state.workspace ? "Open a folder to go to its files." : query().trim() ? "No files match." : "This folder has no files.";
-		if (mode() === "symbols") return !docs().length && state.lsp.state !== "running" ? "The language server is not running." : query().trim() ? (symbols()?.capped ? "No symbols, headings, or tagged documents match. In a workspace this large, only open files are matched by initials: type part of the name." : "No symbols, headings, or tagged documents match.") : "Type a symbol, #tag, heading, ticket key, or document title.";
+		if (mode() === "symbols") return !docs().length && state.lsp.state !== "running" ? noServer() : query().trim() ? (symbols()?.capped ? "No symbols, headings, or tagged documents match. In a workspace this large, only open files are matched by initials: type part of the name." : "No symbols, headings, or tagged documents match.") : "Type a symbol, #tag, heading, ticket key, or document title.";
 		if (mode() === "outline") {
 			const path = activePath();
 			const doc = activeDoc();
@@ -709,7 +710,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 			if (isTable(path) || doc?.model.getLanguageId() === "csv") return "This table has no columns.";
 			if (isPlanPath(path)) return "This plan has no stages or steps.";
 			if (doc && hasOutline(doc.model.getLanguageId())) return "This file has no outline items.";
-			if (state.lsp.state !== "running") return "The language server is not running.";
+			if (state.lsp.state !== "running") return noServer();
 			return "This file has no symbols.";
 		}
 		if (mode() === "line") return !activePath() ? "Open a file to go to a line of it." : activeDoc()?.binary ? "The open file is not text: it has no lines to go to." : `Type a line number, 1 to ${activeDoc()?.model.getLineCount() ?? 1}; 12:5 is line 12, column 5.`;

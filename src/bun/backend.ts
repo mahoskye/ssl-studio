@@ -312,6 +312,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 	const restricted = () => host.kind === "browser" || Boolean(host.restrictPaths) || Boolean(host.isWebHost);
 
 	const emitLspState = (state: LspState) => {
+		if (state.state === "starting" && lspState.state === "starting") return;
 		lspState = state;
 		host.emit("lspState", state);
 	};
@@ -1019,6 +1020,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		prevDebugStore?.close();
 		prevLsp?.stop();
 		if (prevLsp || lspState.state !== "stopped") emitLspState({ state: "stopped" });
+		// From here on it is on its way: it is only looked for first, which takes a second on a slow machine.
+		emitLspState({ state: "starting" });
 		if (prevWs) {
 			terminals.disposeAll();
 		}
@@ -3101,7 +3104,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				prev.stop();
 				emitLspState({ state: "stopped" });
 			}
-			const { lsp: status } = await loadInfo();
+			if (workspace) emitLspState({ state: "starting" });
+			const { lsp: status } = await loadInfo().catch((e) => {
+				if (!isStale()) emitLspState({ state: "stopped" });
+				throw e;
+			});
 			if (isStale() || !workspace) return;
 			if (!status.ok || !status.path) {
 				emitLspState({ state: "failed", message: status.message });

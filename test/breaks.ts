@@ -30957,7 +30957,18 @@ export const breaks: readonly Break[] = [
 		replace: "",
 		test: "test/running.debug-start.test.ts",
 		name: "the command runs the first procedure of a script that has nothing outside its procedures, while Run and Debug was never open",
+	},	{
+		task: "follow",
+		what: "While the app starts, the outline says that the language server is not running and how to restart it",
+		spec: "reference-panel-and-read-assist",
+		id: "REQ-18",
+		file: "src/bun/backend.ts",
+		find: '\t\temitLspState({ state: "starting" });\n\t\tif (prevWs) {',
+		replace: "\t\tif (prevWs) {",
+		test: "test/running.code-follow.test.ts",
+		name: "while the language server is yet to be started, the outline says that it is starting, and then has the procedures",
 	},
+
 
 	{
 		task: "commit",
