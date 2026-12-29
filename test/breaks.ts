@@ -2170,7 +2170,6 @@ export const breaks: readonly Break[] = [
 		test: "test/agentTidyViewAssurance.test.ts",
 		name: "[REQ-06] a question from a ticket, or with nothing open, says what SSL is: the agent wrote another language",
 	},
-
 	{
 		task: "agent",
 		what: "A paid model is sent as much as a local one",
@@ -30947,7 +30946,8 @@ export const breaks: readonly Break[] = [
 		replace: "",
 		test: "test/running.debug-start.test.ts",
 		name: "a run asked for by the command before the procedures of a script are known is one of its procedure, not of the whole script",
-	},	{
+	},
+	{
 		task: "data-source",
 		what: "The command to run the current file runs the whole script while Run and Debug was never open",
 		spec: "debugger-and-datasource-runner",
@@ -30957,7 +30957,8 @@ export const breaks: readonly Break[] = [
 		replace: "",
 		test: "test/running.debug-start.test.ts",
 		name: "the command runs the first procedure of a script that has nothing outside its procedures, while Run and Debug was never open",
-	},	{
+	},
+	{
 		task: "follow",
 		what: "While the app starts, the outline says that the language server is not running and how to restart it",
 		spec: "reference-panel-and-read-assist",
@@ -30968,6 +30969,18 @@ export const breaks: readonly Break[] = [
 		test: "test/running.code-follow.test.ts",
 		name: "while the language server is yet to be started, the outline says that it is starting, and then has the procedures",
 	},
+	{
+		task: "write",
+		what: "On a Mac Cmd+G asks for a line instead of finding the next match",
+		spec: "shell-chrome-menus-and-navigation",
+		id: "REQ-13",
+		file: "src/view/keys.ts",
+		find: '\t"ctrl+g",\n\t"ctrl+shift+g",\n]);',
+		replace: "]);",
+		test: "test/running.code-lines.test.ts",
+		name: "on a Mac Cmd+G goes to the next match and Shift+Cmd+G to the one before, in a script and in a document, and Ctrl+G asks for a line everywhere",
+	},
+
 
 
 	{

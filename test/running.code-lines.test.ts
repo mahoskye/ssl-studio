@@ -133,3 +133,39 @@ test("a block pasted with Paste and Indent stands at the level of its place, and
 	await app.keys("mod+z");
 	await holds(app, above);
 }));
+
+test("on a Mac Cmd+G goes to the next match and Shift+Cmd+G to the one before, in a script and in a document, and Ctrl+G asks for a line everywhere", inApp({ files: { ...WELLS, "docs/round.md": "# The round\n\nThe mill first.\n\nThen the quarry, and the mill again.\n\nThe mill last.\n" }, mac: true }, async (app) => {
+	const steps = async (word: string, first: number, next: number, last: number) => {
+		await app.keys("meta+f");
+		await app.type(word);
+		await app.keys("enter", "escape");
+		for (const [key, line] of [["meta+g", last], ["meta+shift+g", next], ["meta+shift+g", first], ["meta+g", next]] as const) {
+			await app.keys(key);
+			await app.sees(new RegExp(`Line ${line}, column \\d+`));
+		}
+	};
+	const asksForALine = async () => {
+		await app.keys("ctrl+g");
+		await app.until("a line is asked for", async () => (await app.keyboard()).startsWith("combobox"));
+		await app.keys("escape");
+	};
+	await app.open("Depths.ssl");
+	await app.goTo(1);
+	// Found while it is typed is the first, and Enter goes on to the next.
+	await steps("DepthOf", 4, 6, 17);
+	await asksForALine();
+	expect(await app.measure<string[]>(`[...document.querySelectorAll("[title*='Go to a line']")].map((it) => it.title)`)).toEqual(["Go to a line (Ctrl+G in the editor)"]);
+	await app.keys("meta+shift+f");
+	await app.until("the keyboard is in the search box", async () => /^(textbox|search|combobox)/.test(await app.keyboard()));
+	await asksForALine();
+	await app.open("round.md");
+	await steps("mill", 3, 5, 7);
+	await asksForALine();
+	// What teaches the keys names these.
+	for (const [command, key] of [["Find next", "Cmd+G"], ["Find previous", "Cmd+Shift+G"], ["Go to Line/Column", "Ctrl+G"], ["View: Show Call graph", "Ctrl+Shift+G"]] as const) {
+		await app.keys("meta+shift+p");
+		await app.type(command);
+		await app.sees(new RegExp(`option .*${command}.*${key.replaceAll("+", "\\+")}`));
+		await app.keys("escape");
+	}
+}));

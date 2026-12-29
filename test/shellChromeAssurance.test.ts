@@ -635,7 +635,9 @@ describe("MenuBar, ContextMenu, QuickPick, DialogQueue & StatusBar Contracts", (
 				expect([by, keyNamesForPlatform(press, true), editorKeyOfBoth(press, true)]).toEqual([by, [], `cmd+ctrl+${by}`]);
 				expect([by, editorKeyOfBoth(press, false), editorKeyOfBoth({ ...press, metaKey: false }, true), editorKeyOfBoth({ ...press, ctrlKey: false }, true)]).toEqual([by, undefined, undefined, undefined]);
 			}
-		expect(keyNamesForPlatform({ key: "g", code: "KeyG", metaKey: true }, true)).toEqual(["cmd+g", "ctrl+g"]);
+		expect(keyNamesForPlatform({ key: "g", code: "KeyG", metaKey: true }, true)).toEqual(["cmd+g"]);
+		expect(keyNamesForPlatform({ key: "g", code: "KeyG", ctrlKey: true }, true)).toEqual(["ctrl+g"]);
+		expect(keyNamesForPlatform({ key: "f", code: "KeyF", ctrlKey: true }, true)).toEqual([]);
 		// Elsewhere the Windows key held beside Ctrl changes nothing.
 		expect(keyNamesForPlatform({ key: "g", code: "KeyG", ctrlKey: true, metaKey: true }, false)).toEqual(["ctrl+g"]);
 	});

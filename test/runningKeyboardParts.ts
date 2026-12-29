@@ -355,7 +355,7 @@ export const GROUPS: Record<string, Group> = {
 	graph: {
 		setUp: { files: WELLS, env: AGENT },
 		begin: files("Weekly.ssl"),
-		parts: [{ name: "Call graph", least: 12, within: ".center", open: async (hand) => ((await hand.sees(".graph")) || (await hand.keys("mod+shift+g")), await hand.there(".graph [role=button]")) }],
+		parts: [{ name: "Call graph", least: 12, within: ".center", open: async (hand) => ((await hand.sees(".graph")) || (await hand.keys("ctrl+shift+g")), await hand.there(".graph [role=button]")) }],
 	},
 	agent: {
 		setUp: { files: WELLS, git: true, env: AGENT, settings: { agentModel: "ollama/qwen3:14b" } },

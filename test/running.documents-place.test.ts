@@ -194,7 +194,7 @@ test("a cursor that was in sight stays in sight where high pictures are drawn ab
 	await app.sees("Before no. 1.");
 	await app.click("Source");
 	await inSource();
-	await app.keys("mod+g");
+	await app.keys("ctrl+g");
 	await app.type("104");
 	await app.keys("enter");
 	// The pictures are three lines here, and three screens of the page.

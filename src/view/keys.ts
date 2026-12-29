@@ -43,7 +43,8 @@ export function keyNames(e: KeyPress): string[] {
  *     like `"cmd+-"` coexist cleanly with `"ctrl+-"`) followed by cross-platform `"ctrl+..."` aliases.
  *   - Bare physical `Ctrl+<letter>` (`ctrlKey && !metaKey && !altKey && !shiftKey && /^[a-z]$/i`)
  *     emits `[]` so native macOS Cocoa/Emacs cursor keys (`Ctrl+A/E/K/P/N/B/F/D/H/O/T/W`)
- *     are never hijacked by `Cmd`-intended shortcuts.
+ *     are never hijacked by `Cmd`-intended shortcuts. A letter in `MAC_PHYSICAL_CTRL_KEYS` is the other way round:
+ *     Ctrl+G is the window's, and Cmd+G and Shift+Cmd+G go by no second name, so that the editor finds with them.
  *   - Ctrl and Cmd held together emit `[]` (`editorKeyOfBoth` names them): no command of the window has such a key, and read as `Ctrl` alone
  *     Ctrl+Cmd+G ("select all occurrences" in the editor) opened "Go to line", which took what was typed next.
  *   - Other physical `Ctrl+...` chords (`Ctrl+-`, `Ctrl+Shift+-`, `Ctrl+Tab`, `Ctrl+PageUp`)
@@ -54,8 +55,9 @@ export function keyNamesForPlatform(e: KeyPress, mac: boolean): string[] {
 	if (e.metaKey && !e.ctrlKey) {
 		const base = keyNames(e);
 		const cmd = base.map((name) => name.replace(/^ctrl\+/, "cmd+"));
-		return [...cmd, ...base];
+		return [...cmd, ...base.filter((name) => !(MAC_PHYSICAL_CTRL_KEYS.has(name) && /\+[a-z]$/.test(name)))];
 	}
+	if (e.ctrlKey && !e.metaKey && MAC_PHYSICAL_CTRL_KEYS.has(keyNames(e)[0]!)) return keyNames(e);
 	if (e.ctrlKey && (e.metaKey || (!e.altKey && !e.shiftKey && /^[a-z]$/i.test(e.key)))) return [];
 	return keyNames(e);
 }
@@ -130,7 +132,8 @@ export const isWindowsPlatform = (): boolean => typeof navigator !== "undefined"
 
 /**
  * Cross-platform shell chords that stay on the physical `Ctrl` key on macOS
- * (Go Back/Forward, MRU/tab cycling, and integrated Terminal toggle) rather than
+ * (Go Back/Forward, MRU/tab cycling, integrated Terminal toggle, and the two whose
+ * letter with `Cmd` finds the next match and the one before, ADR 0133) rather than
  * translating to `Cmd` in shortcut hints (C3-Q1 Option A).
  */
 export const MAC_PHYSICAL_CTRL_KEYS: ReadonlySet<string> = new Set([
@@ -146,6 +149,8 @@ export const MAC_PHYSICAL_CTRL_KEYS: ReadonlySet<string> = new Set([
 	"ctrl+`",
 	"ctrl+shift+`",
 	"ctrl+shift+~",
+	"ctrl+g",
+	"ctrl+shift+g",
 ]);
 
 /**
