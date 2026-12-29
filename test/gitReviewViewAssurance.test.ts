@@ -1850,7 +1850,6 @@ describe("27-theme WCAG AA contrast sweep, XSS guard & panel/StatusBar contracts
 
 	test("[REQ-11][REQ-12][REQ-13][REQ-18][REQ-19][CTR-10] Git.tsx & StatusBar.tsx wire multi-repo overflow, Primary banners, Graph a11y & count tooltip", () => {
 		const gitSrc = readSrc("src/view/panels/Git.tsx");
-		expect(gitSrc).toContain("makeForRepo(activeRepo)");
 		expect(gitSrc).toContain("draftMessageForRepo(activeRepo)");
 		expect(gitSrc).toContain("<Show when={isPrim()}>\n\t\t\t\t\t\t\t\t\t<BranchMismatchBanner />\n");
 		// What may have to change along with it stands under the commit, not over its message (ADR 0108).

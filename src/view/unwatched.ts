@@ -3,34 +3,31 @@
 // another program, or by a pull in a terminal, stood in the app as it had been, and nobody was told.
 import { createEffect, onSettled, snapshot } from "solid-js";
 import { baseName } from "../shared/paths";
+import type { Unwatched } from "../shared/protocol";
 import { backend, on } from "./backend";
-import { documents, fileChangedOnDisk, isUntitled, notify, setState, state, workspaceResetEpoch } from "./state";
+import { log, notify, setState, state, workspaceResetEpoch } from "./state";
 
-/** Looks for what the system did not tell of: every open file is compared with the disk, and the lists are read again. */
+/** Has what the system did not tell of looked for: each file that changed is told of as if it had. A folder without a file is seen only when the Explorer reads its own again. */
 async function lookAgain(): Promise<void> {
-	if (!snapshot(state).workspace?.unwatched?.length) return;
-	const epoch = workspaceResetEpoch();
+	const [late, epoch] = [snapshot(state).workspace?.unwatched?.length, workspaceResetEpoch()];
 	await backend.watchAgain().catch(() => {});
-	for (const path of [...documents.keys()]) {
-		if (workspaceResetEpoch() !== epoch) return;
-		if (!isUntitled(path)) await fileChangedOnDisk(path, { treeAfter: true });
-	}
-	if (workspaceResetEpoch() !== epoch) return;
-	setState((s) => {
-		s.treeVersion += 1;
-	});
+	if (late && workspaceResetEpoch() === epoch) setState((s) => void (s.treeVersion += 1));
 }
 
 /** Says once for each project that is opened that changes may come late, and looks for them each time the window is come back to. */
 export function useUnwatched(): void {
-	let said: number | undefined;
+	const said = new Set<string>();
+	let epoch: number | undefined;
 	createEffect(
-		() => (state.workspace?.unwatched ?? []).join("\0"),
-		(folders) => {
-			if (!folders || said === workspaceResetEpoch()) return;
-			said = workspaceResetEpoch();
-			const names = folders.split("\0").map((folder) => `“${baseName(folder)}”`);
-			notify(`What other programs change in ${names.join(", ")} may show late: the system does not watch all of it. It is looked for each time you come back to this window. Output says why.`);
+		() => JSON.stringify(state.workspace?.unwatched ?? []),
+		(now) => {
+			if (epoch !== workspaceResetEpoch()) said.clear();
+			epoch = workspaceResetEpoch();
+			const more = (JSON.parse(now) as Unwatched[]).filter(({ folder }) => !said.has(folder));
+			for (const { folder, why } of more) log(`Not every change in ${folder} is told of by the system: ${why}`, "studio", "warn");
+			if (more.length && !said.size)
+				notify(`What other programs change in ${more.map(({ folder }) => `“${baseName(folder)}”`).join(", ")} may show late: the system does not watch all of it. It is looked for each time you come back to this window. Output says why.`);
+			for (const { folder } of more) said.add(folder);
 		},
 	);
 	onSettled(() => {

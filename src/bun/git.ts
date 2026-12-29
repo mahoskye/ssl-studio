@@ -795,6 +795,32 @@ export class Git {
 		return relative(this.root, resolve(path)).split(sep).join("/");
 	}
 
+	/**
+	 * A folder below the workspace's that is a repository of its own and has one of these files; null where they are all of
+	 * this one. git is no help there: it says that it has staged a file in such a folder, and stages nothing. A folder whose
+	 * files are followed here all the same (it was made a repository later) is this repository's too.
+	 */
+	async repositoryWith(paths: readonly string[]): Promise<{ folder: string; path: string } | null> {
+		const looked = new Set<string>();
+		for (const path of paths) {
+			const names = relative(this.root, dirname(resolve(path))).split(sep);
+			if (names[0] === ".." || isAbsolute(names.join(sep))) continue;
+			for (let depth = names.length; depth > 0; depth--) {
+				const folder = join(this.root, ...names.slice(0, depth));
+				if (folder === this.root || looked.has(folder)) break;
+				looked.add(folder);
+				if (!existsSync(join(folder, ".git"))) continue;
+				// <mode> <id> <stage> TAB <path>: 160000 is a repository that is listed here as one entry.
+				const held = (await this.done(["ls-files", "-s", "-z", "--", await this.here(folder)])).split("\0").filter(Boolean);
+				if (held.some((entry) => !entry.startsWith("160000 "))) continue;
+				// git passes over a `.git` that is none, and so do we.
+				const top = await this.run(["rev-parse", "--show-toplevel"], { cwd: folder });
+				if (top.code !== 0 || resolveRealPath(resolve(text(top.out).replace(/\r?\n$/, "")), folder) !== this.realTop) return { folder, path };
+			}
+		}
+		return null;
+	}
+
 	/** A path as git names it inside a commit: from the repository's top folder, which may be above the workspace's. */
 	private async named(path: string): Promise<string> {
 		return this.prefix + (await this.here(path));

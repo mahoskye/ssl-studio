@@ -65,6 +65,9 @@ export type WorkspaceFolder = {
 	readOnly?: boolean;
 };
 
+/** A folder in which the system does not tell of every change, and its reason. */
+export type Unwatched = { folder: string; why: string };
+
 export type Workspace = {
 	/** Primary folder's absolute path (always matches the primary folder in `folders`). */
 	root: string;
@@ -77,7 +80,7 @@ export type Workspace = {
 	/** Ordered list of open folders (always non-empty on live workspaces; exactly one `primary: true`). */
 	folders?: WorkspaceFolder[];
 	/** The folders of which the system does not tell every change another program makes: it takes no more files to watch, or none there. */
-	unwatched?: string[];
+	unwatched?: Unwatched[];
 };
 
 export type WorkspaceGitRepo = {
@@ -598,7 +601,10 @@ export interface BackendApi {
 	files(): Promise<string[]>;
 	/** Sizes in bytes of workspace files (missing ones are left out). */
 	sizes(paths: string[]): Promise<Record<string, number>>;
-	/** Asks the system once more to be told of the changes in the folders that are not watched whole. Where it does not, `unwatched` says so again. */
+	/**
+	 * In the folders that are not watched whole: tells with `fileChanged` of each file that changed since it was looked at
+	 * last, and asks the system once more to tell of them itself. `unwatched` says it when it does.
+	 */
 	watchAgain(): Promise<void>;
 	read(path: string): Promise<FileText>;
 	/**
@@ -970,7 +976,7 @@ export type BackendEvents = {
 	lspState: LspState;
 	fileChanged: { path: string };
 	/** Of these folders the system does not tell every change (`Workspace.unwatched`): of none, once they are watched again. */
-	unwatched: { folders: string[] };
+	unwatched: { folders: Unwatched[] };
 	agent: { type: string; data: unknown };
 	/**
 	 * The window was asked to close while files had unsaved edits, or while a view may hold text still being typed:

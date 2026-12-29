@@ -311,3 +311,27 @@ test("the name of a tab says that its text is not saved for as long as its dot i
 	writeFileSync(app.path("src/Reports/Weekly.ssl"), ":RETURN 2;\n");
 	await says("Depths.ssl, pinned", "Snow.ssl, read-only", "Weekly.ssl, changed on disk, unsaved changes", "Settings");
 }));
+
+test("a commit that asks something is made nowhere when another window takes its repository out of the project meanwhile, and that is said", inApp({ files: WELLS, git: true, beside: { stations: { "Rain.ssl": ":RETURN 1;\n" } }, before: (folder, git) => {
+	git("-C", join(folder, "../stations"), "init");
+	git("-C", join(folder, "../stations"), "add", "Rain.ssl");
+	appendFileSync(join(folder, "AGENTS.md"), "More.\n");
+} }, async (app) => {
+	const stations = join(app.folder, "../stations");
+	await app.keys("mod+alt+g");
+	await app.sees("AGENTS.md");
+	await app.click("Commit message for wells");
+	await app.type("The wells of the year");
+	await app.keys("mod+enter");
+	await app.sees("Nothing is staged. Commit AGENTS.md?", "[role=dialog]");
+	await app.measure(`new Promise((done) => {
+		const other = new WebSocket("ws://" + location.host + "/backend?token=" + document.querySelector("meta[name=ssl-studio-token]").content);
+		other.onopen = () => other.send(JSON.stringify({ id: 1, method: "removeWorkspaceFolder", args: [${JSON.stringify(app.folder)}] }));
+		other.onmessage = (said) => JSON.parse(said.data).id === 1 && (other.close(), done(said.data));
+	})`);
+	await app.seesNo("wells", "[data-panel=git]");
+	await app.keys("enter");
+	await app.sees("Not committed: “wells” is not in this project any more.");
+	expect(app.git("log", "--format=%s").trim().split("\n").length).toBe(1);
+	expect([app.git("status", "--porcelain").trim(), app.git("-C", stations, "status", "--porcelain").trim()]).toEqual(["M AGENTS.md", "A  Rain.ssl"]);
+}));

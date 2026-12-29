@@ -5,7 +5,7 @@
 import { cpSync, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { cp, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { Entry, FileText, SearchHit, SearchScan, Settings, Workspace, WorkspaceFolder } from "../shared/protocol";
+import type { Entry, FileText, SearchHit, SearchScan, Settings, Unwatched, Workspace, WorkspaceFolder } from "../shared/protocol";
 import type { OpenText, SearchOptions } from "../shared/searchPattern";
 import {
 	parseWorkspaceFile,
@@ -46,7 +46,8 @@ export class WorkspaceCollection {
 	private _rawPaths = new Map<string, string>();
 	private _watchCb?: (path: string) => void;
 	private _gitCb?: () => void;
-	private _unwatchedCb?: (folder: string, why: string) => void;
+	private _unwatchedCb?: () => void;
+	private _again?: Promise<void>;
 	/** Per-instance async queue serializing folder/workspace mutations + persist + rollback atomically (C2-D8). */
 	private _mutationQueue: Promise<unknown> = Promise.resolve();
 
@@ -712,37 +713,50 @@ export class WorkspaceCollection {
 
 	/**
 	 * Starts deduplicated recursive watchers across all folders (skipping roots covered by an ancestor root's watcher).
-	 * `onUnwatched` hears of a folder of which the system does not tell every change, and why.
+	 * `onUnwatched` hears when there is a folder more of which the system does not tell every change (`unwatched`).
 	 */
-	watch(onChange: (path: string) => void, onGit?: () => void, onUnwatched?: (folder: string, why: string) => void) {
+	watch(onChange: (path: string) => void, onGit?: () => void, onUnwatched?: () => void) {
 		this._watchCb = onChange;
 		this._gitCb = onGit;
 		this._unwatchedCb = onUnwatched;
 		this.rewatch();
 	}
 
-	/** The folders of which the system does not tell every change. */
-	get unwatched(): string[] {
-		return this._folders.filter((folder) => folder.files.unwatched).map((folder) => folder.path);
+	/** The folders of which the system does not tell every change, and why. */
+	get unwatched(): Unwatched[] {
+		return this._folders.flatMap(({ path, files }) => (files.unwatched === undefined ? [] : [{ folder: path, why: files.unwatched }]));
 	}
 
-	/** Asks for them again, where one is not watched whole: watches may have come free since. */
-	watchAgain() {
-		if (this.unwatched.length) this.rewatch();
+	/**
+	 * Tells of what changed in the folders that are not watched whole, and asks the system for them again: watches may have
+	 * come free since. A folder that is gone, or replaced by another one, is told of by its own name: what was in it changed
+	 * too, and nobody knows any more what that was. Asked for a second time meanwhile, it is the same look.
+	 */
+	watchAgain(): Promise<void> {
+		return (this._again ??= this.lookAgain().finally(() => (this._again = undefined)));
+	}
+
+	private async lookAgain() {
+		const late = this._folders.filter((folder) => !this.covered(folder) && folder.files.late);
+		const replaced = late.filter((folder) => folder.files.wasReplaced);
+		// Watched first, and then looked at: what changes in between is told of twice, and not missed.
+		for (const folder of late) this.watchOne(folder);
+		for (const folder of replaced) this._watchCb?.(folder.path);
+		for (const folder of late) for (const path of await folder.files.changedSince()) if (this._folders.includes(folder)) this._watchCb?.(path);
 	}
 
 	private rewatch() {
 		for (const f of this._folders) f.files.close();
-		const cb = this._watchCb;
-		if (!cb) return;
-		for (const folder of this._folders) {
-			// Skip attaching a redundant recursive watcher when another open root strictly encloses this folder's realRoot.
-			const coveredByAncestor = this._folders.some(
-				(other) => other !== folder && isPathInsideRoot(other.realRoot, folder.realRoot, true),
-			);
-			if (coveredByAncestor) continue;
-			folder.files.watch(cb, this._gitCb, (why) => this._unwatchedCb?.(folder.path, why));
-		}
+		for (const folder of this._folders) if (!this.covered(folder)) this.watchOne(folder);
+	}
+
+	/** Whether another folder of the project encloses this one: its watcher tells of this one too. */
+	private covered(folder: ManagedWorkspaceFolder): boolean {
+		return this._folders.some((other) => other !== folder && isPathInsideRoot(other.realRoot, folder.realRoot, true));
+	}
+
+	private watchOne(folder: ManagedWorkspaceFolder) {
+		if (this._watchCb) folder.files.watch(this._watchCb, this._gitCb, () => this._unwatchedCb?.());
 	}
 
 	/** Whether `close()` ran: a closed collection refuses every mutation (`assertWritable`). */

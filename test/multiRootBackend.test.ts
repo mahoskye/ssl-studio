@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { BackendEvents } from "../src/shared/protocol";
+import { partsBetween } from "../src/shared/stageParts";
 import { parseWorkspaceFile, serializeWorkspaceFile } from "../src/shared/workspaceFile";
 import { createBackend, type Host } from "../src/bun/backend";
 import { markdownToDocx } from "../src/bun/docx";
@@ -409,6 +410,98 @@ describe("ADR 0056: Multi-root workspace lifecycle, read-only guards, and nested
 });
 
 describe("ADR 0056: Multi-repo Git routing & shared-repo read-only locks", () => {
+	/** A project folder with a repository, and in it a folder with one of its own: both have a file staged and one that is only changed. */
+	const oneInAnother = (inner: "followed too" | "new here" | "left out") => {
+		const wells = makeTempDir();
+		const gauges = join(wells, "gauges");
+		mkdirSync(gauges);
+		for (const at of [gauges, wells]) {
+			// A folder with a `.git` that has a commit is one entry to the one around it, unless its files were followed there before.
+			if (at === wells && inner === "followed too") renameSync(join(gauges, ".git"), join(gauges, "git"));
+			initTestRepo(at);
+			if (at === wells) writeFileSync(join(wells, ".gitignore"), inner === "followed too" ? "gauges/git\n" : inner === "left out" ? "gauges\n" : "");
+			for (const text of ["1", "2"]) {
+				for (const name of ["Level.ssl", "Rain.ssl"]) writeFileSync(join(at, name), `:RETURN ${text};\n`);
+				runGit(at, ["add", "Level.ssl", "Rain.ssl", ...(at === wells ? [".gitignore"] : []), ...(at === wells && inner === "followed too" ? ["gauges/Level.ssl", "gauges/Rain.ssl"] : [])]);
+				runGit(at, ["commit", "-m", `Level ${text}`]);
+			}
+			if (at === wells && inner === "followed too") renameSync(join(gauges, "git"), join(gauges, ".git"));
+			writeFileSync(join(at, "Level.ssl"), ":RETURN 3;\n");
+			runGit(at, ["add", "Level.ssl"]);
+			writeFileSync(join(at, "Rain.ssl"), ":RETURN 3;\n");
+		}
+		if (inner === "followed too") for (const name of ["Level.ssl", "Rain.ssl"]) writeFileSync(join(gauges, name), ":RETURN 4;\n");
+		const git = (at: string, words: string) => Bun.spawnSync(["git", ...words.split(" ")], { cwd: at }).stdout.toString().trim();
+		const says = () => [wells, gauges].map((at) => ["log --all --format=%s", "status --porcelain", "diff", "diff --cached", "stash list", "branch", "tag"].map((words) => git(at, words)));
+		return { wells, gauges, says, last: git(wells, "rev-parse HEAD") };
+	};
+	const LINES = { original: ":RETURN 2;\n", proposed: ":RETURN 3;\n", changes: partsBetween(":RETURN 2;\n", ":RETURN 3;\n")! };
+
+	test("[REQ-21] no step of git's is done in the repository around the one that was meant, by its name or by a file of it", async () => {
+		for (const inner of ["new here", "left out"] as const) {
+			const { wells, gauges, says, last } = oneInAnother(inner);
+			const { host, trashed } = makeTestHost();
+			const { api, dispose } = createBackend(host);
+			const [staged, changed] = [join(gauges, "Level.ssl"), join(gauges, "Rain.ssl")];
+			try {
+				await api.openFolder(wells);
+				await api.addWorkspaceFolder(gauges);
+				await api.removeWorkspaceFolder(gauges);
+				const before = says();
+				const named = {
+					commit: () => api.gitCommit("Deeper", gauges),
+					amend: () => api.gitAmend("Deeper", last, gauges),
+					undo: () => api.gitUndoCommit(last, gauges),
+					stash: () => api.gitStash("push", "Deeper", gauges),
+					branch: () => api.gitCreateBranch("deeper", gauges),
+					tag: () => api.gitCreateTag("v1", undefined, gauges),
+					pull: () => api.gitRemote("pull", {}, gauges),
+				};
+				const ofFiles = {
+					discard: () => api.gitDiscard(changed),
+					"discard and stage": () => api.gitDiscard(staged),
+					stage: () => api.gitStage([changed]),
+					"stage beside one of its own": () => api.gitStage([join(wells, "Rain.ssl"), changed]),
+					"stage lines": () => api.gitStageParts(changed, LINES),
+					unstage: () => api.gitUnstage([staged]),
+					"unstage lines": () => api.gitStageParts(staged, { ...LINES, unstage: true }),
+					"take a side": () => api.gitTakeSide(changed, "incoming"),
+					"stash files": () => api.gitStash("push", "Deeper", wells, { paths: [changed], untracked: true }),
+				};
+				const refused = async (step: () => Promise<unknown>) => (async () => step())().then((said) => `done: ${JSON.stringify(said)}`, (e) => String(e.message));
+				for (const [name, step] of Object.entries(named)) expect([inner, name, await refused(step)]).toEqual([inner, name, "“gauges” is not in this project any more. Nothing was done."]);
+				for (const [name, step] of Object.entries(ofFiles)) expect([inner, name, (await refused(step)).replace(/^“(Rain|Level)\.ssl”/, "It")]).toEqual([inner, name, "It is in “gauges”, a repository of its own that is not open in this project. Nothing was done."]);
+				expect(says()).toEqual(before);
+				expect(trashed).toEqual([]);
+			} finally {
+				await dispose();
+			}
+		}
+	}, 30_000);
+
+	test("[REQ-21] files that the repository around has followed before their folder got one of its own are staged and discarded there as before", async () => {
+		const { wells, gauges, says } = oneInAnother("followed too");
+		const { host, trashed } = makeTestHost();
+		const { api, dispose } = createBackend(host);
+		const own = () => says()[0]![1];
+		try {
+			await api.openFolder(wells);
+			writeFileSync(join(gauges, "Snow.ssl"), ":RETURN 1;\n");
+			await api.gitStage(["Level.ssl", "Rain.ssl", "Snow.ssl"].map((name) => join(gauges, name)));
+			expect(own()).toBe("M  Level.ssl\n M Rain.ssl\nM  gauges/Level.ssl\nM  gauges/Rain.ssl\nA  gauges/Snow.ssl");
+			await api.gitUnstage([join(gauges, "Rain.ssl"), join(gauges, "Snow.ssl")]);
+			await api.gitDiscard(join(gauges, "Rain.ssl"));
+			expect(own()).toBe("M  Level.ssl\n M Rain.ssl\nM  gauges/Level.ssl\n?? gauges/Snow.ssl");
+			expect(trashed).toEqual([]);
+			// The folder open by itself, it is its own repository's file again.
+			await api.addWorkspaceFolder(gauges);
+			await api.gitStage([join(gauges, "Snow.ssl")]);
+			expect([own(), says()[1]![1]]).toEqual(["M  Level.ssl\n M Rain.ssl\nM  gauges/Level.ssl\n?? gauges/Snow.ssl", "MM Level.ssl\n M Rain.ssl\nA  Snow.ssl"]);
+		} finally {
+			await dispose();
+		}
+	}, 30_000);
+
 	test("routes independent repos separately and locks shared repo when any participating folder is read-only", async () => {
 		const base = makeTempDir();
 		const repo1 = join(base, "repo1");

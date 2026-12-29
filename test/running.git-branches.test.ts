@@ -236,12 +236,13 @@ test("a merge leaves the panel that is in front, a finished branch gets a commit
 	await app.until("it is merged", () => app.git("log", "-1", "--format=%P") === `${main} ${snow}`);
 	await app.saved("AGENTS.md", `${WELLS["AGENTS.md"]}-- More\n`);
 	await app.sees("Merged WL-8-snow into main: 1 commit.");
-	expect(await panel(app)).toBe("Explorer");
 
 	const merged = tip("main");
 	writeFileSync(app.path(".git/hooks/pre-merge-commit"), "#!/bin/sh\necho 'Not on a Friday' >&2\nexit 1\n", { mode: 0o755 });
 	await app.command("Git: Merge Branch…");
 	await app.sees("Merge into main");
+	// By now all is over that the merge before has brought with it.
+	expect(await panel(app)).toBe("Explorer");
 	await app.type("rain");
 	await app.keys("enter");
 	await app.sees("v1.2/rain is merged and staged, but git did not commit it. Commit it, or give the merge up. git said: Not on a Friday");

@@ -35,6 +35,11 @@ async function listen(said: (line: string) => void, gone: () => void) {
 
 async function host() {
 	const { startWebHost } = await import("../src/bun/web");
+	// As where the system has no file watch left. A private limit cannot be set on every system, and a real one is everybody's.
+	if (process.env.SSL_STUDIO_NO_WATCHES)
+		(await import("../src/bun/workspace")).WorkspaceFiles.watchWith = (() => {
+			throw Object.assign(new Error("ENOSPC: no space left on device, watch"), { code: "ENOSPC" });
+		}) as never;
 	const [port, page, ...folders] = given;
 	const { server, backend, stop } = startWebHost({ port: Number(port), dist: page!, folder: folders.length > 1 ? folders : folders[0]! });
 	/** What the page asked for that is not answered yet: the app is closed once what it wrote last is on the disk. */

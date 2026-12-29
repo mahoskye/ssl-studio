@@ -86,7 +86,7 @@ import {
 	shouldUpdateDefaultMode,
 } from "../src/shared/viewModes";
 import { ICON } from "../src/view/icons";
-import { bindable, displayKey, displayKeyForPlatform, effectiveKeys, keyNamesForPlatform, MAC_PHYSICAL_CTRL_KEYS, rebind, shellKeysLabel, unbind } from "../src/view/keys";
+import { bindable, displayKey, displayKeyForPlatform, effectiveKeys, editorKeyOfBoth, keyNamesForPlatform, MAC_PHYSICAL_CTRL_KEYS, rebind, shellKeysLabel, unbind } from "../src/view/keys";
 import {
 	ACTIVITY,
 	BOTTOM_MIN,
@@ -626,10 +626,16 @@ describe("MenuBar, ContextMenu, QuickPick, DialogQueue & StatusBar Contracts", (
 	});
 
 	test("[REQ-13] on a Mac a press with Ctrl and Cmd held together is the editor's or the system's, never the window's", () => {
-		const press = (key: string, more: object) => keyNamesForPlatform({ key, code: `Key${key.toUpperCase()}`, ...more }, true);
-		expect(press("g", { ctrlKey: true, metaKey: true })).toEqual([]);
-		expect(press("f", { ctrlKey: true, metaKey: true, shiftKey: true })).toEqual([]);
-		expect(press("g", { metaKey: true })).toEqual(["cmd+g", "ctrl+g"]);
+		const both = { ctrlKey: true, metaKey: true };
+		for (const [key, code, name] of [["g", "KeyG", "g"], ["ArrowUp", "ArrowUp", "arrowup"], ["4", "Digit4", "4"], ["F7", "F7", "f7"], ["-", "Minus", "-"], ["Enter", "Enter", "enter"], [" ", "Space", "space"]] as const)
+			for (const held of [{}, { shiftKey: true }, { altKey: true }, { altKey: true, shiftKey: true }]) {
+				const press = { key, code, ...both, ...held };
+				const by = `${"altKey" in held ? "alt+" : ""}${"shiftKey" in held ? "shift+" : ""}${name}`;
+				// The window has none of them. By name it is one for the editor alone, as the editor names its own.
+				expect([by, keyNamesForPlatform(press, true), editorKeyOfBoth(press, true)]).toEqual([by, [], `cmd+ctrl+${by}`]);
+				expect([by, editorKeyOfBoth(press, false), editorKeyOfBoth({ ...press, metaKey: false }, true), editorKeyOfBoth({ ...press, ctrlKey: false }, true)]).toEqual([by, undefined, undefined, undefined]);
+			}
+		expect(keyNamesForPlatform({ key: "g", code: "KeyG", metaKey: true }, true)).toEqual(["cmd+g", "ctrl+g"]);
 		// Elsewhere the Windows key held beside Ctrl changes nothing.
 		expect(keyNamesForPlatform({ key: "g", code: "KeyG", ctrlKey: true, metaKey: true }, false)).toEqual(["ctrl+g"]);
 	});

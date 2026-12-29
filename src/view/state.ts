@@ -3852,7 +3852,7 @@ export async function heldFromBefore(to: string): Promise<boolean> {
 }
 
 /** A file or folder went to the trash: its tabs close, except those holding edits nobody saved. */
-export function fileRemoved(removed: string) {
+export function fileRemoved(removed: string, how = `moved to ${OS.theBin}`) {
 	removed = canonical(removed);
 	if (isCallGraphScriptPath(removed)) scriptsChanged.fire(removed);
 	if (/\.plan\.md$/i.test(removed)) {
@@ -3869,7 +3869,7 @@ export function fileRemoved(removed: string) {
 			setState((s) => {
 				s.conflicts[path] = "gone";
 			});
-			notifyMarked("gone", [path], `${baseName(path)} was moved to ${OS.theBin}. Its unsaved edits are still open: save to put the file back.`);
+			notifyMarked("gone", [path], `${baseName(path)} was ${how}. Its unsaved edits are still open: save to put the file back.`);
 			continue;
 		}
 		// From the last group back: a group left empty goes, and those after it move up a place.
@@ -4657,6 +4657,7 @@ export async function fileChangedOnDisk(changed: string, options?: { deferTree?:
 	const doc = docs.get(path);
 	// A folder that is moved or renamed is told of by its own name alone: what is open of it is looked at too.
 	if (!doc) for (const open of [...docs.keys()]) if (open !== path && isInside(path, open)) void fileChangedOnDisk(open, { deferTree: true });
+	if (workspaceFolders(curWs).some((folder) => canonical(folder.path) === path)) session.folderReplaced(path);
 	// The kinds of file the server asks to be told about.
 	const script = isScript(path);
 	const planCompanion = /\.plan\.md$/i.test(path);

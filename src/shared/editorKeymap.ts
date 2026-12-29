@@ -125,9 +125,8 @@ const MAC_ARROWS: Record<string, string> = { "↑": "UpArrow", "↓": "DownArrow
 
 /** One key press of the editor's, named as the shell names a press ("ctrl+shift+d"). Null for a key with no name here. */
 function chordName(chord: EditorChord, mac: boolean): string | null {
-	// Off a Mac the shell reads the Windows key as Ctrl, and the editor does not: such a key has no one name. Nor
-	// has one held with Cmd and the Ctrl key both, on a Mac: the shell's names have one of the two.
-	if (!chord.keyLabel || (chord.metaKey && (!mac || chord.ctrlKey))) return null;
+	// Off a Mac the shell reads the Windows key as Ctrl, and the editor does not: such a key has no one name.
+	if (!chord.keyLabel || (chord.metaKey && !mac)) return null;
 	const label = MAC_ARROWS[chord.keyLabel] ?? chord.keyLabel;
 	let key: string | undefined;
 	if (/^[A-Z]$/.test(label)) key = label.toLowerCase();
@@ -139,7 +138,7 @@ function chordName(chord: EditorChord, mac: boolean): string | null {
 	}
 	if (!key) return null;
 	// On a Mac, Cmd and the Ctrl key are two keys; elsewhere either is "ctrl" to the shell.
-	const first = chord.metaKey ? "cmd+" : chord.ctrlKey ? "ctrl+" : "";
+	const first = `${chord.metaKey ? "cmd+" : ""}${chord.ctrlKey ? "ctrl+" : ""}`;
 	return `${first}${chord.altKey ? "alt+" : ""}${chord.shiftKey ? "shift+" : ""}${key}`;
 }
 

@@ -781,6 +781,12 @@ export class LspSession {
 		if (this.readyFlag) this.client.notify("workspace/didChangeWatchedFiles", { changes: [{ uri: monaco.Uri.file(path).toString(), type: exists ? 2 : 3 }] });
 	}
 
+	/** Another folder stands in the place of this one, or none: the server forgets what was in it, and reads what is there now. */
+	folderReplaced(path: string) {
+		const uri = monaco.Uri.file(path).toString();
+		if (this.readyFlag) this.client.notify("workspace/didChangeWatchedFiles", { changes: [{ uri, type: 3 }, { uri, type: 1 }] });
+	}
+
 	/** The server's syntax tree for text not in any editor. */
 	async scratchTree(text: string): Promise<any[]> {
 		await this.ready();

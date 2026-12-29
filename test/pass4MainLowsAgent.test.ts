@@ -812,7 +812,7 @@ describe("B8-8: a reply's task list shows its boxes, drawn, and no input of any 
 		for (const many of ["<svg> level\n\n", "<!-- level\n\n", "<style>\n\nlevel\n\n", '<b title="level\n\n', "<b a\n\n"]) expect([many, growth((n) => many.repeat(n), replyMarkup) < LINEAR]).toEqual([many, true]);
 	});
 
-	test("a picture that a reply writes is a link to it with what the reply calls it, and nothing loads by itself", () => {
+	test("a picture that a reply writes is a link to it with what the reply calls it, and in a link or without an address its words alone", () => {
 		for (const [text, html] of [
 			["The curve: ![Depth of \"G-7\" & co](docs/img/depth.png)", '<p>The curve: <a href="docs/img/depth.png">Picture: Depth of &quot;G-7&quot; &amp; co</a></p>\n'],
 			// One that is called nothing goes by its file.
@@ -820,6 +820,15 @@ describe("B8-8: a reply's task list shows its boxes, drawn, and no input of any 
 			["![ ][curve]\n\n[curve]: https://example.org/a/curve.png", '<p><a href="https://example.org/a/curve.png">Picture: curve.png</a></p>\n'],
 			// In a link it is the words of that link.
 			["[![Depth](depth.png)](docs/wells.md)", '<p><a href="docs/wells.md">Picture: Depth</a></p>\n'],
+			["[**![Depth](depth.png)** and ~~*![](dry.png)*~~ of G-7](docs/wells.md)", '<p><a href="docs/wells.md"><strong>Picture: Depth</strong> and <del><em>Picture: dry.png</em></del> of G-7</a></p>\n'],
+			['<a href="docs/wells.md">see **![Depth](depth.png)**</a> ![Rain](rain.png)', '<p><a href="docs/wells.md">see <strong>Picture: Depth</strong></a> <a href="rain.png">Picture: Rain</a></p>\n'],
+			// A name is read as a person wrote it, and what is asked of a server is no part of it. An address stays as it is.
+			["![](docs/depth%20of%20g7.png?v=2#top)", '<p><a href="docs/depth%20of%20g7.png?v=2#top">Picture: depth of g7.png</a></p>\n'],
+			["![](<level 100%.png>)", '<p><a href="level 100%.png">Picture: level 100%.png</a></p>\n'],
+			['![Snow](https://example.org/snow.png?at="G-7"&of=2)', '<p><a href="https://example.org/snow.png?at=&quot;G-7&quot;&amp;of=2">Picture: Snow</a></p>\n'],
+			// Written into the reply as data, or without an address, it leads nowhere.
+			["![](data:image/png;base64,iVBORw0KGgo=) ![Curve](data:image/png;base64,iVBORw0KGgo=)", "<p>Picture Picture: Curve</p>\n"],
+			["![]() ![Depth]()", "<p>Picture Picture: Depth</p>\n"],
 			["`![Depth](depth.png)`", "<p><code>![Depth](depth.png)</code></p>\n"],
 		]) expect([text, replyMarkup(text!)]).toEqual([text, html]);
 		expect(REPLY_PURIFY_CONFIG.FORBID_TAGS).toContain("img");

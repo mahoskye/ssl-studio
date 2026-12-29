@@ -17,7 +17,7 @@ import {
 	watch,
 	type FSWatcher,
 } from "node:fs";
-import { cp, open, rm, writeFile } from "node:fs/promises";
+import { cp, open, rm, stat, writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Entry, FileText, SearchHit, SearchScan } from "../shared/protocol";
@@ -511,6 +511,28 @@ export function isGitState(rel: string): boolean {
 
 const isGitStateFile = (name: string) => name === "HEAD.lock" || /^(index|[A-Z_]*HEAD|packed-refs|refs\/.+|rebase-(merge|apply)(\/.*)?)$/.test(name) && !name.endsWith(".lock");
 
+const attempt = <T>(step: () => T): T | undefined => {
+	try {
+		return step();
+	} catch {
+		return undefined;
+	}
+};
+
+/** Which folder stands at a path, whatever its name: "" where there is none. */
+function whichFolder(path: string): string {
+	const at = statSync(path, { bigint: true, throwIfNoEntry: false });
+	return at?.isDirectory() ? `${at.dev} ${at.ino}` : "";
+}
+
+/** The system's reason for not telling of a folder. "No space left on device" is how Linux says that no watch is left, and it reads as if the disk were full. */
+function whyNotWatched(e: unknown): string {
+	const { code, message } = (e ?? {}) as { code?: string; message?: string };
+	if (code === "ENOSPC") return "no file watch is left. How many one user may have is set by fs.inotify.max_user_watches.";
+	if (code === "EMFILE" && process.platform === "linux") return "no file watcher is left. How many one user may have is set by fs.inotify.max_user_instances.";
+	return (message ?? String(e)).replace(/, watch '.*'$/, "").replace(/\.?$/, ".");
+}
+
 /** The folder git keeps its own files in, where it is not below `root`: of a folder inside a repository, or of a worktree. */
 export function gitFolderOutside(root: string): string | null {
 	for (let dir = root; ; dir = dirname(dir)) {
@@ -529,7 +551,13 @@ export class WorkspaceFiles {
 	readonly root: string;
 	readonly realRoot: string;
 	private watcher?: FSWatcher;
-	private _unwatched = false;
+	private _unwatched?: string;
+	/** Which folder it was that is watched: another one may be put in its place, of which the system tells nothing. */
+	private watchedRoot = "";
+	/** Each file with its times and its size as it was looked at last, from when the system does not tell of all. */
+	private seen?: Map<string, string>;
+	private looking?: Promise<void>;
+	private onUnwatched?: () => void;
 	private gitWatcher?: FSWatcher;
 	private gitTimer?: ReturnType<typeof setTimeout>;
 	private watchTimer?: ReturnType<typeof setTimeout>;
@@ -1417,23 +1445,84 @@ export class WorkspaceFiles {
 		return done.count ? { before: file.text, after: done.text, count: done.count } : null;
 	}
 
-	/** Whether the system does not tell of every change in this folder (`onUnwatched` of `watch`). */
-	get unwatched(): boolean {
+	/** Why the system does not tell of every change in this folder (`onUnwatched` of `watch`), where it does not. */
+	get unwatched(): string | undefined {
 		return this._unwatched;
+	}
+
+	/** Whether the folder that was watched is gone, or another one stands in its place. The system tells nothing of that one. */
+	get wasReplaced(): boolean {
+		return this.watchedRoot !== whichFolder(this.root);
+	}
+
+	/** Whether what changed here has to be looked for. */
+	get late(): boolean {
+		return this._unwatched !== undefined || this.wasReplaced;
+	}
+
+	/** The files that changed since they were looked at last, came or went. All of them, where they never were. */
+	async changedSince(): Promise<string[]> {
+		await this.looking;
+		const before = this.seen ?? new Map<string, string>();
+		const now = await this.standing();
+		this.seen = now;
+		// That it has no watch for a folder the system may be still to say.
+		const refused = this._unwatched === undefined && this.refused();
+		if (refused) this.notWhole(refused);
+		return [...new Set([...before.keys(), ...now.keys()])].filter((path) => before.get(path) !== now.get(path));
+	}
+
+	private async standing(): Promise<Map<string, string>> {
+		const found = new Map<string, string>();
+		const paths = [...this.walk(this.root)];
+		for (let i = 0; i < paths.length; i += 100)
+			await Promise.all(paths.slice(i, i + 100).map((path) => stat(path).then((at) => found.set(path, `${at.mtimeMs} ${at.ctimeMs} ${at.size}`), () => {})));
+		return found;
+	}
+
+	/** The folders in which a change is told of: not the skipped ones, and of git's own the one that says where it stands. For the rest of it git is asked each time the window is come back to. */
+	private *toldOf(dir = this.root, rel = ""): Generator<string> {
+		yield dir;
+		// One that cannot be read, or is gone by now, has none.
+		const inside = attempt(() => readdirSync(dir, { withFileTypes: true })) ?? [];
+		for (const each of inside) {
+			const [path, below] = [join(dir, each.name), `${rel}${each.name}/`];
+			if (!each.isDirectory()) continue;
+			if (each.name === ".git") yield path;
+			else if (!shouldIgnoreWatchEvent("change", `${below}x`)) yield* this.toldOf(path, below);
+		}
+	}
+
+	/** What the system says where it has no watch for a folder that counts. One that is watched already it grants without another. */
+	private refused(): unknown {
+		for (const dir of this.toldOf())
+			try {
+				WorkspaceFiles.watchWith(dir, () => {}).on("error", () => {}).close();
+			} catch (e) {
+				// Not where the folder is gone by now, or is not to be read at all.
+				if (/^(ENOSPC|EMFILE)$/.test((e as { code?: string })?.code ?? "")) return e;
+			}
+	}
+
+	private notWhole(e: unknown) {
+		// Of a folder that is gone nothing comes late. When there is one again it is another one (`late`).
+		if (this._unwatched !== undefined || !whichFolder(this.root)) return;
+		// Without a watch left the system gives up at the first folder, which may be of git's own store, and names only that.
+		if ((e as { code?: string })?.code === "ENOSPC" && !this.refused()) return;
+		this._unwatched = whyNotWatched(e);
+		if (!this.seen) this.looking = this.standing().then((found) => void (this.seen = found));
+		this.onUnwatched?.();
 	}
 
 	/**
 	 * Tells of each file that changes, and with `onGit` that git has something else to tell, whoever ran it. `onUnwatched`
-	 * hears, with the system's reason, that not every change will be told of. Linux gives out a limited number of watches,
+	 * hears that not every change will be told of (`unwatched` says why). Linux gives out a limited number of watches,
 	 * one for each folder within: with too few left some folders are watched, and of the others nothing is heard.
 	 */
-	watch(onChange: (path: string) => void, onGit?: () => void, onUnwatched?: (why: string) => void) {
+	watch(onChange: (path: string) => void, onGit?: () => void, onUnwatched?: () => void) {
 		this.close();
-		const notWhole = (e: unknown) => {
-			if (this._unwatched) return;
-			this._unwatched = true;
-			onUnwatched?.(String((e as Error)?.message ?? e));
-		};
+		this.watchedRoot = whichFolder(this.root);
+		this.onUnwatched = onUnwatched;
 		// One command of git's touches several of its files.
 		const gitSoon = () => {
 			clearTimeout(this.gitTimer);
@@ -1491,11 +1580,11 @@ export class WorkspaceFiles {
 			});
 			// What is watched of it goes on being told of.
 			watcher.on("error", (e) => {
-				if (this.watcher === watcher) notWhole(e);
+				if (this.watcher === watcher) this.notWhole(e);
 			});
 			this.watcher = watcher;
 		} catch (e) {
-			notWhole(e);
+			this.notWhole(e);
 		}
 	}
 
@@ -1526,6 +1615,6 @@ export class WorkspaceFiles {
 		this.askedAgain.clear();
 		this.watcher?.close();
 		this.watcher = undefined;
-		this._unwatched = false;
+		this._unwatched = undefined;
 	}
 }

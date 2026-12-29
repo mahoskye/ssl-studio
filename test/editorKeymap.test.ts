@@ -98,8 +98,8 @@ describe("one of the editor's keys, named as the shell names keys", () => {
 		expect(editorKeyName([chord("J", { metaKey: true })], true)).toBe("cmd+j");
 		expect(editorKeyName([chord("M", { ctrlKey: true })], true)).toBe("ctrl+m");
 		expect(editorKeyName([chord("↑", { metaKey: true, shiftKey: true })], true)).toBe("cmd+shift+arrowup");
-		// Held with Cmd and Ctrl both (Sublime Text's "move line" there): the shell's names have no way to say it.
-		expect(editorKeyName([chord("↑", { metaKey: true, ctrlKey: true })], true)).toBeNull();
+		// Held with Cmd and Ctrl both, as Sublime Text's "move line" is there. The window has no such key, and the editor's are listed and changed by this name.
+		expect(editorKeyName([chord("↑", { metaKey: true, ctrlKey: true, altKey: true })], true)).toBe("cmd+ctrl+alt+arrowup");
 	});
 
 	test("is shown, with Shift, by the key itself", () => {
