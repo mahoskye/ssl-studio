@@ -5,27 +5,11 @@ import { isCatalog } from "./projectDocs";
 import type { DocFile } from "./protocol";
 import { extractQueriedTablesFromSql, parseCreateTables, sqlTablesToMarkdown } from "./sqlSchema";
 import { room, type ContextBudget } from "./contextBudget";
+import { codeLines } from "./markdownCode";
 import { byName } from "./nameOrder";
 
 const SCHEMA_EXT_RE = /\.(md|markdown|sql|ddl|pks|pkb)$/i;
 const DROPPED_NOTE_RE = /\[deprecated\s*\/\s*dropped in sql\]/i;
-
-type FenceState = { ch: string; len: number } | null;
-
-function updateFenceState(line: string, fence: FenceState): FenceState {
-	const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
-	if (!m) return fence;
-	const marker = m[1]!;
-	const rest = m[2]!.trim();
-	if (!fence) {
-		if (marker[0] === "`" && rest.includes("`")) return fence;
-		return { ch: marker[0]!, len: marker.length };
-	}
-	if (marker[0] === fence.ch && marker.length >= fence.len && !rest) {
-		return null;
-	}
-	return fence;
-}
 
 /** Returns canonical lookup names (table stem, title, qualified/bare names, and multi-table `schemaObjects`) for one schema DocFile. */
 export function schemaDocKeys(file: DocFile): string[] {
@@ -98,15 +82,10 @@ export function extractSchemaColumns(doc: DocFile, content: string): SchemaColum
 
 	const subHeadingRe = /^(?:columns?|fields?|foreign\s+keys?|indexes?|indices|keys?|constraints?|triggers?|notes?|rules?|usage|examples?|history|relationships?)$/i;
 	let inNonColumnSub = false;
-	let fence: FenceState = null;
+	const inCode = codeLines(body);
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i]!;
-		const nextFence = updateFenceState(line, fence);
-		if (nextFence !== fence) {
-			fence = nextFence;
-			continue;
-		}
-		if (fence) continue;
+		if (inCode(i)) continue;
 		const hm = /^#{1,3}\s+`?([A-Za-z_][\w$. ]{1,64})`?\s*$/.exec(line.trim());
 		if (hm) {
 			const hText = hm[1]!.trim();
@@ -223,16 +202,13 @@ export function extractSchemaPreview(doc: DocFile, content: string, maxRows = 16
 	let tableRows = 0;
 	let tableTotalRows = 0;
 	let inTable = false;
-	let fence: FenceState = null;
+	const inCode = codeLines(body);
 	for (let idx = 0; idx < lines.length; idx++) {
 		const line = lines[idx]!;
-		const nextFence = updateFenceState(line, fence);
-		if (nextFence !== fence) {
-			fence = nextFence;
+		if (inCode(idx)) {
 			if (inTable) break;
 			continue;
 		}
-		if (fence) continue;
 		const trimmed = line.trim();
 		if (trimmed.startsWith("|")) {
 			if (!inTable) {

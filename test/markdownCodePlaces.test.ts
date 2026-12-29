@@ -2,6 +2,12 @@ import { expect, test } from "bun:test";
 import { inflateRawSync } from "node:zlib";
 import { markdownToDocx } from "../src/bun/docx";
 import { demoteMarkdownHeadings, markdownToJira, parseTestRunDocument, transformMarkdownFootnotes } from "../src/shared/docExport";
+import { findCodeCitations, refreshCitationExcerpt } from "../src/shared/codeCitations";
+import { rewriteHeadingReferences } from "../src/shared/docLinks";
+import { markdownStats, nextFootnoteNumber } from "../src/shared/markdownEdit";
+import type { DocFile } from "../src/shared/protocol";
+import { extractSchemaColumns, extractSchemaPreview } from "../src/shared/schemaIndex";
+import { extractSection } from "../src/shared/workContext";
 
 const lf = (...lines: string[]) => lines.join("\n");
 /** Code that begins on the line of an item, and code four blanks in: each says a heading, a footnote and more that are none. */
@@ -54,4 +60,40 @@ test("headings, footnotes and the table of a test run are found below code of an
 	expect(noted).toContain("1. By night.");
 	const run = `---\ntype: test-run\n---\n${CODE}\n| Case | Result |\n| --- | --- |\n| W-1 | pass |\n`;
 	expect(parseTestRunDocument("docs/run.md", run)?.cases.map((one) => one.caseId)).toEqual(["W-1"]);
+});
+
+test("a section, a count of words and the next footnote go by what stands outside the code of an item", () => {
+	const text = `# Answer\n\n${CODE}\nIt rose.[^2]\n\n## The next\n\nMore.\n`;
+	expect(extractSection(text, "Answer")).toBe(`${CODE}\nIt rose.[^2]`);
+	expect(extractSection(text, "not a heading")).toBe("");
+	expect(markdownStats("- ```\n  one two\n  ```\n\nThe mill\n\n> ```\n> three\n> ```\n").words).toBe(2);
+	expect(nextFootnoteNumber("- ```\n  a[^7]\n  ```\n\nIt rose.[^2]\n")).toBe(3);
+});
+
+test("the columns of a table are read below code in an item that nobody ended", () => {
+	const doc = { group: "schema", name: "WELLS.md", path: "/ws/docs/schema/WELLS.md", exists: true, title: "WELLS" } as DocFile;
+	const text = "# WELLS\n\n- ```sql\n  select 1\n\n| Column | Type |\n| --- | --- |\n| DEPTH | number |\n";
+	expect(extractSchemaColumns(doc, text).map(({ name }) => name)).toEqual(["DEPTH"]);
+	expect(extractSchemaPreview(doc, text)).toContain("| DEPTH |");
+});
+
+test("a link to a heading follows its new name below code in an item, and not in it", () => {
+	const see = "See [the weir](#weir).";
+	const renamed = rewriteHeadingReferences(`- a\n  - \`\`\`\n    ${see}\n    \`\`\`\n\n${see}\n`, {
+		isSameDoc: true,
+		matchesDocHref: () => false,
+		matchesWikiTarget: () => false,
+		oldHeading: "Weir",
+		oldAnchor: "weir",
+		newHeading: "Mill",
+		newAnchor: "mill",
+	});
+	expect(renamed).toEqual({ text: `- a\n  - \`\`\`\n    ${see}\n    \`\`\`\n\nSee [the weir](#mill).\n`, count: 1 });
+});
+
+test("lines of a script quoted in an item are compared and renewed without the room they stand in", () => {
+	const text = "- a\n  - See [the level](level.ssl#L1-L2).\n\n    ```ssl\n    old := 1;\n    ```\n\nafter\n";
+	const [citation] = findCodeCitations(text);
+	expect(citation!.snippet).toBe("old := 1;");
+	expect(refreshCitationExcerpt(text, citation!, "level := 2;\n\tstage := 3;\n")).toBe("- a\n  - See [the level](level.ssl#L1-L2).\n\n    ```ssl\n    level := 2;\n    \tstage := 3;\n    ```\n\nafter\n");
 });

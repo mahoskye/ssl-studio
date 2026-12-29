@@ -5,7 +5,7 @@ import { fenced } from "./catalog";
 import { scanQuotePrefix } from "./codeTokens";
 import { headingAnchor } from "./docTables";
 import { bodyOffset, frontMatter, plainMarkdown } from "./frontMatter";
-import { isFenceClose, matchFenceOpen, stripFencedBlocks, type FenceOpener } from "./markdownFences";
+import { codeLines } from "./markdownCode";
 import { tasks } from "./tasks";
 
 export type TextEditResult = {
@@ -753,19 +753,10 @@ export function upsertTocBlock(markdown: string): { text: string; updated: boole
 export function markdownStats(markdown: string): { words: number; tasksDone: number; tasksTotal: number } {
 	const body = frontMatter(markdown).body;
 	const lines = body.split(/\r?\n/);
-	let inFence: FenceOpener | null = null;
+	const inCode = codeLines(body);
 	let words = 0;
-	for (const line of lines) {
-		if (!inFence) {
-			const opened = matchFenceOpen(line);
-			if (opened) {
-				inFence = opened;
-				continue;
-			}
-		} else {
-			if (isFenceClose(line, inFence)) inFence = null;
-			continue;
-		}
+	for (const [i, line] of lines.entries()) {
+		if (inCode(i)) continue;
 		const clean = line
 			.replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
 			.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
@@ -784,7 +775,9 @@ export function markdownStats(markdown: string): { words: number; tasksDone: num
 
 /** Returns the next unused positive numeric footnote index (`[^N]`), skipping YAML frontmatter and fenced code blocks. */
 export function nextFootnoteNumber(markdown: string): number {
-	const prose = stripFencedBlocks(frontMatter(markdown).body);
+	const inCode = codeLines(markdown);
+	const properties = frontMatter(markdown).lines;
+	const prose = markdown.split("\n").filter((_, i) => i >= properties && !inCode(i)).join("\n");
 	let max = 0;
 	for (const m of prose.matchAll(/\[\^(\d+)\]/g)) {
 		const n = Number(m[1]);

@@ -6638,25 +6638,11 @@ export function renameProseTagInMarkdown(text: string, oldTag: string, newTag: s
 	const esc = cleanOld.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 	const proseRe = new RegExp(`(^|[\\s([{"'.,;:])#${esc}(?=$|[\\s)\\]}"'.,;:!?])`, "gi");
 	const lines = bodyPart.split(/(\r?\n)/);
-	let inFence: { ch: string; len: number } | null = null;
+	const inCode = codeLines(bodyPart);
 	let inHtmlComment = false;
 	for (let i = 0; i < lines.length; i += 2) {
 		const ln = lines[i]!;
-		const fm = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(ln);
-		if (fm) {
-			const ch = fm[1]![0]!;
-			const len = fm[1]!.length;
-			const rest = fm[2] ?? "";
-			if (!inFence) {
-				if (!(ch === "`" && rest.includes("`"))) inFence = { ch, len };
-				continue;
-			}
-			if (ch === inFence.ch && len >= inFence.len && /^[ \t]*$/.test(rest)) {
-				inFence = null;
-			}
-			continue;
-		}
-		if (inFence) continue;
+		if (inCode(i / 2)) continue;
 		const ranges: [number, number][] = [];
 		let scanFrom = 0;
 		if (inHtmlComment) {
@@ -8109,22 +8095,10 @@ export function applyApprovalToMarkdown(
 	const lines = next.split(/\r?\n/);
 	const fmLines = frontMatter(next).lines;
 	let headingIdx = -1;
-	let fenceChar = "";
-	let fenceLen = 0;
+	const inCode = codeLines(next);
 	for (let i = fmLines; i < lines.length; i++) {
 		const ln = lines[i]!;
-		const fm = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(ln);
-		if (fm) {
-			if (!fenceChar) {
-				fenceChar = fm[1]![0]!;
-				fenceLen = fm[1]!.length;
-			} else if (fm[1]![0] === fenceChar && fm[1]!.length >= fenceLen && /^[ \t]*$/.test(ln.slice(fm[0].length))) {
-				fenceChar = "";
-				fenceLen = 0;
-			}
-			continue;
-		}
-		if (fenceChar) continue;
+		if (inCode(i)) continue;
 		if (/^[ \t]{0,3}##[ \t]+Revision\s+History\b/i.test(ln)) {
 			headingIdx = i;
 			break;
@@ -8665,22 +8639,10 @@ function extractUncheckedChecklistLines(markdown: string): { line: number; text:
 	const fmLines = frontMatter(markdown).lines;
 	const lines = markdown.split(/\r?\n/);
 	const out: { line: number; text: string; raw: string }[] = [];
-	let fenceChar = "";
-	let fenceLen = 0;
+	const inCode = codeLines(markdown);
 	for (let i = fmLines; i < lines.length; i++) {
 		const raw = lines[i]!;
-		const fm = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(raw);
-		if (fm) {
-			if (!fenceChar) {
-				fenceChar = fm[1]![0]!;
-				fenceLen = fm[1]!.length;
-			} else if (fm[1]![0] === fenceChar && fm[1]!.length >= fenceLen && /^[ \t]*$/.test(raw.slice(fm[0].length))) {
-				fenceChar = "";
-				fenceLen = 0;
-			}
-			continue;
-		}
-		if (fenceChar) continue;
+		if (inCode(i)) continue;
 		const m = /^[ \t]*[-*+][ \t]+\[ \][ \t]+(.+)$/.exec(raw);
 		if (m && m[1]!.trim()) {
 			out.push({ line: i + 1, text: m[1]!.trim(), raw });
@@ -8756,23 +8718,11 @@ export function splitParentTicketChecklist(
 	const linkLine = `- Split to [[${childKey}]]: ${childTitle}`;
 	let notesIdx = -1;
 	let sectionEnd = lines.length;
-	let fenceChar = "";
-	let fenceLen = 0;
+	const inCode = codeLines(markdown);
 	for (let i = frontMatter(markdown).lines; i < lines.length; i++) {
 		if (gone.has(i)) continue;
 		const raw = lines[i]!.text;
-		const fence = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(raw);
-		if (fence) {
-			if (!fenceChar) {
-				fenceChar = fence[1]![0]!;
-				fenceLen = fence[1]!.length;
-			} else if (fence[1]![0] === fenceChar && fence[1]!.length >= fenceLen && /^[ \t]*$/.test(raw.slice(fence[0].length))) {
-				fenceChar = "";
-				fenceLen = 0;
-			}
-			continue;
-		}
-		if (fenceChar) continue;
+		if (inCode(i)) continue;
 		if (notesIdx < 0) {
 			if (/^[ \t]{0,3}##[ \t]+Notes\b/i.test(raw)) notesIdx = i;
 		} else if (/^[ \t]{0,3}#{1,2}[ \t]+/.test(raw)) {
