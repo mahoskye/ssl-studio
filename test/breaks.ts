@@ -27725,6 +27725,17 @@ export const breaks: readonly Break[] = [
 		test: "test/gitWaits.test.ts",
 		name: "[REQ-21] where several folders of the project lie in one repository, a step on a file is done also when another one of them is taken out of the project meanwhile",
 	},
+	{
+		task: "commit",
+		what: "A second press right after a part was staged stages that part again, and nothing of the next one",
+		spec: "source-control-and-review",
+		id: "REQ-27",
+		file: "src/shared/stageParts.ts",
+		find: "changes.every(differs) && ",
+		replace: "",
+		test: "test/stageParts.test.ts",
+		name: "[REQ-27] the changes of a text before do not fit the one after it",
+	},
 ];
 
 /** A file's text with the break in it. */
