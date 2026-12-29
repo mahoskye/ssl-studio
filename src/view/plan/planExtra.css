@@ -28,6 +28,31 @@ button.plan-text-ticket:hover {
 	background: color-mix(in srgb, var(--accent) 14%, var(--side-bg));
 }
 
+.plan-text-ticket-place {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+}
+
+button.plan-text-ticket.none {
+	border-style: dashed;
+	background: transparent;
+	font-weight: 500;
+}
+
+.plan-text-ticket-change {
+	display: inline-flex;
+	align-items: center;
+	padding: 3px;
+	border-radius: var(--radius-sm);
+	color: var(--muted);
+}
+
+.plan-text-ticket-change:hover {
+	color: var(--strong-fg);
+	background: var(--hover);
+}
+
 /* Selected-node Linked docs inspector section in Palette */
 .plan-node-docs {
 	gap: 6px;

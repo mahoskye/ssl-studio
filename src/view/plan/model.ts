@@ -323,6 +323,12 @@ function nextLabel(plan: Plan, id: string) {
 	return `option ${n}`;
 }
 
+/** Whether a way out of a question still asks for its word: it has none, or only the number that `nextLabel` gave it. */
+export function asksForWord(plan: Plan, way: { from: string; to: string }): boolean {
+	const edge = plan.edges.find((e) => e.from === way.from && e.to === way.to);
+	return Boolean(edge) && nodeOf(plan, way.from)?.kind === "decision" && /^(option \d+)?$/.test(typeof edge!.label === "string" ? edge!.label.trim() : "");
+}
+
 function make(plan: Plan, kind: NodeKind, text: string, near?: PlanNode, ref?: string): PlanNode {
 	return { id: nextId(plan), kind, text, ...(ref ? { ref } : {}), ...(near?.group ? { group: near.group } : {}) };
 }
@@ -385,7 +391,11 @@ export const toEnd = (plan: Plan, id: string): Plan => {
 	return { ...rest, edges: rest.edges.filter((e) => e.from !== id) };
 };
 
-/** Another way out. A step becomes a decision; the new branch runs to the first end. */
+/**
+ * Another way out. A step becomes a decision. The step of the new way stays open: where the process goes on from there is
+ * not known, and an end taken for it would say something wrong in a chart with several. The check names it until it goes
+ * on (`plan-dead-end`), and `meetsAgain` has a place to offer.
+ */
 export function addBranch(plan: Plan, id: string, kind: NodeKind = "step", text?: string, ref?: string): Edit | null {
 	const at = nodeOf(plan, id);
 	if (!at || (at.kind !== "step" && at.kind !== "decision")) return null;
@@ -397,19 +407,43 @@ export function addBranch(plan: Plan, id: string, kind: NodeKind = "step", text?
 	const edges = plan.edges.map((e) => (e === first ? { ...e, label: "yes" } : e));
 	const nodes = plan.nodes.map((n) => (n.id === id ? { ...n, kind: "decision" as const } : n));
 	const after = { ...plan, nodes, edges };
-	const end = plan.nodes.find((n) => n.kind === "end");
-	return {
-		plan: {
-			...after,
-			nodes: [...nodes, node],
-			edges: [
-				...edges,
-				{ from: id, to: node.id, label: nextLabel(after, id) },
-				...(kind !== "end" && end ? [{ from: node.id, to: end.id }] : []),
-			],
-		},
-		select: node.id,
+	return { plan: { ...after, nodes: [...nodes, node], edges: [...edges, { from: id, to: node.id, label: nextLabel(after, id) }] }, select: node.id };
+}
+
+/**
+ * Where an open step can lead on to: the place where the paths meet again, as the other ways out of its question tell it.
+ * That is the first step that all of them go through on their way to an end and at which another path arrives too, or the
+ * only end they come to. A step that some paths go past is none: a report that every bad line comes to says nothing of
+ * the good one. An end that a way goes straight to, of several in the chart, is the outcome of that way and no place to
+ * meet.
+ */
+export function meetsAgain(plan: Plan, id: string): string | null {
+	const at = nodeOf(plan, id);
+	if (!at || (at.kind !== "step" && at.kind !== "call") || outOf(plan, id).length) return null;
+	// Up from the step to the nearest place that other ways leave as well.
+	const own = new Set([id]);
+	const leaves = (from: string) => outOf(plan, from).map((e) => e.to).filter((to) => !own.has(to) && to !== from);
+	for (const step of own) if (step === id || !leaves(step).length) for (const { from } of into(plan, step)) own.add(from);
+	const question = [...own].find((step) => leaves(step).length);
+	if (!question) return null;
+	/** What is come to from these without the question, and without `past`: the nearest first. */
+	const ahead = (starts: string[], past?: string) => {
+		const all = new Set(starts.filter((step) => step !== past));
+		for (const step of all) for (const { to } of outOf(plan, step)) if (to !== question && to !== past) all.add(to);
+		return all;
 	};
+	const others = leaves(question);
+	const reached = others.map((way) => ahead([way]));
+	if (reached.some((way) => way.has(id))) return null;
+	const isEnd = (to: string) => nodeOf(plan, to)?.kind === "end";
+	const outcome = (to: string) => isEnd(to) && others.includes(to) && plan.nodes.filter((n) => n.kind === "end").length > 1;
+	const meets = (to: string) => {
+		if (outcome(to) || !reached.every((way) => way.has(to)) || [...ahead(others, to)].some(isEnd)) return false;
+		// A loop that comes back to where it began is no other path.
+		const beyond = ahead([to]);
+		return isEnd(to) || into(plan, to).filter((e) => !beyond.has(e.from)).length > 1;
+	};
+	return [...reached[0]!].find((to) => nodeOf(plan, to) && meets(to)) ?? null;
 }
 
 /** A step that calls `ref`. `text` is what stands on it, the name itself where it is left out. */
@@ -767,10 +801,14 @@ export function setGroupOffset(plan: Plan, groupId: string, offset: PlanOffset |
 	};
 }
 
-/** Clears all manual node/stage offsets and edge wire tweaks so the chart returns cleanly to pure auto-layout. */
+/**
+ * Clears all manual node/stage offsets and edge wire tweaks so the chart returns cleanly to pure auto-layout, with its
+ * stages in their order. What of that is written into the file, `arrangedOn` says.
+ */
 export function resetPlanLayout(plan: Plan): Plan {
 	return {
 		...plan,
+		stagesInOrder: true,
 		groups: plan.groups.map((g) => {
 			if (!g.offset) return g;
 			const { offset: _old, ...rest } = g;

@@ -87,17 +87,26 @@ test("the plus signs of a chart add a step where they are, and one dragged to an
 	await name("Dry the glass");
 	// The one beside a step makes a question of it: what led on from it is its yes.
 	await app.click(await plus(app, "Mark it", 1));
-	await name("Tell the office");
+	await app.sees('textbox "The node\'s words" (= "New step", HAS THE KEYBOARD)');
+	await app.type("Tell the office");
+	await app.keys("enter");
+	await app.sees('textbox "The label of this way out" (= "no", HAS THE KEYBOARD)');
+	await app.keys("enter");
+	await chosen(app, "Tell the office, step");
 	await app.drag(await plus(app, "Tell the office"), await middle(app, named("Read the gauge")));
 	await chosen(app, way("Tell the office", "Read the gauge"));
-	await app.keys("mod+s");
+	// One that is drawn from a question asks for its word.
+	await app.drag(await plus(app, "Is it dry?"), await middle(app, named("Read the gauge")));
+	await app.sees('textbox "The label of this way out" (= "option 3", HAS THE KEYBOARD)');
+	await app.type("not sure");
+	await app.keys("enter", "mod+s");
 	await app.saved(PLAN, but(LEVELS,
 		[`"n4", "kind": "step"`, `"n4", "kind": "decision"`],
 		[`"text": "End" }`, `"text": "End" },\n    { "id": "n7", "kind": "step", "text": "Look again" },\n    { "id": "n8", "kind": "step", "text": "Dry the glass" },\n    { "id": "n9", "kind": "step", "text": "Tell the office" }`],
 		[`{ "from": "n2", "to": "n3" }`, `{ "from": "n8", "to": "n3" }`],
 		[`{ "from": "n3", "to": "n5", "label": "no" }`, `{ "from": "n3", "to": "n7", "label": "no" },\n    { "from": "n7", "to": "n5" }`],
 		[`{ "from": "n4",   "to": "n5" }`, `{ "from": "n4",   "to": "n5",   "label": "yes" }`],
-		[`{ "from": "n5", "to": "n6" }`, `{ "from": "n5", "to": "n6" },\n    { "from": "n2", "to": "n8" },\n    { "from": "n4", "to": "n9", "label": "no" },\n    { "from": "n9", "to": "n6" },\n    { "from": "n9", "to": "n2" }`]));
+		[`{ "from": "n5", "to": "n6" }`, `{ "from": "n5", "to": "n6" },\n    { "from": "n2", "to": "n8" },\n    { "from": "n4", "to": "n9", "label": "no" },\n    { "from": "n9", "to": "n2" },\n    { "from": "n3", "to": "n2", "label": "not sure" }`]));
 }));
 
 test("a shape dropped on an arrow and a script dropped on a step land there, and a file that is no step lands nowhere", inApp({ files: { ...WELLS, [PLAN]: LEVELS } }, async (app) => {

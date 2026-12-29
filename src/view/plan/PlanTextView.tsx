@@ -7,6 +7,7 @@ import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack }
 import { baseName, relativeTo } from "../../shared/paths";
 import { isCatalog, registryTitle } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
+import { titleOfTicket } from "../../shared/ticketRow";
 import { backend } from "../backend";
 import { regionColor } from "../editor/regions";
 import { Icon } from "../Icon";
@@ -14,6 +15,7 @@ import type { IconName } from "../icons";
 import { IconButton } from "../panels/Rows";
 import { docs } from "../project";
 import { notify, openFile, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { ticketNamed } from "../ticketPick";
 import { journeyDraft, pathSummary, shortPhrase, type PlanPath } from "./built";
 import { CODE_INDICATOR_WORDS, type CodeIndicator } from "./chart";
 import { resolveLinkedDocPath } from "./drift";
@@ -116,6 +118,8 @@ export function PlanTextView(props: {
 	codeStateOf: (id: string) => CodeIndicator;
 	troubleOf: (id: string) => string[] | undefined;
 	builderRequest?: TextTestBuilderRequest | null;
+	/** Asks for the plan's ticket out of those of the project. */
+	onChooseTicket?: () => Promise<void>;
 	/** Told once a request has opened the builder here, so the next text view is not handed it again. */
 	onBuilderRequestTaken?: (req: TextTestBuilderRequest) => void;
 	onSelectNode: (id: string | null) => void;
@@ -439,11 +443,13 @@ export function PlanTextView(props: {
 	});
 
 	const ticketText = () => (typeof props.plan.ticket === "string" ? props.plan.ticket.trim() : "");
-	const ticketDoc = createMemo(() => {
-		const key = ticketText();
-		if (!key) return null;
-		return docs().find((d) => d.group === "tickets" && d.exists && d.ticket?.toLowerCase() === key.toLowerCase()) ?? null;
-	});
+	const ticketDoc = createMemo(() => ticketNamed(ticketText()));
+	const ticketHint = () => {
+		const doc = ticketDoc();
+		if (doc) return `Open ticket ${[doc.ticket, titleOfTicket(doc)].filter(Boolean).join(": ")}`;
+		if (!ticketText()) return "Choose the ticket this plan is for";
+		return `${ticketText()} is not among the tickets of the project${props.readOnly ? "" : ". Click to choose another."}`;
+	};
 	const docKindTag = (d: DocFile): string => {
 		if (d.group === "knowledge") {
 			if (d.kind === "decisions") return "ADR";
@@ -871,24 +877,39 @@ export function PlanTextView(props: {
 				<header class="plan-text-header">
 					<div class="plan-text-title-row">
 						<h1>{props.plan.title || "Untitled plan"}</h1>
-						<Show when={ticketText()}>
-							<button
-								type="button"
-								class={["plan-text-ticket", { linked: Boolean(ticketDoc()) }]}
-								title={
-									ticketDoc()
-										? `Open ticket ${ticketDoc()!.ticket}${ticketDoc()!.title ? `: ${ticketDoc()!.title}` : ""}`
-										: `Ticket ${ticketText()} (not found in docs/tickets/)`
-								}
-								onClick={(e) => {
-									e.stopPropagation();
-									const td = ticketDoc();
-									if (td) void openFile(td.path);
-									else notify(`Ticket ${ticketText()} was not found in docs/tickets/.`);
-								}}
-							>
-								{ticketText()}
-							</button>
+						<Show when={ticketText() || !props.readOnly}>
+							<span class="plan-text-ticket-place">
+								{/* One button for all three, so that the keyboard stays on it when the ticket is another, or none. */}
+								<button
+									type="button"
+									class={["plan-text-ticket", { linked: Boolean(ticketDoc()), none: !ticketText() }]}
+									title={ticketHint()}
+									onClick={(e) => {
+										e.stopPropagation();
+										const td = ticketDoc();
+										if (td) void openFile(td.path);
+										else void props.onChooseTicket?.();
+									}}
+								>
+									{ticketText() || "Ticket…"}
+								</button>
+								<Show when={ticketDoc() && !props.readOnly}>
+									<button
+										type="button"
+										class="plan-text-ticket-change"
+										aria-label="Change the ticket"
+										title="Change the ticket"
+										onClick={(e) => {
+											e.stopPropagation();
+											// The keyboard comes back to the ticket: this button goes when none is chosen.
+											(e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
+											void props.onChooseTicket?.();
+										}}
+									>
+										<Icon name="edit" />
+									</button>
+								</Show>
+							</span>
 						</Show>
 						<span class="spacer" />
 						<Show

@@ -9,9 +9,10 @@ import { CALLOUT_PRESETS } from "../../shared/markdownEdit";
 import { createEmptyTable } from "../../shared/markdownTables";
 import { byName } from "../../shared/nameOrder";
 import { baseName, relativeTo } from "../../shared/paths";
-import { isCatalog, registryTitle, toneOf } from "../../shared/projectDocs";
+import { isCatalog, registryTitle } from "../../shared/projectDocs";
 import type { DocFile } from "../../shared/protocol";
 import type { MarkdownTemplate } from "../../shared/templater";
+import { ticketRow } from "../../shared/ticketRow";
 import { backend } from "../backend";
 import { activeBlocksView } from "../blocks/blocksBridge";
 import { quickPick, type QuickPickOption } from "../dialogs";
@@ -45,6 +46,7 @@ import { NodeTests, PlanTests } from "../plan/PlanTests";
 import { assistOf, planAgentHandoffOptions, savePlan } from "../plan/run";
 import { docs, isMarkdown } from "../project";
 import { activeDoc, activePath, holdsPendingEdit, isPathReadOnly, markdownMode, notify, onWorkspaceFullReset, openFile, planMode, setMarkdownMode, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { projectTickets, TICKET_FILTER } from "../ticketPick";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, loadMarkdownTemplates, manageTemplates, newNoteFromTemplate } from "../templater";
 import { FoldAll, IconButton, Row, RowGroup, Rows } from "./Rows";
 import { SectionSplitter } from "./SectionSplitter";
@@ -529,12 +531,8 @@ export function Palette() {
 				};
 				return rank(a) - rank(b) || byName(docDisplayName(a), docDisplayName(b));
 			});
-	const workspaceTickets = () =>
-		docs()
-			.filter((d) => d.exists && !isCatalog(d) && d.group === "tickets" && d.ticket)
-			.sort((a, b) => a.ticket!.localeCompare(b.ticket!, undefined, { numeric: true, sensitivity: "base" }));
 	const pickGraphTicketOverlay = async () => {
-		const tickets = workspaceTickets();
+		const tickets = projectTickets();
 		if (!tickets.length) return notify("No tickets found in docs/tickets/ yet.");
 		const CLEAR = "__clear__";
 		const currentLit = graphTicketHighlight();
@@ -548,24 +546,12 @@ export function Palette() {
 				divide: true,
 			});
 		}
-		for (const t of tickets) {
-			const key = t.ticket!;
-			const title = t.title && !t.title.toLowerCase().startsWith(key.toLowerCase()) ? t.title : "";
-			items.push({
-				value: key,
-				label: title ? `${key} — ${title}` : key,
-				icon: "tag",
-				badge: t.status ? { text: t.status, tone: toneOf(t.status) } : undefined,
-				detail: relativeTo(state.workspace?.root, t.path).replace(/\\/g, "/"),
-				checked: currentLit?.toLowerCase() === key.toLowerCase(),
-				keywords: [key, t.title ?? "", t.status ?? ""].filter(Boolean).join(" "),
-			});
-		}
+		for (const t of tickets) items.push(ticketRow(t, state.workspace?.root, currentLit ?? ""));
 		const startWs = workspaceKey();
 		const startEpoch = workspaceResetEpoch();
 		const picked = await quickPick<string>({
 			title: "Highlight Call Graph scripts for ticket",
-			placeholder: "Filter tickets by key, title, or status…",
+			placeholder: TICKET_FILTER,
 			items,
 		});
 		if (!picked || workspaceKey() !== startWs || workspaceResetEpoch() !== startEpoch) return;
@@ -1498,6 +1484,9 @@ export function Palette() {
 																								onKeyDown={commitOnEnter}
 																								onCommit={(val) => plan.setPlanField("ticket", val)}
 																							/>
+																							<Show when={!plan.readOnly()}>
+																								<IconButton label="Choose the ticket…" title="Choose the ticket from those of the project" icon="tag" onClick={() => void plan.chooseTicket()} />
+																							</Show>
 																							<Show when={ticketDoc()}>
 																								{(td) => (
 																									<IconButton
@@ -2101,7 +2090,7 @@ export function Palette() {
 									<span class="label">Fit to view</span>
 								</Row>
 							</RowGroup>
-							<Show when={Boolean(state.settings.activeTicket?.trim() || graphTicketHighlight() || workspaceTickets().length > 0)}>
+							<Show when={Boolean(state.settings.activeTicket?.trim() || graphTicketHighlight() || projectTickets().length > 0)}>
 								{(() => {
 									const activeKey = () => state.settings.activeTicket?.trim() || "";
 									const litKey = () => graphTicketHighlight()?.trim() || "";
@@ -2183,7 +2172,7 @@ export function Palette() {
 													{targetKey() ? `Impact / Blast-Radius (${targetKey()})…` : "Impact / Blast-Radius…"}
 												</span>
 											</Row>
-											<Show when={workspaceTickets().length > 0}>
+											<Show when={projectTickets().length > 0}>
 												<Row
 													class="tree-row palette-item plan-shape-item"
 													key="graph:ticket-pick"
@@ -2192,7 +2181,7 @@ export function Palette() {
 												>
 													<Icon name="filter" class="icon" />
 													<span class="label">{litKey() ? "Switch ticket…" : "Pick ticket…"}</span>
-													<span class="meta">{workspaceTickets().length}</span>
+													<span class="meta">{projectTickets().length}</span>
 												</Row>
 											</Show>
 										</RowGroup>
