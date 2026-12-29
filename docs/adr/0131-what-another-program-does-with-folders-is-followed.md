@@ -17,6 +17,9 @@ Extends [ADR 0127](0127-a-replaced-folder-starts-the-language-server-anew.md)
 - A folder within a project may be swapped whole, renamed or taken away. The
   system then names the folder, and no file that is gone with it. Windows does
   not name the files that came either. The language server kept what was gone.
+- In a worktree, or a folder below the top of its repository, git's own files lie
+  outside the open folder. Of those only the folder git keeps for it was watched,
+  and the list of stashes is not directly in it.
 
 ## Decision
 
@@ -37,6 +40,8 @@ Extends [ADR 0127](0127-a-replaced-folder-starts-the-language-server-anew.md)
   when the system names it, and keeps no list of its own.
 - **The server is told of no link this way.** It would read the scripts that the
   link leads to, wherever they are.
+- **The one folder that holds the list of stashes is watched as well**, without
+  the folders in it. Branches and tags made in a terminal are not told of there.
 
 ## Consequences
 

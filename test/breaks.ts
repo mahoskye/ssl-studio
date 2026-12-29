@@ -29310,6 +29310,17 @@ export const breaks: readonly Break[] = [
 		name: "a folder within a project in whose place another program puts another one, or that it gives another name, is in the call graph and in a rename as it is now",
 	},
 	{
+		task: "commit",
+		what: "A stash that is dropped in a terminal stays in Source control of a worktree, or of a folder below the top",
+		spec: "explorer-and-workspace-files",
+		id: "REQ-01",
+		file: "src/bun/workspace.ts",
+		find: "(name) => name === \"stash\"",
+		replace: "() => false",
+		test: "test/explorerFilesAssurance.test.ts",
+		name: "[REQ-01] what git does in a terminal is told of: in a repository, below its top and in a worktree; its objects and logs are not",
+	},
+	{
 		task: "find",
 		what: "A link that is put in the place of a folder leads the app out of the project",
 		spec: "explorer-and-workspace-files",

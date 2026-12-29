@@ -554,6 +554,12 @@ export function gitFolderOutside(root: string): string | null {
 	}
 }
 
+/** The folder with what all worktrees of a repository have in common, by the one git keeps for one of them. */
+function gitFolderShared(at: string): string {
+	const named = attempt(() => readFileSync(join(at, "commondir"), "utf8").trim());
+	return named ? resolve(at, named) : at;
+}
+
 export class WorkspaceFiles {
 	readonly root: string;
 	private _realRoot: string;
@@ -569,7 +575,7 @@ export class WorkspaceFiles {
 	private seen?: Map<string, string>;
 	private looking?: Promise<void>;
 	private onUnwatched?: () => void;
-	private gitWatcher?: FSWatcher;
+	private gitWatchers: FSWatcher[] = [];
 	private gitTimer?: ReturnType<typeof setTimeout>;
 	private watchTimer?: ReturnType<typeof setTimeout>;
 	private watchPending = new Set<string>();
@@ -1672,11 +1678,16 @@ export class WorkspaceFiles {
 		try {
 			const at = gitFolderOutside(this.root);
 			if (!at) return;
-			const watcher = watch(at, (_event, name) => {
-				if (this.gitWatcher === watcher && name && isGitStateFile(String(name))) changed();
-			});
-			watcher.on("error", () => {});
-			this.gitWatcher = watcher;
+			const tellOf = (folder: string, counts: (name: string) => boolean) => {
+				const watcher = watch(folder, (_event, name) => {
+					if (this.gitWatchers.includes(watcher) && name && counts(String(name))) changed();
+				});
+				watcher.on("error", () => {});
+				this.gitWatchers.push(watcher);
+			};
+			tellOf(at, isGitStateFile);
+			// The stashes are the whole repository's, also in a worktree. Whichever is dropped, git writes this one file anew.
+			tellOf(join(gitFolderShared(at), "refs"), (name) => name === "stash");
 		} catch {
 			// Not to be watched: coming back to the window asks git again.
 		}
@@ -1684,8 +1695,7 @@ export class WorkspaceFiles {
 
 	close() {
 		clearTimeout(this.gitTimer);
-		this.gitWatcher?.close();
-		this.gitWatcher = undefined;
+		for (const watcher of this.gitWatchers.splice(0)) watcher.close();
 		if (this.watchTimer !== undefined) {
 			clearTimeout(this.watchTimer);
 			this.watchTimer = undefined;
