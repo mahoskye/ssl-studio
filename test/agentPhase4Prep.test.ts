@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { isFenceClose, matchFenceOpen, scanFencedBlocks, stripFencedBlocks, unclosedFenceIn, wrapInCodeFence } from "../src/shared/markdownFences";
+import { isFenceClose, matchFenceOpen, scanFencedBlocks, stripFencedBlocks, wrapInCodeFence } from "../src/shared/markdownFences";
 import { isAllowedContextPath } from "../src/shared/paths";
 import type { DocFile } from "../src/shared/protocol";
 import { cut, MAX_WORK_PROMPT_CHARS, ticketsForFile, workFor, workLabel, workText } from "../src/shared/workContext";
@@ -11,7 +11,7 @@ import { isAllowedContextPath as assistIsAllowed, parseQuestions, parseSpec } fr
 const readSrc = (rel: string) => readFileSync(resolve(import.meta.dir, "..", rel), "utf8");
 
 describe("Phase 4 — shared CommonMark fence primitives & canonical path guard", () => {
-	test("markdownFences handles nested backticks/tildes, inline spans, stripFencedBlocks, unclosedFenceIn, and wrapInCodeFence", () => {
+	test("markdownFences handles nested backticks/tildes, inline spans, stripFencedBlocks, and wrapInCodeFence", () => {
 		expect(matchFenceOpen("```ssl")).toEqual({ ch: "`", len: 3, info: "ssl", lang: "ssl" });
 		// CommonMark §4.5: inline code span with backticks in info string is NOT a fence opener.
 		expect(matchFenceOpen("```foo.ssl```")).toBeNull();
@@ -35,8 +35,6 @@ describe("Phase 4 — shared CommonMark fence primitives & canonical path guard"
 		expect(blocks[0]!.code).toContain("```ssl\n:RETURN 1;\n```");
 
 		expect(stripFencedBlocks(nested)).toBe("Before prose\nAfter prose");
-		expect(unclosedFenceIn("~~~ssl\n:RETURN 1;")).toEqual({ ch: "~", len: 3 });
-		expect(unclosedFenceIn("~~~ssl\n:RETURN 1;\n~~~")).toBeNull();
 
 		const wrapped = wrapInCodeFence("has ``` inside", "markdown");
 		expect(wrapped.startsWith("````markdown\n")).toBe(true);

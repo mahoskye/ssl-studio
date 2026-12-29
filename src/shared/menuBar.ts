@@ -6,6 +6,7 @@
 // Help) with cascading submenus so every top-level menu fits cleanly without
 // scrolling. Every leaf holds what is already a command here or in the text
 // editor: a menu is a way to find a command, not a second place to keep one.
+import { codeBlocks, codeLines } from "./markdownCode";
 import { OS } from "./osWords";
 import { leadingTemplateLines } from "./frontMatter";
 import { baseName, dirName, relativeTo } from "./paths";
@@ -613,53 +614,18 @@ export function letterItem(labels: readonly (string | null)[], letter: string, f
 export function replaceErDiagramBlock(existingMarkdown: string, newDiagram: string): { text: string; replaced: boolean } {
 	const eol = existingMarkdown.includes("\r\n") ? "\r\n" : "\n";
 	const lines = existingMarkdown.split(/\r?\n/);
-	const replacementLines = newDiagram.replace(/\r\n/g, "\n").trimEnd().split("\n");
-
-	let i = 0;
-	while (i < lines.length) {
-		const open = /^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$/.exec(lines[i]!);
-		if (!open) {
-			i++;
-			continue;
-		}
-		const ch = open[1]![0]!;
-		const len = open[1]!.length;
-		const info = open[2]!.trim();
-		if (ch === "`" && info.includes("`")) {
-			i++;
-			continue;
-		}
-		const lang = (info.split(/\s+/)[0] ?? "").toLowerCase();
-		const closeRe = new RegExp(`^[ \\t]{0,3}${ch}{${len},}[ \\t]*$`);
-		let closeIdx = -1;
-		for (let j = i + 1; j < lines.length; j++) {
-			if (closeRe.test(lines[j]!)) {
-				closeIdx = j;
-				break;
-			}
-		}
-		if (closeIdx < 0) break;
-
-		if (lang === "mermaid" || lang === "mmd") {
-			// Skip leading blank lines, %% comments, and optional Mermaid YAML frontmatter (`--- ... ---`).
-			let bodyIdx = i + 1;
-			while (bodyIdx < closeIdx && (!lines[bodyIdx]!.trim() || lines[bodyIdx]!.trim().startsWith("%%"))) bodyIdx++;
-			if (bodyIdx < closeIdx && lines[bodyIdx]!.trim() === "---") {
-				let fmEnd = bodyIdx + 1;
-				while (fmEnd < closeIdx && lines[fmEnd]!.trim() !== "---") fmEnd++;
-				if (fmEnd < closeIdx) {
-					bodyIdx = fmEnd + 1;
-					while (bodyIdx < closeIdx && (!lines[bodyIdx]!.trim() || lines[bodyIdx]!.trim().startsWith("%%"))) bodyIdx++;
-				}
-			}
-			if (bodyIdx < closeIdx && /^erDiagram\b/i.test(lines[bodyIdx]!.trim())) {
-				const merged = [...lines.slice(0, i), ...replacementLines, ...lines.slice(closeIdx + 1)];
-				return { text: merged.join(eol), replaced: true };
-			}
-		}
-		i = closeIdx + 1;
-	}
-	return { text: existingMarkdown, replaced: false };
+	const found = codeBlocks(existingMarkdown).find(({ closed, lang, code }) => {
+		if (!closed || (lang !== "mermaid" && lang !== "mmd")) return false;
+		// Without comments, empty lines, and the properties that a chart can begin with (`--- ... ---`).
+		const said = code.map((line) => line.trim()).filter((line) => line && !line.startsWith("%%"));
+		const body = said[0] === "---" ? said.slice(said.indexOf("---", 1) + 1) : said;
+		return /^erDiagram\b/i.test(body[0] ?? "");
+	});
+	if (!found) return { text: existingMarkdown, replaced: false };
+	const before = lines[found.first]!.slice(0, lines[found.first]!.indexOf(found.mark));
+	const room = before.replace(/[^\s>]/g, " ");
+	const diagram = newDiagram.replace(/\r\n/g, "\n").trimEnd().split("\n").map((line, i) => `${i ? room : before}${line}`.trimEnd());
+	return { text: [...lines.slice(0, found.first), ...diagram, ...lines.slice(found.last + 1)].join(eol), replaced: true };
 }
 
 export type FencedBlockLike = { lang: string; code: string };
@@ -1059,20 +1025,11 @@ export function protectedMarkdownSpans(text: string): Map<number, TextSpan[]> {
 	}
 
 	// 2. Body lines: link targets `](...)`, reference link URLs, and `[[wikilink]]` targets (outside fenced code).
-	let fence: { ch: string; len: number } | null = null;
+	const inCode = codeLines(text);
 	for (let idx = bodyStartIdx; idx < lines.length; idx++) {
 		const line = lines[idx]!;
 		const lineNum = idx + 1;
-		if (!fence) {
-			const open = /^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line);
-			if (open && !(open[1]![0] === "`" && open[2]!.includes("`"))) {
-				fence = { ch: open[1]![0]!, len: open[1]!.length };
-				continue;
-			}
-		} else {
-			if (new RegExp(`^[ \\t]{0,3}${fence.ch}{${fence.len},}[ \\t]*$`).test(line)) fence = null;
-			continue;
-		}
+		if (inCode(idx)) continue;
 
 		// Reference link definition: `[ref]: https://...`
 		const refDef = /^([ \t]{0,3}\[[^\]]+\]:[ \t]+)(\S+)/.exec(line);

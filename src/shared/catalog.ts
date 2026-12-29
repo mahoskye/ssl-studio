@@ -3,7 +3,7 @@
 // INDEX.md between two marker comments. The list is written from the
 // documents; everything else in the file is the person's and is left as it is.
 
-import { codeBlocks } from "./markdownCode";
+import { codeBlocks, openCode } from "./markdownCode";
 
 export const CATALOG_FILE = "INDEX.md";
 export const CATALOG_START = "<!-- catalog -->";
@@ -75,7 +75,7 @@ export const closedFences = (text: string): [number, number][] => fences(text).c
 
 /** A text with a line after it that ends the fence it leaves open. What comes under it in a document is not code then. */
 export function withFenceClosed(text: string): string {
-	const open = codeBlocks(text).find(({ closed, within }) => !closed && !within);
+	const open = openCode(text);
 	return open ? `${text.trimEnd()}\n${open.mark}` : text;
 }
 
@@ -88,8 +88,7 @@ export function withFenceClosed(text: string): string {
  */
 function fences(text: string): { closed: [number, number][]; open: number } {
 	const blocks = codeBlocks(text);
-	// One in an item or a quote ends with that.
-	const open = blocks.find(({ closed, within }) => !closed && !within);
+	const open = openCode(text);
 	return { closed: blocks.filter((block) => block !== open).map(({ from, to }) => [from, to]), open: open ? open.from : -1 };
 }
 

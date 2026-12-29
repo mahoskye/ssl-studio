@@ -5,13 +5,16 @@ import { demoteMarkdownHeadings, markdownToJira, parseTestRunDocument, transform
 import { hasCatalogPlace, withFenceClosed } from "../src/shared/catalog";
 import { findCodeCitations, refreshCitationExcerpt } from "../src/shared/codeCitations";
 import { rewriteHeadingReferences } from "../src/shared/docLinks";
+import { segmentMarkdownBlocks } from "../src/shared/markdownDiff";
 import { documentHeadings, markdownStats, nextFootnoteNumber } from "../src/shared/markdownEdit";
 import { wordRuns } from "../src/shared/markdownWords";
+import { protectedMarkdownSpans, replaceErDiagramBlock } from "../src/shared/menuBar";
 import { namePlaces } from "../src/shared/namedLinks";
 import type { DocFile } from "../src/shared/protocol";
 import { extractSchemaColumns, extractSchemaPreview } from "../src/shared/schemaIndex";
 import { extractTags } from "../src/shared/tags";
-import { extractSection } from "../src/shared/workContext";
+import { cut, extractSection } from "../src/shared/workContext";
+import { expandTransclusionsMarkdown, extractFootnoteDefinition } from "../src/view/editor/markdownHtml";
 
 const lf = (...lines: string[]) => lines.join("\n");
 /** Code that begins on the line of an item, and code four blanks in: each says a heading, a footnote and more that are none. */
@@ -117,4 +120,30 @@ test("the list of a catalog has its place below an item's code, and code that no
 	expect(hasCatalogPlace("> ```\n> x\n\n- a\n  - ```\n    <!-- catalog -->\n    ```\n")).toBe(false);
 	expect(withFenceClosed("a\n~~~~ sql\nselect 1\n")).toBe("a\n~~~~ sql\nselect 1\n~~~~");
 	expect(withFenceClosed("- ```\n  x")).toBe("- ```\n  x");
+});
+
+test("a comparison has the code of an item with its item, and what comes below as blocks of its own", () => {
+	const text = "1. ```sql\n   select 1\n\n   from wells\n   ```\n2. The weir\n\n   - The mill\n\n     ```\n     # stage\n     ```\n\n# After\n\nIt rose.\n";
+	expect(segmentMarkdownBlocks(text).map(({ kind, raw }) => [kind, raw.split("\n").length])).toEqual([["list-item", 5], ["list-item", 1], ["list-item", 1], ["code", 3], ["heading", 1], ["paragraph", 1]]);
+	expect(segmentMarkdownBlocks(text)[3]!.raw).toBe("```\n# stage\n```");
+});
+
+test("a chart of tables in an item is replaced where it stands", () => {
+	const text = "- a\n  - ```mermaid\n    %% old\n    erDiagram\n    ```\n\nafter\n";
+	expect(replaceErDiagramBlock(text, "```mermaid\nerDiagram\n  WELLS\n```\n")).toEqual({ text: "- a\n  - ```mermaid\n    erDiagram\n      WELLS\n    ```\n\nafter\n", replaced: true });
+});
+
+test("below code in an item an address is kept in a replacement, and a footnote and an embedded document are found", async () => {
+	const text = "- ```\n  [^1]: no note\n  ![[weir]]\n  ```\n\nSee [a](mill.md).[^1]\n\n[^1]: By night.\n\n![[weir]]\n";
+	expect([...protectedMarkdownSpans(text).keys()]).toEqual([6, 8, 10]);
+	expect(extractFootnoteDefinition(text, "1")).toEqual({ text: "By night.", line: 8 });
+	const asked: string[] = [];
+	const shown = await expandTransclusionsMarkdown(text, "/ws/a.md", async (inner) => (asked.push(inner), null));
+	expect([asked, shown]).toEqual([["weir"], text]);
+});
+
+test("a text cut short below an item's code is not given the end of a block it does not have open", () => {
+	const code = "- ```\n  stage\n  ```\n\n";
+	expect(cut(`${code}It rose by night`, code.length + 8)).toBe(`${code}It rose … (cut short)`);
+	expect(cut("~~~~\nIt rose by night", 13)).toBe("~~~~\nIt rose … (cut short)\n~~~~");
 });

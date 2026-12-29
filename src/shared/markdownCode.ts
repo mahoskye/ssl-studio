@@ -88,6 +88,9 @@ export function codeBlocks(text: string): readonly CodeBlock[] {
 	return blocks;
 }
 
+/** The block that a text leaves open, and all that is written after it would be in. One in an item or a quote ends with that. */
+export const openCode = (text: string): CodeBlock | undefined => codeBlocks(text).find(({ closed, within }) => !closed && !within);
+
 /** Whether a line of a document, counted from 0, is one of a block of code, the lines that open and end it included. */
 export function codeLines(text: string): (line: number) => boolean {
 	const lines = new Set<number>();

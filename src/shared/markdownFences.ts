@@ -97,20 +97,6 @@ export function stripFencedBlocks(markdown: string): string {
 	return prose.join("\n");
 }
 
-/** Returns the active unclosed fence at EOF in `markdown`, or `null` when all fences are balanced. */
-export function unclosedFenceIn(markdown: string): { ch: FenceChar; len: number } | null {
-	let active: FenceOpener | null = null;
-	for (const line of markdown.split(/\r?\n/)) {
-		if (!active) {
-			const open = matchFenceOpen(line);
-			if (open) active = open;
-		} else if (isFenceClose(line, active)) {
-			active = null;
-		}
-	}
-	return active ? { ch: active.ch, len: active.len } : null;
-}
-
 /** Wraps `code` in a backtick fence longer than any backtick run inside `code` so embedded fences never break out. */
 export function wrapInCodeFence(code: string, lang = ""): string {
 	let maxTicks = 0;

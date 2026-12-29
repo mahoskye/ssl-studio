@@ -1482,10 +1482,8 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 		// 1. CM6 fence language completion after an inline ```code``` line
 		const ext = cmMarkdownCompletion(() => "/ws/docs/a.md");
 		expect(ext).toBeDefined();
-		// Also verify source scanners in cmLivePlugin, hoverPreview use canonical CommonMark §4.5 helpers (markdownFences.ts)
-		expect(readSrc("src/view/editor/cmLivePlugin.ts")).toContain("matchFenceOpen");
-		expect(readSrc("src/view/editor/hoverPreview.ts")).toContain("unclosedFenceIn");
-		expect(readSrc("src/view/editor/hoverPreview.ts")).toContain("matchFenceOpen");
+		// The live view and the hover ask the one reader (ADR 0135), and have no pattern for the marks of code of their own.
+		for (const file of ["src/view/editor/cmLivePlugin.ts", "src/view/editor/hoverPreview.ts"]) expect(readSrc(file)).not.toMatch(/matchFenceOpen|`\{3,\}\|~\{3,\}/);
 	});
 
 	test("[B8] [CTR-01] [STATE-02] MarkdownLiveEditor.tsx external sync uses surrogate-safe computeMinimalTextChange", () => {
