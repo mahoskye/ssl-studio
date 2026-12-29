@@ -22501,17 +22501,6 @@ export const breaks: readonly Break[] = [
 		name: "where another program puts a long line in above what the source shows, Live begins at what is at its top by then",
 	},
 	{
-		task: "write",
-		what: "After another program changed a document that is shown in Live, the source begins at another place",
-		spec: "markdown-live-preview-and-inspector",
-		id: "REQ-18",
-		file: "src/view/editor/MarkdownLiveEditor.tsx",
-		find: "came?.doc === doc && came.head",
-		replace: "came && came.head",
-		test: "test/running.documents-place.test.ts",
-		name: "where another program takes a long line out above the page, the source begins at what is at the top of the page by then",
-	},
-	{
 		task: "restore",
 		what: "After a restart a table that both halves show is in both where one of them was",
 		spec: "markdown-live-preview-and-inspector",

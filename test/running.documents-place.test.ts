@@ -272,7 +272,7 @@ const writtenOver = async (app: RunningApp, text: string) => {
 	return firstStation(app);
 };
 
-test("where another program takes a long line out above the page, the source begins at what is at the top of the page by then", inApp({ files: { "docs/rain.md": rain(DAY) } }, async (app) => {
+test("where another program takes a long line out above the page, the line at the top stays there, and the source begins at it", inApp({ files: { "docs/rain.md": rain(DAY) } }, async (app) => {
 	const station = await amongStations(app, 5);
 	await beginsAt(app, "Source", station);
 	// From a key on nothing holds the page.
@@ -280,7 +280,13 @@ test("where another program takes a long line out above the page, the source beg
 	await beginsAt(app, "Live", station);
 	await app.keys("escape");
 	await still(app);
-	await beginsAt(app, "Source", await writtenOver(app, rain()));
+	const height = () => app.measure<number>(`document.querySelector(".cm-md-host").scrollHeight`);
+	const before = await height();
+	writeFileSync(app.path("docs/rain.md"), rain());
+	await app.until("the long line is gone", async () => (await height()) < before - 100);
+	await still(app);
+	expect(await firstStation(app)).toBe(station);
+	await beginsAt(app, "Source", station);
 	expect(app.disk("docs/rain.md")).toBe(rain());
 }));
 
