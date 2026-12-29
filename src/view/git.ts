@@ -254,6 +254,7 @@ async function askGit(wanted: () => boolean): Promise<boolean> {
 		setStatus(primaryStatus);
 		setRepos(nextRepos);
 		answered = nextRepos;
+		answeredFor = gitWorkspaceIdentity();
 		conflicts = [
 			...nextRepos.flatMap((repo) => repo.status?.files ?? []).filter((file) => file.unstaged === "conflict" && !file.settled).map((file) => ({ path: canonical(file.path), root: canonical(file.root!) })),
 			// What git could not say this time, over a lock file for one, is as it said last: a page is not turned over that.
@@ -276,6 +277,10 @@ async function askGit(wanted: () => boolean): Promise<boolean> {
 	return true;
 }
 
+/** The folders that git answered for last. */
+let answeredFor = "";
+/** Whether git has said which repositories the project has, with the folders that it has now. */
+export const knowsRepos = (): boolean => answeredFor === gitWorkspaceIdentity();
 /** What git answered last, there at once: the signals above say it only when the next drawing begins. */
 let answered: readonly WorkspaceGitRepo[] = [];
 /** The files in conflict that are not settled yet, as git last said of each repository, and the folder in whose list each stands. */

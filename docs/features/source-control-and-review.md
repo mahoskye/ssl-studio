@@ -334,6 +334,8 @@ Append-only log of changes from the initial design.
 | `2026-12-28` | Words of a commit | Went with the list | They go as soon as git has made it; what was typed meanwhile stays (`REQ-05`). |
 | `2026-12-28` | Tests of git steps | Action by action | `test/gitActionsTable.ts` has the right end of each; a new action gets a row (`REQ-21`). |
 | `2026-12-28` | Second press at once | Staged nothing | After a part is staged, the button is back when the next change is known (`REQ-27`). |
+| `2026-12-29` | Merge, at once | Did not ask which | It waits until git has said which repositories there are, and asks (`REQ-34`). |
+| `2026-12-29` | Git on Windows | Slow to start | Each git opened a console of its own: half as long again. It has none now. |
 
 ## 6. Verification & Traceability
 

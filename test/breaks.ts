@@ -27747,6 +27747,17 @@ export const breaks: readonly Break[] = [
 		test: "test/stageParts.test.ts",
 		name: "[REQ-27] the changes of a text before do not fit the one after it",
 	},
+	{
+		task: "commit",
+		what: "A git command that comes before git has said which repositories there are takes the first folder and does not ask",
+		spec: "source-control-and-review",
+		id: "REQ-34",
+		file: "src/view/commands.ts",
+		find: "if (!explicitRepoRoot && !knowsRepos()) {",
+		replace: "if (false) {",
+		test: "test/branchesInTheView.test.ts",
+		name: "[REQ-34] a command that comes before git has said which repositories there are waits for it, and asks which of two is meant",
+	},
 ];
 
 /** A file's text with the break in it. */

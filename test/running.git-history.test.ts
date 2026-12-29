@@ -76,9 +76,10 @@ test("changes are put aside with the new file, are in the list again after they 
 	await app.click("Drop…");
 	await app.sees('Drop the stash "Before the pumps"? A change that is only in it goes with it.');
 	await app.click("Drop it");
-	await app.until("it is dropped", () => app.git("stash", "list") === "");
+	// `git stash list` fails while the last one is just being dropped.
+	await app.until("it is dropped", () => app.git("for-each-ref", "refs/stash") === "");
 	await app.click("Undo");
-	await app.until("it is in the list again", () => app.git("stash", "list", "--format=%gs") === "On main: Before the pumps");
+	await app.until("it is in the list again", () => app.git("for-each-ref", "--format=%(subject)", "refs/stash") === "On main: Before the pumps");
 
 	writeFileSync(app.path("src/Reports/Weekly.ssl"), `/* Other;\n${REPORT}`);
 	await app.lists("Changes: Weekly.ssl src/Reports M, 1 stash Open., Before the pumps");
@@ -103,6 +104,8 @@ test("the files changed since a delivery are listed with change and ticket, with
 	appendFileSync(join(folder, "AGENTS.md"), "Not committed\n");
 } }, async (app) => {
 	await app.command("Git: Files Changed Since…");
+	// git is asked for the list first.
+	await app.sees("v5.1", "[role=dialog]");
 	await app.type("v5.1");
 	await app.keys("enter");
 	await app.sees("4 files have changed since v5.1. One of them differs only in line ends or blanks at line ends.");

@@ -2929,9 +2929,14 @@ async function resolveGitCommandRepo(
 		notify("Open a folder first.");
 		return null;
 	}
-	const { openRepos, projectLeft, refreshGit, repoForPath } = await import("./git");
+	const { knowsRepos, openRepos, projectLeft, refreshGit, repoForPath } = await import("./git");
 	const { branchLabel } = await import("../shared/gitStatus");
 	const isStale = projectLeft();
+	// Git says a while after a folder was opened which repositories there are. Until then the first one looked like the only one.
+	if (!explicitRepoRoot && !knowsRepos()) {
+		await refreshGit();
+		if (isStale()) return null;
+	}
 	let allRepos = openRepos();
 	const locked = (r: (typeof allRepos)[number]) => Boolean(r.readOnly || isPathReadOnly(r.root) || r.folderRoots?.some((fr) => isPathReadOnly(fr)));
 	const all = () => allRepos.filter((r) => r.status !== null);

@@ -581,6 +581,8 @@ export class Git {
 			stdout: "pipe",
 			stderr: "pipe",
 			env: options?.index ? { ...gitEnv(), GIT_INDEX_FILE: options.index } : gitEnv(),
+			// The app has no console, and Windows would open a window of one for each git: that takes half as long again.
+			windowsHide: true,
 		});
 		this.active.add(proc);
 		void proc.exited.finally(() => {

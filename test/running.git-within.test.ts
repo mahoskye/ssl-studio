@@ -78,9 +78,13 @@ test("a commit of all that one of them has changed takes the file within with it
 	expect((await app.front()).notices).toEqual([]);
 
 	await app.click(await app.in(".git-graph-row", "Deeper"));
-	// The graph is drawn anew when git was asked again, and a press at that moment is on a row that goes.
+	// The graph is drawn anew when git was asked again, and a press at that moment is on a row that goes. A press more asks for the change anew.
+	let pressed = -Infinity;
 	await app.until("the commit's change of the file is shown", async () => {
-		await app.click(await app.in(".git-graph-files", "M gauges/Level.ssl"));
+		if (Date.now() - pressed > 5000) {
+			await app.click(await app.in(".git-graph-files", "M gauges/Level.ssl"));
+			pressed = Date.now();
+		}
 		return (await app.look()).includes(":RETURN 1;");
 	});
 	await app.sees(":RETURN 3;", ".diff");

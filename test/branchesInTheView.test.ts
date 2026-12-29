@@ -56,6 +56,22 @@ describe("branches", () => {
 		expect(called("gitCheckout")).toEqual([["feature/b", "/ws", "origin", false]]);
 	});
 
+	test("[REQ-34] a command that comes before git has said which repositories there are waits for it, and asks which of two is meant", async () => {
+		setState((s) => void (s.workspace = { root: "/ws", name: "ws", folders: ["/ws", "/wells"].map((path) => ({ path, name: path.slice(1), primary: path === "/ws" })) }));
+		flush();
+		const before = first.answers;
+		let answer = (_: unknown) => {};
+		first.answers = (method, args) => (method === "gitRepos" ? new Promise((done) => (answer = done)) : before(method, args));
+		const lists: string[] = [];
+		dialogs.quickPick = ({ title }) => (lists.push(title!), null);
+		const merge = gitMergeBranchForRepo();
+		await allAnswered();
+		expect(lists).toEqual([]);
+		answer(["/ws", "/wells"].map((root) => ({ root, name: root.slice(1), folderRoots: [root], readOnly: false, status: { branch: "main", files: [] } })));
+		await merge;
+		expect(lists).toEqual(["Select repository — Merge Branch"]);
+	});
+
 	test("In a repository without a commit the branch of the same name on the remote can be gone to", async () => {
 		branches = { current: "main", branches: [], remote: [{ remote: "origin", name: "main", lastSubject: "A-1 First" }], further: [] } as any;
 		dialogs.quickPick = ({ items }) => items.find((item) => item.label === "origin/main")!.value;
