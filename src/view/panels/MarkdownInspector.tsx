@@ -1227,6 +1227,9 @@ export function MarkdownInspector() {
 		const root = owningRoot(p) ?? state.workspace?.root;
 		const all = docs().filter((d) => d.exists && !isCatalog(d));
 		const CUSTOM = "__custom__";
+		// What was typed in a list that has it not goes along into the box.
+		let typed = "";
+		const further = (words: string) => void (typed = words);
 		if (key === "status") {
 			const choices = statusesFor(listed());
 			const curStatus = one(front().values.status).toLowerCase();
@@ -1262,11 +1265,11 @@ export function MarkdownInspector() {
 					{ label: "Bug", value: "Bug", icon: "bug" },
 					{ label: "Epic", value: "Epic", icon: "layers" },
 					{ label: "Sub-task", value: "Sub-task", icon: "list-tree" },
-					{ label: "Enter custom value…", value: CUSTOM, icon: "edit", divide: true },
+					{ label: "Enter custom value…", value: CUSTOM, icon: "edit", divide: true, further },
 				],
 			});
 			if (!picked) return null;
-			return picked === CUSTOM ? (await ask("Custom ticket type:"))?.trim() || null : picked;
+			return picked === CUSTOM ? (await ask("Custom ticket type:", typed))?.trim() || null : picked;
 		}
 		if (key === "gxp-impact") {
 			const picked = await quickPick<string>({
@@ -1303,13 +1306,13 @@ export function MarkdownInspector() {
 								keywords: `${d.ticket} ${d.title ?? ""} ${d.status ?? ""}`,
 							}),
 						),
-						{ label: "Enter custom ticket key…", value: CUSTOM, icon: "edit", divide: true },
+						{ label: "Enter custom ticket key…", value: CUSTOM, icon: "edit", divide: true, further },
 					],
 				});
 				if (!picked) return null;
 				if (picked !== CUSTOM) return picked;
 			}
-			return (await ask(`Value for ${key}:`))?.trim() || null;
+			return (await ask(`Value for ${key}:`, typed))?.trim() || null;
 		}
 		if (key === "supersedes" || key === "superseded-by") {
 			const decisions = all.filter((d) => d.group === "knowledge" && d.kind === "decisions" && canonical(d.path) !== p);
@@ -1328,13 +1331,13 @@ export function MarkdownInspector() {
 								badge: d.status ? { text: d.status, tone: toneOf(d.status) } : undefined,
 							};
 						}),
-						{ label: "Enter custom decision stem…", value: CUSTOM, icon: "edit", divide: true },
+						{ label: "Enter custom decision stem…", value: CUSTOM, icon: "edit", divide: true, further },
 					],
 				});
 				if (!picked) return null;
 				if (picked !== CUSTOM) return picked;
 			}
-			return (await ask(`Decision stem for ${key}:`))?.trim() || null;
+			return (await ask(`Decision stem for ${key}:`, typed))?.trim() || null;
 		}
 		if (key === "tags") {
 			const existingTags = workspaceTags(all);
@@ -1351,13 +1354,13 @@ export function MarkdownInspector() {
 								detail: `${t.count} ${t.count === 1 ? "doc" : "docs"}`,
 							}),
 						),
-						{ label: "Enter new tag…", value: CUSTOM, icon: "add", divide: true },
+						{ label: "Enter new tag…", value: CUSTOM, icon: "add", divide: true, further },
 					],
 				});
 				if (!picked) return null;
 				if (picked !== CUSTOM) return picked;
 			}
-			return (await ask("New tag name (without #)"))?.trim().replace(/^#+/, "") || null;
+			return (await ask("New tag name (without #)", typed))?.trim().replace(/^#+/, "") || null;
 		}
 		if ((key === "specs" || key === "plans") && root) {
 			const grp = key === "specs" ? "specs" : "plans";
@@ -1487,6 +1490,7 @@ export function MarkdownInspector() {
 		if (!key) {
 			const CUSTOM_KEY = "__custom_prop__";
 			const APPROVAL_ACTION = "__record_approval__";
+			let typed = "";
 			const groups = commonKeysForDoc();
 			const existing = new Set(Object.keys(front().values).map((k) => k.toLowerCase()));
 			const items: QuickPickOption<string>[] = [];
@@ -1519,6 +1523,7 @@ export function MarkdownInspector() {
 					value: CUSTOM_KEY,
 					icon: "add",
 					detail: "Enter any YAML key",
+					further: (words) => void (typed = words),
 				},
 			);
 			const picked = await quickPick<string>({
@@ -1532,7 +1537,7 @@ export function MarkdownInspector() {
 				return;
 			}
 			if (picked === CUSTOM_KEY) {
-				key = (await ask("Property name (e.g. owner, version, system)"))?.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
+				key = (await ask("Property name (e.g. owner, version, system)", typed))?.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
 				if (!key || workspaceResetEpoch() !== startEpoch || path() !== origPath || isRead()) return;
 				if (isReservedFrontMatterKey(key)) {
 					notify(`"${key}" is a reserved key name and cannot be added as a YAML property.`, "error");

@@ -2054,6 +2054,7 @@ export function Docs() {
 		const existingTags = tags();
 		let raw: string | null = null;
 		if (existingTags.length) {
+			let typed = "";
 			const items: QuickPickOption<string>[] = [
 				...existingTags.map((b) => ({
 					value: b.tag,
@@ -2067,6 +2068,7 @@ export function Docs() {
 					icon: "add" as const,
 					description: "Type a custom tag name",
 					divide: true,
+					further: (words) => void (typed = words),
 				},
 			];
 			const chosen = await quickPick<string>({
@@ -2075,7 +2077,7 @@ export function Docs() {
 				items,
 			});
 			if (!chosen || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-			raw = chosen === "__new__" ? (await ask(`New tag for ${targets.length} selected ${targets.length === 1 ? "document" : "documents"} (without #)`))?.trim() ?? null : chosen;
+			raw = chosen === "__new__" ? (await ask(`New tag for ${targets.length} selected ${targets.length === 1 ? "document" : "documents"} (without #)`, typed))?.trim() ?? null : chosen;
 		} else {
 			raw = (await ask(`Add tag to ${targets.length} selected ${targets.length === 1 ? "document" : "documents"} (without #)`))?.trim() ?? null;
 		}
@@ -2127,6 +2129,7 @@ export function Docs() {
 		const existingReleases = releases();
 		let val: string | null = null;
 		if (existingReleases.length) {
+			let typed = "";
 			const items: QuickPickOption<string>[] = [
 				...existingReleases.map((rel) => ({
 					value: rel,
@@ -2139,6 +2142,7 @@ export function Docs() {
 					icon: "add" as const,
 					description: "Type a release label (e.g. R2026.12)",
 					divide: true,
+					further: (words) => void (typed = words),
 				},
 			];
 			const chosen = await quickPick<string>({
@@ -2147,7 +2151,7 @@ export function Docs() {
 				items,
 			});
 			if (!chosen || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-			val = chosen === "__new__" ? (await ask(`Set release for ${targets.length} selected ${targets.length === 1 ? "document" : "documents"} (e.g. R2026.12)`))?.trim() ?? null : chosen;
+			val = chosen === "__new__" ? (await ask(`Set release for ${targets.length} selected ${targets.length === 1 ? "document" : "documents"} (e.g. R2026.12)`, typed))?.trim() ?? null : chosen;
 		} else {
 			val = (await ask(`Set release for ${targets.length} selected ${targets.length === 1 ? "document" : "documents"} (e.g. R2026.12)`))?.trim() ?? null;
 		}

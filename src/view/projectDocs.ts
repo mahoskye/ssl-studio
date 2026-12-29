@@ -154,7 +154,7 @@ import {
 import { documentMarkdown, finishMarkdown, loadKatex } from "./editor/markdownHtml";
 import { linksTo } from "./linksTo";
 import { commentsIn, type InComment } from "./lsp/facts";
-import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, foldersToBrowse, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, mention, notify, openFile, pathInWorkspace, READ_ONLY_HERE, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
+import { activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, foldersToBrowse, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, mention, notify, openFile, pathInWorkspace, READ_ONLY_HERE, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 import { sayCallsLeft, sayClassLeft } from "./renames";
 
 const today = () => localDay();
@@ -409,10 +409,9 @@ async function start(path: string, text: string, _area?: CatalogArea): Promise<b
 }
 
 /** The ticket the open document is, or is for, as it stands in the editor: a document's front matter, or a plan's own. */
-function ticketOfOpen(): string {
-	const path = activePath();
-	const doc = activeDoc();
-	if (!path || !doc) return "";
+export function ticketOfOpen(path = activePath()): string {
+	const doc = path ? documents.get(path) : undefined;
+	if (!path || !doc || doc.binary) return "";
 	if (isPlanPath(path)) {
 		const ticket = parsePlan(doc.model.getValue()).plan?.ticket;
 		return typeof ticket === "string" ? ticket.trim() : "";
@@ -476,6 +475,7 @@ export async function newTicket(known?: string, related?: string, options?: { pa
 				.filter((d) => d.exists && d.group === "tickets" && !isCatalog(d) && d.ticket && !isArchivedTicket(d))
 				.sort((a, b) => (a.ticket ?? "").localeCompare(b.ticket ?? "", undefined, { numeric: true, sensitivity: "base" }));
 			if (parentCandidates.length) {
+				let typed = "";
 				const parentPick = await quickPick<string>({
 					title: `${key}: parent epic or ticket`,
 					placeholder: "Filter by ticket key or title, or choose None…",
@@ -490,12 +490,12 @@ export async function newTicket(known?: string, related?: string, options?: { pa
 							divide: i === 0,
 							keywords: [t.ticket, t.title, t.status, t.release].filter(Boolean).join(" "),
 						})),
-						{ label: "Enter another ticket key…", value: "__other__", icon: "edit", divide: true },
+						{ label: "Enter another ticket key…", value: "__other__", icon: "edit", divide: true, further: (words) => void (typed = words) },
 					],
 				});
 				if (!parentPick || !sameWorkspace(startRoot, startKey, startEpoch)) return;
 				if (parentPick === "__other__") {
-					const parentInput = ticketKey((await ask(`${key}: parent epic/ticket key (leave empty for none)`)) ?? "");
+					const parentInput = ticketKey((await ask(`${key}: parent epic/ticket key (leave empty for none)`, typed)) ?? "");
 					if (!sameWorkspace(startRoot, startKey, startEpoch)) return;
 					if (parentInput) parent = parentInput;
 				} else if (parentPick !== "__none__") {
@@ -631,7 +631,7 @@ async function chooseFound(title: string, placeholder: string, found: readonly s
 		placeholder,
 		items: [
 			...files.map((path) => ({ label: baseName(path), value: path, description: dirName(path) === "." ? "" : dirName(path), icon: "file" as const })),
-			{ label: "Another file…", value: ELSEWHERE, icon: "folder" as const, divide: true },
+			{ label: "Another file…", value: ELSEWHERE, icon: "folder" as const, divide: true, further: true },
 		],
 	});
 	return !chosen || !still() ? null : chosen === ELSEWHERE ? "" : chosen;
@@ -1175,6 +1175,7 @@ export async function newRegistry() {
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
 	const OTHER = "__other__";
+	let typed = "";
 	const picked = await quickPick<string>({
 		title: "A registry of what?",
 		placeholder: "Filter registry templates…",
@@ -1193,6 +1194,7 @@ export async function newRegistry() {
 				icon: "add",
 				description: "A table of your own: you name its columns.",
 				divide: true,
+				further: (words) => void (typed = words),
 			},
 		],
 	});
@@ -1206,7 +1208,7 @@ export async function newRegistry() {
 		return start(joinPath(registriesFolder(), kind.file), `${csvRow(kind.columns)}\n${rows}`, "registries");
 	}
 	if (kind) return start(joinPath(registriesFolder(), kind.file), `${csvRow(kind.columns)}\n`, "registries");
-	const name = (await ask("What the registry lists, in a word or two"))?.trim();
+	const name = (await ask("What the registry lists, in a word or two", typed))?.trim();
 	if (!name || !slug(name) || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	const columns = (await ask("Its columns, separated by commas. A status column says how far each row has come.", "name, status, note"))?.split(",").map((c) => c.trim()).filter(Boolean);
 	if (!columns?.length || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
@@ -4220,6 +4222,7 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 			if (!browsed || !sameWorkspace(startRoot, startKey, startEpoch)) return;
 			sourcePath = browsed.path;
 		} else {
+			let typed = "";
 			const picked = await quickPick<string>({
 				title: "Choose a SQL file to document database objects from",
 				placeholder: "Filter schema SQL files or browse workspace…",
@@ -4236,6 +4239,7 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 						value: BROWSE,
 						icon: "folder",
 						divide: true,
+						further: (words) => void (typed = words),
 					},
 				],
 			});
@@ -4245,6 +4249,7 @@ export async function generateSchemaDocFromSql(sqlPath?: string, targetDocPath?:
 					title: "Choose a SQL/DDL file to document",
 					root: startRoot,
 					initialDir: schemaFolder(),
+					query: typed,
 				});
 				if (!browsed || !sameWorkspace(startRoot, startKey, startEpoch)) return;
 				sourcePath = browsed.path;
@@ -4582,6 +4587,7 @@ export async function linkSchemaDocToSql(mdPath: string): Promise<void> {
 	const GENERATE = "__generate__";
 	const BROWSE = "__browse__";
 	const UNLINK = "__unlink__";
+	let typed = "";
 	const picked = await quickPick<string>({
 		title: `SQL source for ${baseName(mdPath)}`,
 		placeholder: "Pick a SQL/DDL file, generate a 1:1 .sql file, or unlink…",
@@ -4609,6 +4615,7 @@ export async function linkSchemaDocToSql(mdPath: string): Promise<void> {
 				value: BROWSE,
 				detail: "Choose any .sql / .ddl file in the repository",
 				icon: "folder",
+				further: (words) => void (typed = words),
 			},
 			...(currentSource
 				? [
@@ -4634,6 +4641,7 @@ export async function linkSchemaDocToSql(mdPath: string): Promise<void> {
 			title: `Choose SQL source for ${baseName(mdPath)}`,
 			root: startRoot,
 			initialDir: dirName(mdPath),
+			query: typed,
 		});
 		if (!browsed) return;
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;

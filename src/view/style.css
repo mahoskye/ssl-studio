@@ -501,10 +501,23 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .git-clean-hint { margin: var(--space-2) var(--space-4); }
 .git-more { margin: var(--space-1) var(--space-4) var(--space-2); }
 
-.git-changes-body { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.git-changes-body { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; container: git-list / size; }
 .panel-body .tree.git-changes-tree { overflow-x: hidden; overflow-y: auto; padding-bottom: var(--space-2); }
-.git-sec-head { display: flex; align-items: center; gap: var(--space-1); padding: 2px var(--space-3) 2px var(--space-2); min-height: calc(24px * var(--ui-scale)); color: var(--side-fg); }
-.git-sec-head:hover { background: var(--hover); }
+.git-sec-head { display: flex; align-items: center; gap: var(--space-1); padding: 2px var(--space-3) 2px var(--space-2); min-height: calc(24px * var(--ui-scale)); background: var(--side-bg); color: var(--side-fg); }
+/* The head of a group stays over its rows while they are scrolled, below the head of its repository where there are several,
+   as long as the list has room for a few rows beside them. What gets the keyboard is scrolled to below them. */
+@container git-list (min-height: 7em) {
+	.git-changes-body:not(.multi) .git-sec-head { position: sticky; top: 0; z-index: 2; }
+	.git-changes-body:not(.multi) :is([data-row], [data-row] button) { scroll-margin-top: calc(24px * var(--ui-scale)); }
+}
+@container git-list (min-height: 9em) {
+	.git-repo-section-head { position: sticky; top: 0; z-index: 3; }
+	.git-changes-body.multi .git-sec-head { position: sticky; top: calc(26px * var(--ui-scale) - 1px); z-index: 2; }
+	.git-repo-section-body :is(button, textarea) { scroll-margin-top: calc(26px * var(--ui-scale)); }
+	.git-repo-section-body :is([data-row], [data-row] button) { scroll-margin-top: calc(50px * var(--ui-scale)); }
+}
+/* Over the panel's own colour: that of a theme for what the mouse is on may be partly see-through, and rows go by under a head. */
+.git-sec-head:hover, .git-repo-section-head:hover { background: linear-gradient(var(--hover), var(--hover)), var(--side-bg); }
 .git-sec-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--space-2); padding: 0; text-align: left; font-size: var(--text-sm); font-weight: 600; color: inherit; }
 .git-sec-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .git-merge-icon { color: var(--error); font-size: calc(13px * var(--ui-scale)); flex: none; }
@@ -3401,6 +3414,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 
 .git-ticket-scope {
 	display: inline-flex;
+	flex-wrap: wrap;
 	align-items: center;
 	gap: 2px;
 	margin: var(--space-1) var(--space-4) var(--space-2);
@@ -6082,9 +6096,6 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 }
 .git-repo-section.focused > .git-repo-section-head {
 	box-shadow: inset 2px 0 0 var(--accent);
-}
-.git-repo-section-head:hover {
-	background: var(--hover);
 }
 .git-repo-section-toggle {
 	flex: 1;

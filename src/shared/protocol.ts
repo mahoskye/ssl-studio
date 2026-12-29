@@ -629,6 +629,8 @@ export interface BackendApi {
 	gitMovesSince(since: number, repoRoot?: string): Promise<TicketGitCommit[]>;
 	/** Recent local Git commits on HEAD with branch/tag refs, parent SHAs, and changed files (ADR 0022). */
 	gitRecentLog(limit?: number, repoRoot?: string, toChoose?: boolean): Promise<GitGraphCommit[]>;
+	/** The commit that has this number, or begins with it, on whichever branch it is. Null where there is none. */
+	gitCommitAt(id: string, repoRoot?: string): Promise<GitGraphCommit | null>;
 	/** Initializes a new local Git repository in the workspace folder (or `repoRoot`) when none encloses it (ADR 0022). */
 	gitInit(repoRoot?: string): Promise<GitActionResult>;
 	/** A file's text at a specific Git commit SHA (using its path in that commit when renamed). Null when binary or absent. */

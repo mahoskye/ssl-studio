@@ -2,7 +2,7 @@
 // A command's keys are in DEFAULT_KEYS and nowhere else; the user's own are
 // in the `keys` setting.
 import type { Side } from "../shared/conflicts";
-import { stagedOf, stashName, type GitStatus } from "../shared/gitStatus";
+import { stagedOf, stashName, type GitFile, type GitStatus } from "../shared/gitStatus";
 import type { GitRemoteResult, RemoteOptions, RemoteStep } from "../shared/gitRemote";
 import { OS, shownPath } from "../shared/osWords";
 import { flush, snapshot, untrack } from "solid-js";
@@ -49,7 +49,7 @@ import { isDebugSessionActive, isDebugSteppingActive } from "./debug/store";
 import { lineChanges } from "../shared/lineDiff";
 import { localDay } from "../shared/dates";
 import { baseName, dirName, hasDotGitSegment, isInside, joinPath, relativePath, relativeTo } from "../shared/paths";
-import { defaultLayout, type DocFile, type GitBranchesResult, type GitMergeHow, type GitMergeResult, type GitStashResult, type Settings, type SettingsPatch } from "../shared/protocol";
+import { defaultLayout, type DocFile, type GitBranchesResult, type GitGraphCommit, type GitMergeHow, type GitMergeResult, type GitStashResult, type Settings, type SettingsPatch } from "../shared/protocol";
 import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, ON_THE_TEXT, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
 import { byName } from "../shared/nameOrder";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
@@ -1729,6 +1729,7 @@ export async function manageWorkspaceFoldersCommand() {
 				description: "Attach another folder alongside the open ones",
 				icon: "add" as const,
 				value: "__add__",
+				further: true as const,
 			},
 		],
 	});
@@ -2338,6 +2339,7 @@ async function setDocStatusCommand() {
 	const listed = docs().find((d) => d.exists && canonical(d.path) === canonical(p));
 	const choices = statusesFor(listed);
 	const CUSTOM = "__custom__";
+	let typed = "";
 	const picked = await quickPick<string>({
 		title: `Change status for ${listed?.title || displayName(p)}`,
 		placeholder: "Select or search status…",
@@ -2348,11 +2350,11 @@ async function setDocStatusCommand() {
 				checked: Boolean(listed?.status && listed.status.toLowerCase() === s.toLowerCase()),
 				badge: { text: s, tone: toneOf(s) },
 			})),
-			{ label: "Custom status…", value: CUSTOM, icon: "edit", divide: true },
+			{ label: "Custom status…", value: CUSTOM, icon: "edit", divide: true, further: (words) => void (typed = words) },
 		],
 	});
 	if (!picked || !sameCmdWorkspace(startRoot, startWsKey, startEpoch) || isPathReadOnly(p)) return;
-	const nextStatus = picked === CUSTOM ? (await ask("New status"))?.trim() : picked;
+	const nextStatus = picked === CUSTOM ? (await ask("New status", typed))?.trim() : picked;
 	if (!nextStatus || !sameCmdWorkspace(startRoot, startWsKey, startEpoch) || isPathReadOnly(p)) return;
 	await setStatus(p, nextStatus);
 }
@@ -2569,7 +2571,7 @@ export function flowchartSourceRows(at: FlowchartSources, begins: FlowchartBegin
 	else if (at.clipboard === null) without.push({ label: "Clipboard", value: { from: "clipboard" }, description: "This window was not allowed to read the clipboard", icon: "copy" });
 	else if (copied !== null) found.push({ label: "Clipboard", value: { from: "clipboard" }, detail: copied, icon: "copy" });
 	else without.push({ label: "Clipboard", value: { from: "clipboard" }, description: "The clipboard holds no flowchart", icon: "copy" });
-	return [...found, ...without, { label: "Choose a file…", value: { from: "file" }, detail: "A .mmd or .md file of the workspace", icon: "folder", divide: true }];
+	return [...found, ...without, { label: "Choose a file…", value: { from: "file" }, detail: "A .mmd or .md file of the workspace", icon: "folder", divide: true, further: true }];
 }
 
 /** The clipboard's text, or null when this window may not read it: a web view can refuse, or have no way to. */
@@ -3076,14 +3078,18 @@ function remoteBranches(info: GitBranchesResult): QuickPickOption<GitPlace>[] {
 /** The tags, the other branches and the last commits, for a question about one place in the history. */
 async function gitPlaces(root: string | undefined, withLast: boolean): Promise<QuickPickOption<GitPlace>[]> {
 	const [tags, branches, recent] = await Promise.all([backend.gitTags(root).catch(() => []), backend.gitBranches(root).catch(() => null), backend.gitRecentLog(200, root, true).catch(() => [])]);
-	const day = (time: number) => localDay(new Date(time));
 	return [
-		...tags.map((tag) => ({ label: tag.name, value: { ref: `refs/tags/${tag.name}`, name: tag.name }, icon: "tag" as const, description: day(tag.time) })),
+		...tags.map((tag) => ({ label: tag.name, value: { ref: `refs/tags/${tag.name}`, name: tag.name }, icon: "tag" as const, description: dayOf(tag.time) })),
 		...(branches?.branches ?? []).filter((branch) => !branch.current).map((branch, at) => ({ label: branch.name, value: { ref: `refs/heads/${branch.name}`, name: branch.name }, icon: "git-branch" as const, description: branch.lastSubject, divide: at === 0 && tags.length > 0 })),
 		...(branches ? remoteBranches(branches) : []),
-		...recent.slice(withLast ? 0 : 1).map((commit, at) => ({ label: commit.subject, value: { ref: commit.sha, name: commit.shortSha }, icon: "git-commit" as const, description: `${commit.shortSha} · ${day(commit.time)}`, keywords: commit.sha, divide: at === 0 })),
+		...recent.slice(withLast ? 0 : 1).map((commit, at) => ({ ...commitPlace(commit), divide: at === 0 })),
 	];
 }
+
+const dayOf = (time: number) => localDay(new Date(time));
+const commitPlace = (commit: GitGraphCommit): QuickPickOption<GitPlace> => ({ label: commit.subject, value: { ref: commit.sha, name: commit.shortSha }, icon: "git-commit", description: `${commit.shortSha} · ${dayOf(commit.time)}`, keywords: commit.sha });
+/** The commit whose number is typed in such a list, where it is an older one than those listed or on another branch. */
+const placeByNumber = (root: string | undefined) => async (typed: string) => (/^[0-9a-f]{4,40}$/i.test(typed) ? [await backend.gitCommitAt(typed, root)].flatMap((commit) => (commit ? [commitPlace(commit)] : [])) : []);
 
 /** A name typed as words is meant with hyphens: git takes no space in it. */
 const asRefName = (typed: string) => typed.trim().replace(/\s+/g, "-");
@@ -3283,7 +3289,7 @@ export async function gitCreateBranchFromForRepo(explicitRepoRoot?: string) {
 	const items = await gitPlaces(git.root, true);
 	if (git.isStale()) return;
 	if (!items.length) return notify("There is no commit here yet to begin a branch at.");
-	const from = await quickPick<GitPlace>({ title: git.title("Create a branch from"), placeholder: "Which tag, branch or commit?", items });
+	const from = await quickPick<GitPlace>({ title: git.title("Create a branch from"), placeholder: "Which tag, branch or commit?", items, find: placeByNumber(git.root) });
 	if (from && !git.isStale()) await gitCreateBranchForRepo(git.root, from);
 }
 
@@ -3299,14 +3305,14 @@ async function leavesCommitsAlone(root: string | undefined, known?: GitBranchesR
 	return answer === MAKE ? gitCreateBranchForRepo(root) : answer === LEAVE;
 }
 
-/** Checks out a tag or a commit by itself, on no branch: to look at what was delivered, or to try something against it. */
-export async function gitCheckoutAtForRepo(explicitRepoRoot?: string, place?: GitPlace) {
+/** Checks out a tag or a commit by itself, on no branch: to look at what was delivered, or to try something against it. `typed` is what its list looks for when it opens. */
+export async function gitCheckoutAtForRepo(explicitRepoRoot?: string, place?: GitPlace, typed = "") {
 	const git = await gitCommandAt("Switch to a Commit", explicitRepoRoot, undefined, true);
 	if (!git) return;
 	const items = place ? [] : await gitPlaces(git.root, false);
 	if (git.isStale()) return;
 	if (!place && !items.length) return notify("There is no other commit here to switch to.");
-	const at = place ?? (await quickPick<GitPlace>({ title: git.title("Switch to a tag or commit"), placeholder: "Which tag, branch or commit?", items }));
+	const at = place ?? (await quickPick<GitPlace>({ title: git.title("Switch to a tag or commit"), placeholder: "Which tag, branch or commit?", items, value: typed, find: placeByNumber(git.root) }));
 	if (!at || git.isStale()) return;
 	const may = await mayChangeLocked(git, `Switch it to ${at.name}`, "Switch");
 	if (!may || git.isStale() || !(await leavesCommitsAlone(git.root, undefined, may === "locked")) || git.isStale()) return;
@@ -3319,9 +3325,9 @@ export async function gitCheckoutAtForRepo(explicitRepoRoot?: string, place?: Gi
 
 /**
  * Makes a branch where the folder stands, or at another place, for a name that is typed, and switches to it. What is not
- * committed comes along, as with git itself. True when it is there.
+ * committed comes along, as with git itself. True when it is there. `name` is the one that the box begins with.
  */
-export async function gitCreateBranchForRepo(explicitRepoRoot?: string, at?: GitPlace): Promise<boolean> {
+export async function gitCreateBranchForRepo(explicitRepoRoot?: string, at?: GitPlace, name = ""): Promise<boolean> {
 	const { projectLeft } = await import("./git");
 	const isStale = projectLeft();
 	const target = await resolveGitCommandRepo("Create Branch", explicitRepoRoot, false);
@@ -3330,7 +3336,7 @@ export async function gitCreateBranchForRepo(explicitRepoRoot?: string, at?: Git
 	const from = at && at.ref !== (await backend.gitHeadSha(target.root).catch(() => null)) ? at : undefined;
 	if (isStale()) return false;
 	if (from && (!(await leavesCommitsAlone(target.root)) || isStale())) return false;
-	const typed = await ask(from ? `Name of the new branch, from ${from.name}` : "Name of the new branch", ticketAtHand() && !from ? `${ticketAtHand()}-` : "");
+	const typed = await ask(from ? `Name of the new branch, from ${from.name}` : "Name of the new branch", asRefName(name) || (ticketAtHand() && !from ? `${ticketAtHand()}-` : ""));
 	if (!typed?.trim() || isStale()) return false;
 	// The files change with it, as with a switch.
 	if (from && (!(await confirmDirtyFilesForGitAction(`switching to "${asRefName(typed)}"`, target.root, isStale)) || isStale())) return false;
@@ -3396,7 +3402,7 @@ export async function gitFilesSinceCommand(explicitRepoRoot?: string, place?: Gi
 	const items = place ? [] : await gitPlaces(target.root, false);
 	if (isStale()) return;
 	if (!place && !items.length) return notify("There is no commit here yet to compare with.");
-	const picked = place ?? (await quickPick<GitPlace>({ title: `${target.name ? `${target.name} — ` : ""}Files changed since`, placeholder: "Which tag, branch or commit?", items }));
+	const picked = place ?? (await quickPick<GitPlace>({ title: `${target.name ? `${target.name} — ` : ""}Files changed since`, placeholder: "Which tag, branch or commit?", items, find: placeByNumber(target.root) }));
 	if (!picked || isStale()) return;
 	const since = await backend.gitFilesSince(picked.ref, target.root).catch((e: any) => void notify(`The files are not listed: ${String(e?.message ?? e)}`, "error"));
 	if (!since || isStale()) return;
@@ -3515,12 +3521,25 @@ async function acceptAllCommand(side: Side) {
 	await (await import("./git")).takeEverywhere(path, side);
 }
 
+/**
+ * What the box for a stash's message begins with: the ticket that is offered for a commit of the changes that go into it.
+ * The tickets are the project's, so in another repository there is none.
+ */
+const ticketOfChanges = async (repoRoot: string | undefined, goes: (file: GitFile) => boolean, more = "") => {
+	const { repoAt, repoStatusFor } = await import("./git");
+	if (repoAt(repoRoot) !== repoAt()) return "";
+	const status = repoStatusFor(repoRoot);
+	const [first] = (await import("./ticketInWork")).ticketsAtWork(status && { ...status, files: status.files.filter(goes) });
+	return first ? `${first.key}: ${more}` : "";
+};
+
 /** Stashes chosen files, those git does not follow yet among them. */
 export async function gitStashFiles(paths: string[], repoRoot?: string) {
 	const { projectLeft } = await import("./git");
 	const isStale = projectLeft();
 	const said = paths.length === 1 ? baseName(paths[0]!) : `${paths.length} files`;
-	const msg = await ask(`Stash ${said}. What is it? (optional)`, ticketAtHand() ? `${ticketAtHand()}: ` : "");
+	const chosen = new Set(paths.map((path) => canonical(path)));
+	const msg = await ask(`Stash ${said}. What is it? (optional)`, await ticketOfChanges(repoRoot, (file) => chosen.has(canonical(file.path))));
 	if (msg === null || isStale()) return;
 	if (!(await confirmDirtyFilesForGitAction("stashing", repoRoot, isStale, paths)) || isStale()) return;
 	const res = await backend.gitStash("push", stashMessage(msg), repoRoot, { paths, untracked: true }).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }));
@@ -3538,11 +3557,16 @@ export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
 	const target = await resolveGitCommandRepo("Switch Branch", explicitRepoRoot, true);
 	if (!target || isStale()) return;
 	const lockedNow = await isGitRepoReadOnlyNow(target.root);
-	const info = await backend.gitBranches(target.root).catch(() => null);
+	const [info, tags] = await Promise.all([backend.gitBranches(target.root).catch(() => null), backend.gitTags(target.root).catch(() => [])]);
 	if (isStale()) return;
 	if (!info) return notify("This folder is not in a Git repository.");
 	const prefix = target.name ? `${target.name} — ` : "";
 	const elsewhere = info.remote;
+	/** A commit's number, or a tag's name as far as it is typed: a new branch is seldom to be called like a tag. */
+	const isElsewhere = (words: string) => /^[0-9a-f]{7,40}$/i.test(words) || tags.some(({ name }) => name.toLowerCase().startsWith(words.toLowerCase()));
+	// What was typed for the line that leads on: a commit's number, or the name that no branch has.
+	let typed = "";
+	const further = (words: string) => void (typed = words);
 	const answer = await quickPick<string>({
 		title: `${prefix}Switch Git branch (current: ${info.current || "detached"})`,
 		placeholder: "Which branch?",
@@ -3565,15 +3589,15 @@ export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
 				description: b.lastSubject,
 			})),
 			// A branch's name has no space in it, so none of these can be one.
-			...(lockedNow ? [] : [{ label: "Create new branch…", value: NEW_BRANCH, icon: "add" as const, divide: true, detail: "From where the folder stands now" }]),
-			{ label: "Switch to a tag or commit…", value: AT_COMMIT, icon: "git-commit" as const, detail: "On no branch", divide: lockedNow },
+			...(lockedNow ? [] : [{ label: "Create new branch…", value: NEW_BRANCH, icon: "add" as const, divide: true, detail: "From where the folder stands now", further }]),
+			{ label: "Switch to a tag or commit…", value: AT_COMMIT, icon: "git-commit" as const, detail: "On no branch", divide: lockedNow, further, meant: isElsewhere },
 			...(!lockedNow && otherBranches(info, "git-merge").length ? [{ label: `Merge a branch into ${info.current || "this commit"}…`, value: MERGE_BRANCH, icon: "git-merge" as const }] : []),
 		],
 	});
 	if (!answer || isStale()) return;
-	if (answer === NEW_BRANCH) return gitCreateBranchForRepo(target.root);
+	if (answer === NEW_BRANCH) return gitCreateBranchForRepo(target.root, undefined, typed);
 	if (answer === MERGE_BRANCH) return gitMergeBranchForRepo(target.root);
-	if (answer === AT_COMMIT) return gitCheckoutAtForRepo(target.root);
+	if (answer === AT_COMMIT) return gitCheckoutAtForRepo(target.root, undefined, typed);
 	const there = answer.startsWith(THERE) ? elsewhere[Number(answer.slice(THERE.length))] : undefined;
 	const picked = there?.name ?? answer;
 	// A new repository is on a branch that has no commit: the one of that name on the remote can still be gone to.
@@ -3708,7 +3732,7 @@ export async function gitStashForRepo(explicitRepoRoot?: string) {
 	});
 	if (!action || isStale()) return;
 	if (action === "push" || action === "push-all") {
-		const defaultMsg = ticketAtHand() ? `${ticketAtHand()}: WIP` : "";
+		const defaultMsg = await ticketOfChanges(target.root, (file) => action === "push-all" || file.unstaged !== "untracked", "WIP");
 		const msg = await ask("What is it? (optional)", defaultMsg);
 		if (msg === null || isStale()) return;
 		if (await isGitRepoReadOnlyNow(target.root)) return notify("Cannot stash changes in a read-only workspace folder.", "error");

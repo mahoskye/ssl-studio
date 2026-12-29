@@ -766,6 +766,8 @@ export async function insertImageInteractive(): Promise<void> {
 		defaultAlt = baseName(abs).replace(/\.[^.]+$/, "").replace(/[-_]+/g, " ");
 	};
 
+	let words = "";
+	const further = (typed: string) => void (words = typed);
 	type ImageChoice = { kind: "image"; path: string } | { kind: "browse" } | { kind: "url" };
 	const items: QuickPickOption<ImageChoice>[] = images.map((imgPath) => {
 		const rel = ownerRoot ? relativeTo(ownerRoot, imgPath).replace(/\\/g, "/") : baseName(imgPath);
@@ -785,6 +787,7 @@ export async function insertImageInteractive(): Promise<void> {
 			icon: "folder",
 			description: "Pick any image or attachment from the workspace file browser",
 			divide: images.length > 0,
+			further,
 		});
 	}
 	items.push({
@@ -793,6 +796,8 @@ export async function insertImageInteractive(): Promise<void> {
 		icon: "file-media",
 		description: `Paste an https:// image URL (tip: you can also paste screenshots with ${displayKeyForPlatform("ctrl+v", isMacPlatform())})`,
 		divide: !ownerRoot && images.length > 0,
+		further,
+		meant: (typed) => /^https?:/i.test(typed),
 	});
 
 	// Run pickers BEFORE switching Read -> Live so pressing Escape leaves view mode untouched.
@@ -815,11 +820,12 @@ export async function insertImageInteractive(): Promise<void> {
 				rel: relativeTo(ownerRoot, p).replace(/\\/g, "/"),
 			})),
 			pinnedLabel: "Image",
+			query: words,
 		});
 		if (!chosen || !activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
 		formatLocalTarget(chosen.path);
 	} else {
-		const typed = (await ask("Image URL (https://…)", "https://"))?.trim();
+		const typed = (await ask("Image URL (https://…)", /^https?:/i.test(words) ? words : "https://"))?.trim();
 		if (!typed || !activeDocIfCurrent(startRoot, canonPath, startEpoch) || workspaceKey() !== startWs || isPathReadOnly(path)) return;
 		targetSrc = typed;
 	}

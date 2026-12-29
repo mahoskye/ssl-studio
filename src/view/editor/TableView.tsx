@@ -4310,6 +4310,7 @@ export function TableView(props: { path: string; group?: number }) {
 		}
 		const suggestions = rule ? suggestionsForColumn(rule, existing) : [...new Set(existing.map((v) => v.trim()).filter(Boolean))];
 		const visCount = visibleSelectedRows().length;
+		let typed = "";
 		type StatusPick = { kind: "value"; value: string } | { kind: "custom" } | { kind: "clear" };
 		const items: QuickPickOption<StatusPick>[] = [
 			...suggestions.map((val): QuickPickOption<StatusPick> => {
@@ -4323,7 +4324,7 @@ export function TableView(props: { path: string; group?: number }) {
 					detail: n > 0 ? `${n} ${n === 1 ? "row" : "rows"}` : undefined,
 				};
 			}),
-			{ label: "Enter custom value…", value: { kind: "custom" }, icon: "edit", divide: suggestions.length > 0 },
+			{ label: "Enter custom value…", value: { kind: "custom" }, icon: "edit", divide: suggestions.length > 0, further: (words) => void (typed = words) },
 			{ label: "Clear value", value: { kind: "clear" }, icon: "discard", danger: true },
 		];
 		const startWsKey = workspaceKey();
@@ -4337,7 +4338,7 @@ export function TableView(props: { path: string; group?: number }) {
 		if (!picked || isModelGone() || staleWs() || !guardWritable()) return;
 		if (picked.kind === "clear") return bulkSetColumn(col, "");
 		if (picked.kind === "custom") {
-			const custom = await ask(`Value for “${headerName(col)}”`);
+			const custom = await ask(`Value for “${headerName(col)}”`, typed);
 			if (custom !== null && !isModelGone() && !staleWs() && guardWritable()) bulkSetColumn(col, custom);
 			return;
 		}
@@ -4354,6 +4355,7 @@ export function TableView(props: { path: string; group?: number }) {
 		const ticketDocs = docs().filter((d) => d.group === "tickets" && d.exists && d.ticket);
 		const seen = new Set<string>();
 		const visCount = visibleSelectedRows().length;
+		let typed = "";
 		type TicketPick = { kind: "ticket"; key: string } | { kind: "custom" } | { kind: "clear" };
 		const items: QuickPickOption<TicketPick>[] = [];
 		for (const d of ticketDocs) {
@@ -4370,7 +4372,7 @@ export function TableView(props: { path: string; group?: number }) {
 			});
 		}
 		items.push(
-			{ label: "Enter custom ticket key…", value: { kind: "custom" }, icon: "edit", divide: items.length > 0 },
+			{ label: "Enter custom ticket key…", value: { kind: "custom" }, icon: "edit", divide: items.length > 0, further: (words) => void (typed = words) },
 			{ label: "Clear ticket", value: { kind: "clear" }, icon: "discard", danger: true },
 		);
 		const startWsKey = workspaceKey();
@@ -4384,7 +4386,7 @@ export function TableView(props: { path: string; group?: number }) {
 		if (!picked || isModelGone() || staleWs() || !guardWritable()) return;
 		if (picked.kind === "clear") return bulkSetColumn(col, "");
 		if (picked.kind === "custom") {
-			const custom = await ask("Ticket key (e.g. LIMS-101)");
+			const custom = await ask("Ticket key (e.g. LIMS-101)", typed);
 			if (custom !== null && !isModelGone() && !staleWs() && guardWritable()) bulkSetColumn(col, custom.trim());
 			return;
 		}

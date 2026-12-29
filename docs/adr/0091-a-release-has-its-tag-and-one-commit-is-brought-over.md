@@ -1,6 +1,8 @@
 # ADR 0091: A release has its tag, and one commit is brought over by itself
 
-**Status:** Accepted
+**Status:** Accepted; one point superseded by
+[ADR 0126](0126-one-rule-says-which-ticket-is-at-work.md)
+(a commit that is brought over says where it is from)
 **Date:** 2026-12-25
 **Decided by:** the agent, in a working day (delegated by the user's request to
 mend what the day turns up and to add what is missing). VS Code is the

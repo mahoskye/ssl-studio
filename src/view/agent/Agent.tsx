@@ -99,7 +99,7 @@ import { isAllowedContextPath } from "../plan/assist";
 import { contextSaid, room, type ContextBudget } from "../../shared/contextBudget";
 import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
 import { checkTables } from "../../shared/docTables";
-import { frontMatter, many, withFrontMatter } from "../../shared/frontMatter";
+import { frontMatter, withFrontMatter } from "../../shared/frontMatter";
 import { ChangedFiles } from "./ChangedFiles";
 import { ChangedLine, LookedLine, ThoughtLine } from "./FoldedLines";
 import { askedNext, feedOf, GO_ON, questionParts, TURN_ENDED, type FeedRow } from "./feed";
@@ -125,7 +125,7 @@ import type {
 import { keysIn, ticketColumn } from "../../shared/registryTickets";
 import { describedTables, hasSchemaTables, referencedSchemaTables, tablesSaid } from "../../shared/schemaIndex";
 import { renderTemplate } from "../../shared/templater";
-import { cut, docsGoverningFile, ticketAtHand as listedTicketAtHand, ticketForFile, ticketNamedIn, ticketWork, workFor, type WorkTextOptions } from "../../shared/workContext";
+import { cut, docsGoverningFile, ticketClosed, ticketForFile, ticketNamedIn, ticketWork, workFor, type WorkTextOptions } from "../../shared/workContext";
 import { backend, fileExists } from "../backend";
 import { ask as askDialog, browseWorkspaceFile, choose, quickPick, quickPickMany } from "../dialogs";
 import { refreshDocAudit } from "../docAudit";
@@ -133,6 +133,7 @@ import { gitRepos, gitStatus, gitVersion, repoForPath } from "../git";
 import { addPlanTest, parsePlan, planTestsOf, printPlan } from "../plan/model";
 import { docs, createFileWithText, isTestScript } from "../project";
 import { appendNoteToTicket, promoteToKnowledge, saveAsSnippet, staleCatalogSummary, staleCatalogSummaryAsync, ticketAtHand, updateCatalogs, workPrompt } from "../projectDocs";
+import { activeBeside, ticketsAtWork, ticketsAtWorkNow, whyThisTicket } from "../ticketInWork";
 import { languageFor } from "../editor/languages";
 import { recall, remember } from "../graph/canvas";
 
@@ -252,6 +253,8 @@ type ActiveCustomAgentCtx = {
 type AgentContextState = {
 	root: string | null;
 	pickedTicket: string | null;
+	/** It was closed already when it was chosen: the question is about what was done. */
+	pickedClosed?: boolean;
 	withDiagnostics: boolean;
 	withSchema: boolean;
 	withRefTables: boolean;
@@ -636,63 +639,51 @@ const CONTEXT_SETTLE_MS = 250;
  * conversation and the active ticket of that time. A follow-up seldom names it again. Another ticket made the active one
  * since is the person's later word, and goes before it.
  */
-const [askedTicket, setAskedTicket] = createSignal<{ ticket: string; epoch: number; active: string } | null>(null);
+const [askedTicket, setAskedTicket] = createSignal<{ ticket: string; epoch: number; active: string; closed: boolean } | null>(null);
 const talkedTicket = (question: string, files: readonly DocFile[], active: string): string => {
 	const named = ticketNamedIn(question, files);
 	if (named) return named;
 	const asked = askedTicket();
-	return asked && asked.epoch === chatSessionEpoch() && asked.active === active ? asked.ticket : "";
+	return asked && asked.epoch === chatSessionEpoch() && asked.active === active && !closedSince(asked.ticket, asked.closed, files) ? asked.ticket : "";
 };
+/** A ticket that was closed after it was asked about or chosen has been dealt with: it does not go along any more. */
+const closedSince = (ticket: string, before: boolean | undefined, files: readonly DocFile[]) => !before && ticketClosed(files, ticket);
+/** The ticket that was chosen for the question: "" for none, null for the one at hand. */
+const pickedOf = (ctx: { pickedTicket: string | null; pickedClosed?: boolean }, files: readonly DocFile[]) => (ctx.pickedTicket && closedSince(ctx.pickedTicket, ctx.pickedClosed, files) ? null : ctx.pickedTicket);
+/** The ticket at work, the first of those offered for a commit that is not closed: what is done is not asked about. */
+const openTicket = <T extends { key: string }>(at: readonly T[], files: readonly DocFile[]): T | undefined => at.find(({ key }) => !ticketClosed(files, key));
 
 /** Makes a ticket the one that goes along, as a draft handed over for it asks. */
 export function goesWithTicket(ticket: string) {
 	setAgentCtx((s) => {
 		s.pickedTicket = ticket;
+		s.pickedClosed = ticketClosed(untrack(docs), ticket);
 	});
 	setWithWork(true);
 	remember("agent.withWork", "yes");
 }
 
-/** Auto-detected ticket (reactive): the one the question or its conversation names > explicit workspace activeTicket > file-specific ticket > single in-progress ticket. */
+/** Auto-detected ticket (reactive): the one the question or its conversation names, else the one at work (`ticketsAtWork`). */
 function resolvedAutoTicket(): string {
 	const active = state.settings.activeTicket?.trim() ?? "";
-	return talkedTicket(draft(), docs(), active) || active || ticketForFile(docs(), activePath(), state.workspace?.root) || ticketAtHand();
+	return talkedTicket(draft(), docs(), active) || (openTicket(ticketsAtWork(), docs())?.key ?? "");
 }
 
 /** Auto-detected ticket (imperative): reads unflushed `snapshot(state)` so workspace/tab/setting switches are seen immediately. */
 function resolvedAutoTicketNow(question = untrack(draft)): string {
 	const cur = snapshot(state);
 	const root = cur.workspace?.root;
-	const curPath = cur.groups[cur.activeGroup]?.active ?? null;
 	const allDocs = untrack(docs);
 	const scopedDocs = root ? allDocs.filter((d) => isInside(root, d.path)) : allDocs;
-	const explicit = cur.settings.activeTicket?.trim() ?? "";
-	const talked = untrack(() => talkedTicket(question, scopedDocs, explicit));
-	if (talked) return talked;
-	if (explicit) return explicit;
-	const byFile = ticketForFile(scopedDocs, curPath, root);
-	if (byFile) return byFile;
-	if (curPath) {
-		const openDoc = documents.get(curPath);
-		if (openDoc && !openDoc.binary) {
-			if (curPath.toLowerCase().endsWith(".plan.json")) {
-				const t = parsePlan(openDoc.model.getValue()).plan?.ticket;
-				if (typeof t === "string" && t.trim()) return t.trim();
-			} else if (/\.(md|markdown)$/i.test(curPath)) {
-				const { values } = frontMatter(openDoc.model.getValue());
-				const fromOpen = many(values.ticket)[0] ?? many(values.tickets)[0] ?? "";
-				if (fromOpen) return fromOpen;
-			}
-		}
-	}
-	return listedTicketAtHand(scopedDocs, curPath);
+	const talked = untrack(() => talkedTicket(question, scopedDocs, cur.settings.activeTicket?.trim() ?? ""));
+	return talked || (untrack(() => openTicket(ticketsAtWorkNow(), scopedDocs))?.key ?? "");
 }
 
 /** Current ticket & extra-context options configured in the Agent panel (honored by `Ctrl+Alt+I` too). */
 export function currentAgentContext(): { includeWork: boolean; ticket: string; workOptions: WorkTextOptions } {
 	ensureAgentWorkspace();
 	const ctx = snapshot(agentCtx);
-	const picked = ctx.pickedTicket;
+	const picked = pickedOf(ctx, untrack(docs));
 	const auto = resolvedAutoTicketNow();
 	const ticket = picked === null ? auto : picked;
 	const includeWork = Boolean(ticket) && (picked !== null || untrack(withWork));
@@ -1402,10 +1393,11 @@ async function runAskAbout(
 	const asked: AskedAt = about ? { selected: null, model: (about.path && documents.get(about.path)?.model) || null, at: about.at ?? null } : askedAt();
 	newTurn();
 	const file = path ? (wsNow ? relativeInWorkspace(path, wsNow).replace(/\\/g, "/") : relativeTo(root, path)) : "";
-	const named = ctx.pickedTicket === null ? ticketNamedIn(question, untrack(docs)) : "";
+	const picked = pickedOf(ctx, untrack(docs));
+	const named = picked === null ? ticketNamedIn(question, untrack(docs)) : "";
 	// A draft made for a ticket gives back what goes along once it is sent, and what follows is still about that ticket.
-	const madeFor = named || (lent ? (ctx.pickedTicket ?? "") : "");
-	if (madeFor) setAskedTicket({ ticket: madeFor, epoch: chatSessionEpoch(), active: curState.settings.activeTicket?.trim() ?? "" });
+	const madeFor = named || (lent ? (picked ?? "") : "");
+	if (madeFor) setAskedTicket({ ticket: madeFor, epoch: chatSessionEpoch(), active: curState.settings.activeTicket?.trim() ?? "", closed: ticketClosed(untrack(docs), madeFor) });
 	const ticket = includeWork ? named || (extra?.ticket ?? resolvedAutoTicketNow(question)) : "";
 	const workOpts = extra?.workOptions ?? {};
 
@@ -1645,8 +1637,8 @@ function askWith(next: Waiting, asks = next.text): Promise<boolean> {
 }
 
 const writtenNow = (question: string): Waiting => {
-	const { pickedTicket } = snapshot(agentCtx);
-	return { text: question, path: activePath(), at: askedAt().at, ticket: pickedTicket === null ? resolvedAutoTicketNow(question) : pickedTicket };
+	const picked = pickedOf(snapshot(agentCtx), untrack(docs));
+	return { text: question, path: activePath(), at: askedAt().at, ticket: picked === null ? resolvedAutoTicketNow(question) : picked };
 };
 
 /** Has a question wait for the reply that is out. */
@@ -2905,15 +2897,13 @@ export function AgentPanel() {
 	const isBusy = () => agent.busy || agent.job || preparing();
 	const { contentEdited, selectionMoved, codeToSend } = followCode(withSelection);
 	const autoTicket = createMemo(() => (contentEdited(), resolvedAutoTicket()));
+	const pickedTicket = createMemo(() => pickedOf(agentCtx, docs()));
 	const allTickets = createMemo(() =>
 		docs()
 			.filter((d) => d.exists && d.group === "tickets" && d.ticket)
 			.sort((a, b) => (a.ticket ?? "").localeCompare(b.ticket ?? "", undefined, { numeric: true })),
 	);
-	const ticket = createMemo(() => {
-		const picked = agentCtx.pickedTicket;
-		return picked === null ? autoTicket() : picked;
-	});
+	const ticket = createMemo(() => pickedTicket() ?? autoTicket());
 	const activeTicketDoc = createMemo(() => {
 		const key = ticket();
 		return key ? allTickets().find((d) => d.ticket?.toLowerCase() === key.toLowerCase()) : undefined;
@@ -2985,7 +2975,7 @@ export function AgentPanel() {
 			// Wait for ensureAgentWorkspace() to reset agentCtx before kicking off an initial or cross-workspace query.
 			if (agentCtx.root !== curKey) return null;
 			const targetTicket = ticket();
-			const sendWork = Boolean(targetTicket) && (agentCtx.pickedTicket !== null || withWork());
+			const sendWork = Boolean(targetTicket) && (pickedTicket() !== null || withWork());
 			const files = agentCtx.attachedFiles.map((f) => ({ path: f.path, rel: f.rel }));
 			const customAgent = agentCtx.activeCustomAgent ? { ...agentCtx.activeCustomAgent } : null;
 			const skills = agentCtx.attachedSkills.map((sk) => ({ ...sk }));
@@ -3210,7 +3200,7 @@ export function AgentPanel() {
 		});
 	};
 	const pickedTicketMissing = createMemo(() => {
-		const picked = agentCtx.pickedTicket;
+		const picked = pickedTicket();
 		return Boolean(picked) && !allTickets().some((t) => t.ticket === picked);
 	});
 	let modelSelectEl: HTMLSelectElement | undefined;
@@ -4306,11 +4296,14 @@ export function AgentPanel() {
 			],
 		});
 		if (picked === null || unmounted) return;
-		setAgentCtx((s) => { s.pickedTicket = picked === AUTO ? null : picked; });
+		setAgentCtx((s) => {
+			s.pickedTicket = picked === AUTO ? null : picked;
+			s.pickedClosed = picked !== AUTO && ticketClosed(docs(), picked);
+		});
 		setWithWork(picked !== NONE);
 		remember("agent.withWork", picked === NONE ? "no" : "yes");
 	};
-	const ticketGoes = () => Boolean(ticket()) && (agentCtx.pickedTicket !== null || withWork());
+	const ticketGoes = () => Boolean(ticket()) && (pickedTicket() !== null || withWork());
 	const count = (n: number) => (n ? ` (${n})` : "");
 	type Extra = "withDiagnostics" | "withRefTables" | "withSchema" | "withRegistries" | "withState" | "withGitDiff" | "withGoverningDocs";
 	/** These go along unless they are taken off: there is nothing to show of them where there are none. */
@@ -4325,8 +4318,14 @@ export function AgentPanel() {
 		{ key: "withState", icon: "note", label: "Project state (STATE.md)", chip: "STATE.md", title: "The summary in STATE.md", any: true },
 		{ key: "withGitDiff", icon: "source-control", label: "Changes not committed yet", chip: "Git changes", title: "The staged and unstaged diff", any: Boolean(resolveGitDiffRepo(activePath(), state.workspace, gitRepos())?.status ?? gitStatus()) },
 	];
+	/** The ticket that goes along because it is at work, and not because it was chosen for the question or named in it. */
+	const goesByItself = () => {
+		const at = openTicket(ticketsAtWork(), docs());
+		return pickedTicket() === null && at?.key === ticket() ? at : undefined;
+	};
 	const goesWith = createMemo(() => {
 		const chips: { id: string; icon: IconName; label: string; title: string; off: () => void }[] = [];
+		const byItself = goesByItself();
 		const code = withSelection() ? codeToSend() : null;
 		const file = baseName(activePath() ?? "");
 		const unknownYet = withSelection() && !code && agent.status.state !== "ready" && activeDoc()?.model.getLanguageId() === "ssl";
@@ -4335,8 +4334,9 @@ export function AgentPanel() {
 		if (ticketGoes()) chips.push({
 			id: "ticket",
 			icon: "tag",
-			label: ticket(),
-			title: pickedTicketMissing() ? "This ticket is not in the project's list" : `${activeTicketDoc()?.title || ticket()}, with its specs, decisions and open questions`,
+			// Another one than the active ticket goes along in sight, and not only in a tooltip.
+			label: byItself && activeBeside(byItself) ? `${ticket()} (active: ${activeBeside(byItself)})` : ticket(),
+			title: pickedTicketMissing() ? "This ticket is not in the project's list" : `${activeTicketDoc()?.title || ticket()}, with its specs, decisions and open questions${byItself ? `. ${whyThisTicket(byItself)}` : ""}`,
 			off: () => {
 				setAgentCtx((s) => { s.pickedTicket = ""; });
 				setWithWork(false);

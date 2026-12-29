@@ -2985,6 +2985,212 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		}
 	});
 
+	/** A project of three wells, WELL-1 in progress and nothing changed: a test says what changes, how far a ticket is and which is the active one. */
+	type Wells = {
+		root: string;
+		/** What the chip of the ticket is called, and its tooltip; nothing where there is none. */
+		chip: () => string[];
+		/** What goes along, by the chip and by the question itself, and what is offered for a commit. */
+		now: () => string[];
+		/** New lines for these tickets in the list of changes, and so many changed scripts. */
+		changed: (keys: string[], scripts?: number) => Promise<void>;
+		set: (key: string, to: string) => Promise<void>;
+		active: (key?: string) => void;
+		type: (text: string) => void;
+		/** The tickets whose own text went with each question. */
+		sent: string[][];
+	};
+	let projects = 0;
+	const inWells = (work: (wells: Wells) => Promise<void>) => async () => {
+		// Of its own: what was chosen for a question in another project goes with none here.
+		const root = `/wells-${++projects}`;
+		const { useProject, docs } = await import("../src/view/project");
+		const { goesWithTicket } = await import("../src/view/agent/Agent");
+		const { ticketsAtWork } = await import("../src/view/ticketInWork");
+		const { refreshGit } = await import("../src/view/git");
+		const kept = snapshot(state).settings.activeTicket;
+		const status: Record<string, string> = { "WELL-1": "In Progress", "WELL-2": "To Do", "WELL-3": "To Do" };
+		let files: object[] = [];
+		const sent: string[][] = [];
+		rpcHandler = (method, args) => {
+			if (method === "docs") return Object.keys(status).map((key) => ({ path: `${root}/docs/tickets/${key}.md`, name: `${key}.md`, group: "tickets", exists: true, ticket: key, title: `About ${key}`, status: status[key] }));
+			if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files };
+			if (method === "read") return { text: `# Text of ${String(args[0]).split("/").at(-1)}`, mtime: 1, binary: false };
+			if (method === "agent" && args[0] === "ask") return sent.push(Object.keys(status).filter((key) => String((args[1] as any)[0].text).includes(`Text of ${key}.md`))), { sessionID: "s-one", outcome: "succeeded", text: "Done." };
+			return method === "agentThreadsList" || method === "agent" ? [] : null;
+		};
+		let dispose = () => {};
+		const chip = () => {
+			flush();
+			const [found, end] = draw(() => elementsOf(AgentPanel()).filter((each) => /^Leave out WELL-/.test(each.props["aria-label"] ?? "")).map((each) => [each.props["aria-label"], each.props.title]));
+			end();
+			return found[0] ?? [];
+		};
+		const now = () => [chip()[0]?.replace("Leave out ", "") ?? "", currentAgentContext().ticket, ticketsAtWork()[0]?.key ?? ""];
+		const changed = async (keys: string[], scripts = 0) => {
+			files = [
+				...(keys.length ? [{ path: `${root}/CHANGES.md`, staged: null, unstaged: "modified", begins: { staged: [], unstaged: keys } }] : []),
+				...Array.from({ length: scripts }, (_, at) => ({ path: `${root}/src/Depth${at}.ssl`, staged: null, unstaged: "modified" })),
+			];
+			await refreshGit();
+			flush();
+		};
+		const set = async (key: string, to: string) => {
+			status[key] = to;
+			setState((s) => { s.treeVersion += 1; });
+			flush();
+			await until(() => docs().find((doc) => doc.ticket === key)?.status === to);
+		};
+		const active = (key?: string) => setState((s) => { s.settings.activeTicket = key; });
+		const type = (text: string) => {
+			const [typed, away] = draw(() => elementsOf(AgentPanel()).find((each) => each.type === "textarea")!.props.onInput as (e: unknown) => void);
+			typed({ currentTarget: { value: text } });
+			flush();
+			away();
+		};
+		try {
+			// Nothing is taken off, and nothing stands in the box.
+			goesWithTicket("WELL-1");
+			setState((s) => { s.workspace = makeWorkspace({ root }); s.settings = { ...structuredClone(DEFAULT_SETTINGS), agentModel: "ollama/qwen3:14b" }; });
+			setAgent((s) => {
+				s.status = { state: "ready", version: "2.6.7" } as any;
+				s.models = [{ providerID: "ollama", id: "qwen3:14b", name: "Qwen3", local: true, tools: true, variants: [] }] as any;
+				s.chatSession = null;
+			});
+			startNewThread();
+			flush();
+			type("");
+			createRoot((end) => { dispose = end; useProject(); });
+			flush();
+			await until(() => docs().length === 3);
+			await changed([]);
+			await work({ root, chip, now, changed, set, active, type, sent });
+		} finally {
+			dispose();
+			startNewThread();
+			setState((s) => { s.settings.activeTicket = kept; });
+			flush();
+		}
+	};
+
+	test("[REQ-07] the ticket that goes along by itself is the one that is offered for a commit, in sight where another is the active one, and one that is closed meanwhile goes", inWells(async ({ chip, now, changed, set, active }) => {
+		const { goesWithTicket } = await import("../src/view/agent/Agent");
+		expect(now()).toEqual(["WELL-1", "WELL-1", "WELL-1"]);
+		expect(chip()[1]).toContain(". It is the only one in progress. Click to");
+		await changed(["WELL-2"]);
+		expect(now()).toEqual(["WELL-2", "WELL-2", "WELL-2"]);
+		// Another was made the active one: that is said where it is seen.
+		active("WELL-3");
+		expect(now()).toEqual(["WELL-2 (active: WELL-3)", "WELL-2", "WELL-2"]);
+		expect(chip()[1]).toContain(". The changed files are for it. The active ticket is WELL-3. Click to");
+		await changed([]);
+		expect(now()).toEqual(["WELL-3", "WELL-3", "WELL-3"]);
+		expect(chip()[1]).toContain(". It is the active ticket. Click to");
+		// Asked about by its name, chosen for a question, made the active one: once it is closed it goes along no more.
+		for (const choose of [() => askAbout("What does well-2 still need?", false, true), () => goesWithTicket("WELL-2"), () => active("WELL-2")]) {
+			await set("WELL-2", "In Progress");
+			active(undefined);
+			flush();
+			await choose();
+			expect(chip()[0]).toBe("Leave out WELL-2");
+			await set("WELL-2", "Done");
+			expect(currentAgentContext().ticket).not.toBe("WELL-2");
+			expect(chip()[0]).not.toBe("Leave out WELL-2");
+		}
+		// One that is closed already is asked about on purpose.
+		active(undefined);
+		flush();
+		goesWithTicket("WELL-2");
+		expect(now().slice(0, 2)).toEqual(["WELL-2", "WELL-2"]);
+	}));
+
+	test("[REQ-07] a ticket that is closed and not committed yet leaves the question to the next one that is open, the active one or that of the branch", inWells(async ({ chip, now, changed, set, active }) => {
+		await changed(["WELL-2"]);
+		await set("WELL-2", "Done");
+		// Its commit is still to be made, and is offered it.
+		expect(now()).toEqual(["", "", "WELL-2"]);
+		active("WELL-3");
+		expect(now()).toEqual(["WELL-3", "WELL-3", "WELL-2"]);
+		expect(chip()[1]).toContain(". It is the active ticket. Click to");
+		await set("WELL-3", "Done");
+		expect(now()).toEqual(["", "", "WELL-2"]);
+	}));
+
+	test("[REQ-06] a question goes without the chosen ticket that was closed meanwhile, and one about a closed ticket is followed by the next", inWells(async ({ now, set, active, type, sent }) => {
+		const { goesWithTicket } = await import("../src/view/agent/Agent");
+		const ask = async (question: string) => {
+			const [, away] = draw(AgentPanel);
+			flush();
+			const before = sent.length;
+			askOn(question);
+			await until(() => sent.length > before && !snapshot(agent).busy);
+			away();
+			type("");
+			return sent.at(-1);
+		};
+		goesWithTicket("WELL-2");
+		expect(await ask("How deep is it?")).toEqual(["WELL-2"]);
+		await set("WELL-2", "Done");
+		expect(await ask("Which one is next?")).toEqual(["WELL-1"]);
+		// Another that a question names is the one that is talked about then, whatever was chosen before.
+		await askAbout("What does well-3 need?", false, true);
+		expect(now().slice(0, 2)).toEqual(["WELL-3", "WELL-3"]);
+		// What was done already when it was asked about is still what is talked about.
+		await askAbout("What was done for well-2?", false, true);
+		expect(now().slice(0, 2)).toEqual(["WELL-2", "WELL-2"]);
+		// What was set a moment ago counts for the question, before the window has shown it.
+		active("WELL-3");
+		expect(currentAgentContext().ticket).toBe("WELL-3");
+	}));
+
+	test("[REQ-07] what changed in a project that was just left says nothing for the next one", inWells(async ({ changed }) => {
+		await changed(["WELL-2"]);
+		expect(currentAgentContext().ticket).toBe("WELL-2");
+		setState((s) => { s.workspace = makeWorkspace({ root: "/ws-next" }); });
+		expect(currentAgentContext().ticket).toBe("");
+	}));
+
+	test("[REQ-07] the ticket at work is told once for what has changed, and not again for each key that is typed or each file that is opened", inWells(async ({ root, now, changed, set, active }) => {
+		const { docs } = await import("../src/view/project");
+		const { gitStatus } = await import("../src/view/git");
+		const { ticketsAtWork } = await import("../src/view/ticketInWork");
+		let read = 0;
+		for (const doc of docs()) Object.defineProperty(doc, "codeRefs", { get: () => (read++, doc.ticket === "WELL-3" ? ["src/Depth0.ssl"] : []) });
+		/** How often the documents are read for what is done, and the ticket after it. */
+		const readFor = (work: () => void) => {
+			const before = read;
+			work();
+			flush();
+			return [read - before, ticketsAtWork()[0]?.key];
+		};
+		await changed([], 40);
+		expect([now(), read > 40]).toEqual([["WELL-3", "WELL-3", "WELL-3"], true]);
+		const [typed, away] = draw(() => elementsOf(AgentPanel()).find((each) => each.type === "textarea")!.props.onInput as (e: unknown) => void);
+		flush();
+		for (const value of ["H", "Ho", "How deep is it?"]) expect([value, readFor(() => typed({ currentTarget: { value } }))]).toEqual([value, [0, "WELL-3"]]);
+		// The panel reads them for the documents of the open file; the ticket does not go by that file here.
+		away();
+		expect(readFor(() => setState((s) => { s.groups[0]!.active = `${root}/src/Depth7.ssl`; }))).toEqual([0, "WELL-3"]);
+		// The active one is another word, and so is what git says next.
+		expect(readFor(() => active("WELL-2"))[1]).toBe("WELL-2");
+		await changed(["WELL-1"], 40);
+		expect(ticketsAtWork()[0]?.key).toBe("WELL-1");
+		// Where nothing has changed it goes by the open file, and by what the documents say now, though git says nothing new.
+		await changed([]);
+		active();
+		const said = gitStatus();
+		const opened = (path: string | null) => {
+			setState((s) => { s.groups[0]!.active = path; });
+			flush();
+			return ticketsAtWork(said)[0]?.key;
+		};
+		expect(["WELL-2.md", "WELL-3.md"].map((name) => opened(`${root}/docs/tickets/${name}`))).toEqual(["WELL-2", "WELL-3"]);
+		expect(opened(null)).toBe("WELL-1");
+		await set("WELL-1", "Done");
+		await set("WELL-2", "In Progress");
+		expect(ticketsAtWork(said)[0]?.key).toBe("WELL-2");
+	}));
+
 	test("[REQ-06] the project's tables go with a question that names none of them", async () => {
 		const { useProject, docs } = await import("../src/view/project");
 		const table = (name: string) => ({ path: `/ws-tables/schema/database/${name}.md`, name: `database/${name}.md`, group: "schema", kind: "database", exists: true, title: name });

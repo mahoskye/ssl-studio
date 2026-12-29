@@ -761,7 +761,7 @@ describe("Desktop Window, Browser Host Security, Z-Index & 27-Theme Contrast Con
 	test("[REQ-05] the rules for a narrow part of the window go by its text, so that they come sooner when that is larger", () => {
 		const rules = ["style.css", "editor/cmLive.css"].flatMap((name) => readFileSync(join(import.meta.dir, "../src/view", name), "utf8").match(/@container[^{]*/g) ?? []);
 		expect(rules.length).toBeGreaterThan(30);
-		expect(rules.filter((rule) => !/^@container (?:[a-z-]+ )?\(max-width: [\d.]+em\) $/.test(rule))).toEqual([]);
+		expect(rules.filter((rule) => !/^@container (?:[a-z-]+ )?\((?:max-width|min-height): [\d.]+em\) $/.test(rule))).toEqual([]);
 	});
 
 	test("[REQ-01][CTR-03][CTR-08][CTR-09][KNOB-11][STATE-04][STATE-05] Style.css z-index monotonicity, prefers-reduced-motion, uiScale 0.8..1.6, bottom-bar non-clipping, and 27-theme WCAG AA chrome contrast", () => {
