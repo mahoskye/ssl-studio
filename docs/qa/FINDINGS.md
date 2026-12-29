@@ -26,9 +26,6 @@ None open.
 
 ## P3
 
-- **F2 once opened no box for the new name.** The cursor was in the editor, nothing
-  was said, and the same test passed when it was run again.
-  *Seen by: a test in the running app on macOS, 2026-12-29.*
 - **Opening a document puts the terminal away.** The bottom panel is remembered for
   code and for documents apart ([ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md)),
   so `README.md` after a script closes it. Once, a command meant for the shell was
@@ -115,9 +112,10 @@ None open.
   noticed.** The call graph goes on showing a script that is gone, and not the one that
   came, until the language server is started again. A project folder is noticed
   (ADR 0127). *Seen by: the running app, 2026-12-28.*
-- **A name typed in the first tenth of a second after F2 goes into the script.** The
-  editor's box for a new name takes the keyboard 0.1 s after it is there. With Ctrl+A in
-  between, the whole script is replaced by the name; undo brings it back.
+- **A name typed before the box for it is drawn goes into the script.** The box has the
+  keyboard as soon as it is there, but first the language server is asked. At 10 ms
+  after F2 nothing went wrong, with no time at all it did. With Ctrl+A in between, the
+  whole script is replaced by the name; undo brings it back.
   *Seen by: test in the app, also on a slow Mac, 2026-12-28.*
 - **What is typed right after Enter in "Go to file" goes into the file one was in,** when
   no time at all lies between the keys. At 40 ms nothing goes wrong. The same holds for

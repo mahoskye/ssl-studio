@@ -238,6 +238,7 @@ function createFakeEditor(initialOptions: Record<string, any> = {}) {
 		onMouseLeave: () => ({ dispose() {} }),
 		onKeyDown: () => ({ dispose() {} }),
 		onContextMenu: () => ({ dispose() {} }),
+		getContribution: () => null,
 		addAction: (act: any) => {
 			actions.push(act);
 			return { dispose() {} };

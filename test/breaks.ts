@@ -22469,6 +22469,17 @@ export const breaks: readonly Break[] = [
 	},
 	{
 		task: "rename",
+		what: "The box for a new name stands open without the keyboard where the window is drawn late",
+		spec: "code-editor-lsp-and-formatting",
+		id: "REQ-05",
+		file: "src/view/editor/EditorGroup.tsx",
+		find: "		focusRenameBoxWhenDrawn(editor);\n",
+		replace: "",
+		test: "test/running.code-rename.test.ts",
+		name: "the box for a new name has the keyboard also where the window is drawn late, and what is typed goes into it and not into the script",
+	},
+	{
+		task: "rename",
 		what: "A rename changes two files and leaves the third as it was",
 		spec: "code-editor-lsp-and-formatting",
 		id: "REQ-05",

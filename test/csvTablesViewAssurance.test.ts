@@ -849,7 +849,7 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 				createDiffEditor: () => ({
 					setModel() {},
 					getOriginalEditor: () => ({ createContextKey() {}, focus() {}, getModel: () => null }),
-					getModifiedEditor: () => ({ createContextKey() {}, focus() {}, getModel: () => null }),
+					getModifiedEditor: () => ({ createContextKey() {}, focus() {}, getModel: () => null, getContribution: () => null }),
 					onDidUpdateDiff: () => ({ dispose() {} }),
 					getLineChanges: () => [],
 					updateOptions() {},
