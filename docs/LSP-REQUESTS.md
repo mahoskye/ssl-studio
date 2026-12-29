@@ -489,7 +489,10 @@ contract checks in `test/lsp036Answers.test.ts`.
 
 ## What 0.37.0 to 0.39.0 changed (2026-12-24)
 
-SSL Studio pins `starlims-lsp` **0.39.0**. Every request made so far is answered.
+SSL Studio pins `starlims-lsp` **0.39.0**. Every request filed up to then (L1 to
+L25 and L27) is answered. What was found since, L28 to L36, is
+[below](#l28-a-variable-that-only-an-assignment-makes-found-on-2026-12-25-not-filed-yet)
+and not filed yet.
 `test/lsp039Answers.test.ts` asks the pinned server each of them.
 
 | Request | Issue | Since |

@@ -31068,7 +31068,17 @@ export const breaks: readonly Break[] = [
 		test: "test/running.code-follow.test.ts",
 		name: "Copy for Designer and the SSL in a document, asked for while the language server is yet to be started, say that it is starting, and are formatted once it runs",
 	},
-
+	{
+		task: "save",
+		what: "In a workspace of two folders the second is checked and formatted by the first one's house style",
+		spec: "code-editor-lsp-and-formatting",
+		id: "REQ-11",
+		file: "src/view/lsp/session.ts",
+		find: '(item.section === "ssl" ? this.styleOf(item.scopeUri) : null)',
+		replace: "null",
+		test: "test/running.tools-settings.test.ts",
+		name: "two folders with two house styles are each checked and formatted by their own, whichever is in front",
+	},
 	{
 		task: "write",
 		what: "Format asked for while the language server starts says that it is not running and is to be restarted",
