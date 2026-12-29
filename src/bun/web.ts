@@ -8,7 +8,7 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import type { ServerWebSocket } from "bun";
-import type { BackendEvents, Call, LspState, Push, Reply } from "../shared/protocol";
+import { IN_SETTINGS, type BackendEvents, type Call, type KeptText, type LspState, type Push, type Reply } from "../shared/protocol";
 import { redactSecrets } from "../shared/redact";
 import { createBackend, dispatch } from "./backend";
 import { fileKey } from "./workspace";
@@ -399,6 +399,37 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 		if (only) return void post(only, text);
 		for (const outbox of sockets.values()) outbox.send(text);
 	};
+	/**
+	 * Which tabs of the browser have unsaved text of a document, by its path. The app keeps one text for each document, and
+	 * a tab that was copied by hand has the same ones: whoever typed last had theirs kept, and the other's was gone after a
+	 * restart without a word (ADR 0132).
+	 */
+	const unsavedIn = new Map<string, { tabs: Set<ServerWebSocket<unknown>>; said: boolean }>();
+	const hasUnsaved = (tab: ServerWebSocket<unknown>, path: string) => {
+		const of = unsavedIn.get(path) ?? { tabs: new Set(), said: false };
+		unsavedIn.set(path, of);
+		of.tabs.add(tab);
+		return of;
+	};
+	/** Says whether another tab still has some. */
+	const hasNoUnsaved = (tab: ServerWebSocket<unknown>, path: string): boolean => {
+		const of = unsavedIn.get(path);
+		of?.tabs.delete(tab);
+		if (of?.tabs.size) return true;
+		unsavedIn.delete(path);
+		return false;
+	};
+	/** What a tab asks to have kept and forgotten, as it goes to the app: what another tab still has unsaved is not forgotten. */
+	const keepOf = (tab: ServerWebSocket<unknown>, [root, keep, drop]: unknown[]): unknown[] => {
+		for (const { path } of Array.isArray(keep) ? (keep as KeptText[]) : []) {
+			const of = hasUnsaved(tab, path);
+			if (of.tabs.size < 2 || of.said) continue;
+			of.said = true;
+			const text = `${path.split(/[\\/:]/).at(-1)} has unsaved text in two tabs of the browser. Only one text is kept for it, the one typed in last: save it in one of them.`;
+			for (const each of of.tabs) push("notice", { kind: "error", text }, each);
+		}
+		return [root, keep, Array.isArray(drop) ? drop.filter((path) => !hasNoUnsaved(tab, path)) : drop];
+	};
 	let stopFn: (() => void) | undefined;
 
 	const backend = createBackend(
@@ -558,6 +589,7 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 				lspRoutes.forget(ws);
 				forgetOwner(ws);
 				reapTabTerminals(ws);
+				for (const path of [...unsavedIn.keys()]) hasNoUnsaved(ws, path);
 				// Give a reloading browser tab a fresh LSP process and stop any orphaned debug/terminal subprocesses.
 				if (sockets.size === 0) {
 					terminalOwner.clear();
@@ -603,6 +635,7 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 					if (text === null) reply = { id: call.id };
 					else args = [text, ...args.slice(1)];
 				}
+				if (call.method === "unsavedKeep") args = keepOf(ws, args);
 				const callCtx: CallContext = { ws, token: Symbol("call"), sessionId: null };
 				let trackedSession: string | null = null;
 				if (call.method === "agent" && args[0] === "ask") {
@@ -645,6 +678,9 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 				}
 				try {
 					reply ??= { id: call.id, result: await calling.run(callCtx, () => dispatch(backend.api, call.method, args)) };
+					if (call.method === "unsavedKept" && !reply.error) for (const { path } of reply.result as KeptText[]) hasUnsaved(ws, path);
+					// Another folder has documents of its own, and an "Untitled-1" there is another. What is typed in Settings stays.
+					if (isFullWsSwitch && !reply.error) for (const path of [...unsavedIn.keys()]) if (!path.startsWith(IN_SETTINGS)) unsavedIn.delete(path);
 					if (call.method === "terminalList" && !reply.error && Array.isArray(reply.result)) {
 						reply = {
 							id: call.id,

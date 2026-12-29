@@ -158,3 +158,43 @@ test("after a crash the tabs are those of the moment before it, and the unsaved 
 	await app.killed();
 	await shows(app, "one.ssl, pinned, two.ssl, unsaved changes (selected) | two.ssl, unsaved changes (selected)");
 }));
+
+test("a file that is unsaved in two tabs of the browser is said to be, in both, and what one gives up the other still has after a crash", inApp({
+	files: { "one.ssl": "/* one;\n", "two.ssl": "/* two;\n" },
+}, async (app) => {
+	const kept = (words: string) => app.until(`the app has kept ${words}`, () => {
+		const own = join(app.base, "home");
+		return readdirSync(own, { recursive: true, encoding: "utf8" }).some((path) => /^f-.*\.json$/.test(basename(path)) && readFileSync(join(own, path), "utf8").includes(words));
+	});
+	const SAID = "one.ssl has unsaved text in two tabs of the browser.";
+	await app.open("two.ssl");
+	await app.open("one.ssl");
+	await app.sees("1 | /* one;");
+	await app.type("/* Rain;");
+	await kept("/* Rain;");
+	await app.copied(async () => {
+		await app.sees("1 | /* Rain;/* one;");
+		// What is unsaved in one alone is nobody else's matter.
+		await app.open("two.ssl");
+		await app.sees("1 | /* two;");
+		await app.type("/* Wind;");
+		await kept("/* Wind;");
+		await app.seesNo("in two tabs of the browser");
+		await app.open("one.ssl");
+		await app.sees("1 | /* Rain;/* one;");
+		await app.type("/* Snow;");
+		await app.sees(SAID);
+		await app.keys("mod+w");
+		await app.click("Discard changes");
+		await shows(app, "two.ssl, unsaved changes (selected)");
+		await app.keys("mod+s");
+		await app.saved("two.ssl", "/* Wind;/* two;\n");
+	});
+	await app.sees(SAID);
+	await app.sees("1 | /* Rain;/* one;");
+	await app.killed();
+	await shows(app, "two.ssl (selected), one.ssl, unsaved changes");
+	await app.open("one.ssl");
+	await app.sees("/* Rain;");
+	expect(app.disk("one.ssl")).toBe("/* one;\n");
+}));

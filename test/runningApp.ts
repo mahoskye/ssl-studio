@@ -797,6 +797,18 @@ export class RunningApp {
 		await (await this.chromium!).empty(this.url, this.browser);
 		await this.drawn();
 	}
+	/** A second tab of the browser with the same project, as one that was copied by hand. The hand is in it for the work, and it is closed then. */
+	async copied(work: () => Promise<void>) {
+		const first = this.browser;
+		await this.window();
+		try {
+			await this.drawn();
+			await work();
+		} finally {
+			await this.browser.close();
+			this.browser = first;
+		}
+	}
 	/** A command by its words in the palette. */
 	async command(words: string) {
 		await this.keys("mod+shift+p");

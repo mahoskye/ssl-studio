@@ -392,6 +392,17 @@ export const breaks: readonly Break[] = [
 		name: "after a crash the tabs are those of the moment before it, and the unsaved text is in them",
 	},
 	{
+		task: "restore",
+		what: "What one tab of the browser gives up is forgotten for the other, which still has it unsaved",
+		spec: "code-editor-lsp-and-formatting",
+		id: "REQ-20",
+		file: "src/bun/web.ts",
+		find: "drop.filter((path) => !hasNoUnsaved(tab, path))",
+		replace: "drop",
+		test: "test/running.search-tabs.test.ts",
+		name: "a file that is unsaved in two tabs of the browser is said to be, in both, and what one gives up the other still has after a crash",
+	},
+	{
 		task: "close",
 		what: "The app opens with the saved text, not the unsaved one",
 		spec: "code-editor-lsp-and-formatting",

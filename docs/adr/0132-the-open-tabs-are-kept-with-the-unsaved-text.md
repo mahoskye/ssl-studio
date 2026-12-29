@@ -28,6 +28,17 @@ folder was left with are still remembered by the window."
   names gets a tab of its own, and a list that does not read, or is not
   there, is as good as an empty one.
 
+### Two tabs of a browser with one project
+
+The app opens no second tab, but one copied by hand has the same documents,
+and there is one kept text for each. A text for each tab would need a question
+after a restart that nobody can answer, since a tab has no name.
+
+- **It is said, in both tabs,** when a document is unsaved in two, once for
+  each document: only the text typed in last is kept.
+- **What one tab gives up or saves is not forgotten while another tab still has
+  the document unsaved.** Text that was discarded in one tab can come back.
+
 ## Consequences
 
 - Tabs that were kept in the page's storage before this are not looked for
