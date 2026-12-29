@@ -30981,6 +30981,17 @@ export const breaks: readonly Break[] = [
 		test: "test/running.typed-ahead.test.ts",
 		name: "what is typed right after Enter in Go to file goes into that file, a script or a document, and never into the one that one was in",
 	},
+	{
+		task: "commit",
+		what: "Letters typed before the list of branches is there are lost, and Enter takes the branch one is on",
+		spec: "source-control-and-review",
+		id: "REQ-08",
+		file: "src/view/commands.ts",
+		find: "keysWaitForList(() => switchBranch(explicitRepoRoot))",
+		replace: "switchBranch(explicitRepoRoot)",
+		test: "test/running.typed-ahead.test.ts",
+		name: "letters typed before the list of branches is there choose that branch, from the list of commands and from Source control",
+	},
 ];
 
 /** A file's text with the break in it. */

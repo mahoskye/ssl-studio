@@ -97,7 +97,7 @@ import { activeBlocksView } from "./blocks/blocksBridge";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, manageTemplates, newNoteFromTemplate } from "./templater";
 import { defaultKeysForPlatform, displayKeyForPlatform, editorKeyLeft, effectiveKeys, isMacPlatform, isModifierKey, keyNamesByLetter, keyNamesForPlatform, keysOf, type KeyPress } from "./keys";
 import { anyMenuOpen, modalOpen, setFocusFallback, setPaletteKeys } from "./modal";
-import { setTypedAhead } from "./typedAhead";
+import { keysWaitForList, setTypedAhead } from "./typedAhead";
 import { noteUsed } from "./quickRank";
 import { clampScale, stepScale, UI_SCALE } from "./uiScale";
 import {
@@ -3321,7 +3321,10 @@ async function leavesCommitsAlone(root: string | undefined, known?: GitBranchesR
 }
 
 /** Checks out a tag or a commit by itself, on no branch: to look at what was delivered, or to try something against it. `typed` is what its list looks for when it opens. */
-export async function gitCheckoutAtForRepo(explicitRepoRoot?: string, place?: GitPlace, typed = "") {
+export const gitCheckoutAtForRepo = (explicitRepoRoot?: string, place?: GitPlace, typed = "") =>
+	place ? checkoutAt(explicitRepoRoot, place) : keysWaitForList(() => checkoutAt(explicitRepoRoot, undefined, typed));
+
+async function checkoutAt(explicitRepoRoot?: string, place?: GitPlace, typed = "") {
 	const git = await gitCommandAt("Switch to a Commit", explicitRepoRoot, undefined, true);
 	if (!git) return;
 	const items = place ? [] : await gitPlaces(git.root, false);
@@ -3354,8 +3357,10 @@ export async function gitCreateBranchForRepo(explicitRepoRoot?: string, at?: Git
 	return Boolean((await doneByGit(target, () => backend.gitCreateBranch(asRefName(typed), target.root, from?.ref)))?.ok);
 }
 
+export const gitMergeBranchForRepo = (explicitRepoRoot?: string) => keysWaitForList(() => mergeBranch(explicitRepoRoot));
+
 /** Merges a branch that is chosen into the one that is checked out. Files both sides changed are left to settle, and the first of them opens. */
-export async function gitMergeBranchForRepo(explicitRepoRoot?: string) {
+async function mergeBranch(explicitRepoRoot?: string) {
 	const target = await gitCommandAt("Merge Branch", explicitRepoRoot);
 	if (!target) return;
 	const { isStale } = target;
@@ -3542,7 +3547,10 @@ export async function gitStashFiles(paths: string[], repoRoot?: string) {
 /** What a stash is called, when something was said: a ticket's key that was left standing as it was put there is that alone. */
 const stashMessage = (said: string) => said.trim().replace(/:$/, "") || undefined;
 
-export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
+/** The list opens once git has named the branches: the letters of one that are typed before are for the list (ADR 0130). */
+export const gitSwitchBranchForRepo = (explicitRepoRoot?: string) => keysWaitForList(() => switchBranch(explicitRepoRoot));
+
+async function switchBranch(explicitRepoRoot?: string) {
 	const target = await gitCommandAt("Switch Branch", explicitRepoRoot, undefined, true);
 	if (!target) return;
 	const { isStale } = target;

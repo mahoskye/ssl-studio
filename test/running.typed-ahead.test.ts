@@ -103,3 +103,22 @@ test("what is typed right after Enter in the list of commands goes to what the c
 	await app.keys("mod+s");
 	await app.saved("src/Reports/Weekly.ssl", `/*k;${REPORT}`);
 }));
+
+test("letters typed before the list of branches is there choose that branch, from the list of commands and from Source control", inApp({ files: WELLS, git: true, before: (_folder, git) => void git("branch", "WL-9-rain") }, async (app) => {
+	await app.open("Weekly.ssl");
+	await app.sees("PROCEDURE Weekly");
+	// git takes its time.
+	await late(app, "gitBranches", 700);
+	await askFor(app, "mod+shift+p", "Git: Switch Branch", "Switch Branch");
+	await app.quickly("enter", ...letters("rain"), "enter");
+	await app.sees("Branch WL-9-rain,");
+	expect(app.git("branch", "--show-current")).toBe("WL-9-rain");
+	await app.seesNo("unsaved changes");
+	// By the mouse, from Source control.
+	await app.command("View: Show Source Control");
+	await app.click("[data-panel=git] .git-branch-name");
+	await app.quickly(...letters("main"), "enter");
+	await app.sees("Branch main,");
+	expect(app.git("branch", "--show-current")).toBe("main");
+	expect(app.disk("src/Reports/Weekly.ssl")).toBe(REPORT);
+}));
