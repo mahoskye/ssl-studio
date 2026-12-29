@@ -65,19 +65,22 @@ test("a step is added, branched and renamed with the keys, and the file has thos
 	await app.keys("b");
 	await app.sees('textbox "The node\'s words" (= "New step", HAS THE KEYBOARD)');
 	await app.type("Wait a day");
-	await app.keys("enter", "up", "up", "up");
+	await app.keys("enter");
+	await app.sees('textbox "The label of this way out" (= "option 3", HAS THE KEYBOARD)');
+	await app.type("ice");
+	await app.keys("enter", "up");
 	await chosen(app, "Is it dry?, decision");
 	await app.keys("e", "e", "e");
-	await chosen(app, 'Way out of "Is it dry?" to "Wait a day", labelled option 3');
+	await chosen(app, 'Way out of "Is it dry?" to "Wait a day", labelled ice');
 	await app.keys("f2");
-	await app.sees('textbox "The label of this way out" (= "option 3", HAS THE KEYBOARD)');
+	await app.sees('textbox "The label of this way out" (= "ice", HAS THE KEYBOARD)');
 	await app.type("frozen");
 	await app.keys("enter", "mod+s");
 	const wanted = but(LEVELS,
 		[`"text": "Mark it",   `, `"text": "Paint it red",   `],
 		[`{ "id": "n6", "kind": "end", "text": "End" }`, `{ "id": "n6", "kind": "end", "text": "End" },\n    { "id": "n7", "kind": "step", "text": "Call \\"North\\"" },\n    { "id": "n8", "kind": "step", "text": "Wait a day" }`],
 		[`{ "from": "n4",   "to": "n5" }`, `{ "from": "n7", "to": "n5" }`],
-		[`{ "from": "n5", "to": "n6" }`, `{ "from": "n5", "to": "n6" },\n    { "from": "n4", "to": "n7" },\n    { "from": "n3", "to": "n8", "label": "frozen" },\n    { "from": "n8", "to": "n6" }`]);
+		[`{ "from": "n5", "to": "n6" }`, `{ "from": "n5", "to": "n6" },\n    { "from": "n4", "to": "n7" },\n    { "from": "n3", "to": "n8", "label": "frozen" }`]);
 	await app.saved(PLAN, wanted.replaceAll("\n", "\r\n"));
 	expect((await app.front()).notices).toEqual([]);
 }));

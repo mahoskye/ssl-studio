@@ -89,13 +89,13 @@ describe("editing the chart", () => {
 		const { plan } = addAfter(newPlan("t"), "n2");
 		expect(flow(plan)).toEqual(["n1>n3", "n3>n2"]);
 	});
-	test("a branch makes a step a decision, labels both ways, and runs to the end", () => {
+	test("a branch makes a step a decision, labels both ways, and ends open", () => {
 		const step = addAfter(newPlan("t"), "n1").plan;
 		const { plan, select } = addBranch(step, "n3")!;
 		expect(plan.nodes.find((n) => n.id === "n3")!.kind).toBe("decision");
-		expect(flow(plan)).toEqual(["n3>n2:yes", "n1>n3", "n3>n4:no", "n4>n2"]);
+		expect(flow(plan)).toEqual(["n3>n2:yes", "n1>n3", "n3>n4:no"]);
 		expect(select).toBe("n4");
-		expect(codes(plan)).toEqual([]);
+		expect(codes(plan)).toEqual(["plan-dead-end"]);
 	});
 	test("more branches get their own labels, and adding after a decision branches", () => {
 		const step = addAfter(newPlan("t"), "n1").plan;
@@ -110,7 +110,7 @@ describe("editing the chart", () => {
 		expect(three.edges.filter((e) => e.from === "n3").map((e) => e.label)).toEqual(["yes", "no", "option 3"]);
 	});
 	test("a process gets an end for each of its outcomes", () => {
-		// The new branch runs to the end that is there, and this one ends by itself.
+		// The step of the new way is open, and gets an end of its own.
 		const step = addAfter(newPlan("t"), "n1").plan;
 		const branched = addBranch(step, "n3")!.plan;
 		const own = addEnd(branched, "n4", "Refused")!;
@@ -125,7 +125,7 @@ describe("editing the chart", () => {
 		expect(addEnd(step, "n2")).toBeNull();
 		// Put on a way, that way ends there, and keeps its words.
 		const cut = insertOnEdge(branched, "n3", "n4", "end", "Refused")!.plan;
-		expect(flow(cut)).toEqual(["n3>n2:yes", "n1>n3", "n3>n5:no", "n4>n2"]);
+		expect(flow(cut)).toEqual(["n3>n2:yes", "n1>n3", "n3>n5:no"]);
 	});
 	test("a step that nothing comes after can become an end, and no other", () => {
 		const branched = addBranch(addAfter(newPlan("t"), "n1").plan, "n3")!.plan;
@@ -164,8 +164,8 @@ describe("editing the chart", () => {
 	test("removing a decision leaves its branches for you to reconnect", () => {
 		const two = addBranch(addAfter(newPlan("t"), "n1").plan, "n3")!.plan;
 		const { plan } = removeNode(two, "n3");
-		expect(flow(plan)).toEqual(["n4>n2"]);
-		expect(codes(plan)).toEqual(["plan-dead-end", "plan-unreachable", "plan-unreachable"]);
+		expect(flow(plan)).toEqual([]);
+		expect(codes(plan)).toEqual(["plan-dead-end", "plan-unreachable", "plan-unreachable", "plan-dead-end"]);
 	});
 	test("connecting labels a decision's new branch, and refuses repeats and loops to itself", () => {
 		const two = addBranch(addAfter(newPlan("t"), "n1").plan, "n3")!.plan;

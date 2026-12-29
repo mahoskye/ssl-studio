@@ -5,7 +5,7 @@
 // a node or an edge is called when it is announced. Nothing here reads SSL.
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import type { Measure, Point, Rect, Size } from "../graph/canvas";
-import { codeOf, type NodeKind, type Plan, type PlanEdge, type PlanGroup, type PlanNode, type PlanOffset, type RouteOffsets } from "./model";
+import { codeOf, hasManualLayout, type NodeKind, type Plan, type PlanEdge, type PlanGroup, type PlanNode, type PlanOffset, type RouteOffsets } from "./model";
 
 // --- words in a shape ------------------------------------------------------------
 
@@ -213,6 +213,73 @@ export function backEdges(nodes: readonly Pick<PlanNode, "id" | "kind">[], edges
 	return back;
 }
 
+/**
+ * The edges that run against the order of the stages, by their place in `edges`, where stages lead into each other in a
+ * loop. ELK breaks such a loop where the fewest edges have to be turned, and puts the stage that leads out most on top:
+ * "The echo" over "Line by line", which is the only way into it. The order they have in `groups` decides instead, which
+ * is that of the regions in the code. A step in no stage that is part of the loop stands behind the first stage that
+ * leads to it, or further on where that saves a way back. Where one stage alone goes out and comes back, nothing is
+ * turned here.
+ */
+export function againstStages(nodes: readonly Pick<PlanNode, "id" | "group">[], edges: readonly Pick<PlanEdge, "from" | "to">[], groups: readonly Pick<PlanGroup, "id">[]): Set<number> {
+	const stages = groups.map((g) => `stage ${g.id}`);
+	const boxOf = new Map(nodes.map((n) => [n.id, stages.includes(`stage ${n.group}`) ? `stage ${n.group}` : `step ${n.id}`]));
+	const between = edges.map((e, i) => ({ i, from: boxOf.get(e.from)!, to: boxOf.get(e.to)! })).filter((e) => e.from !== e.to);
+	/** What can be come to from there, or by which it can be come to: the nearest first. */
+	const reached = (first: string, from: "from" | "to", to: "from" | "to") => {
+		const all = new Set([first]);
+		for (const box of all) for (const e of between) if (e[from] === box) all.add(e[to]);
+		return all;
+	};
+	const turned = new Set<number>();
+	const seen = new Set<string>();
+	for (const stage of stages) {
+		if (seen.has(stage)) continue;
+		const back = reached(stage, "to", "from");
+		const loop = [...reached(stage, "from", "to")].filter((box) => back.has(box));
+		const order = stages.filter((s) => loop.includes(s));
+		for (const s of order) seen.add(s);
+		if (order.length < 2) continue;
+		for (const step of loop.filter((box) => !stages.includes(box))) {
+			const [into, out] = [between.filter((e) => e.to === step).map((e) => order.indexOf(e.from)), between.filter((e) => e.from === step).map((e) => order.indexOf(e.to))];
+			const runsBack = (at: number) => into.filter((from) => from >= at).length + out.filter((to) => to >= 0 && to < at).length;
+			// Behind the first that leads to it, and no further than that saves a way back.
+			let place = Math.min(...into.filter((from) => from >= 0)) + 1;
+			for (let at = place + 1; at <= order.length; at++) if (runsBack(at) < runsBack(place)) place = at;
+			order.splice(place, 0, step);
+		}
+		for (const e of between) if (order.includes(e.from) && order.indexOf(e.from) > order.indexOf(e.to) && order.includes(e.to)) turned.add(e.i);
+	}
+	return turned;
+}
+
+const arranged = (plan: Plan) => hasManualLayout(plan, "DOWN") || hasManualLayout(plan, "RIGHT");
+const stagesLoop = (plan: Plan) => againstStages(plan.nodes, plan.edges, plan.groups).size > 0;
+
+/**
+ * Whether the layout goes by the order of the stages. What somebody has moved is kept as its distance from the place the
+ * layout gave it, so a chart that was arranged by hand on the layout without that order keeps it, and stays as it is.
+ * `stagesInOrder` says which of the two it is where that does not show: `true` of an arranged chart, and `false` of one
+ * whose steps are all back in the places of the layout without the order.
+ */
+export const goesByStages = (plan: Plan): boolean => (typeof plan.stagesInOrder === "boolean" ? plan.stagesInOrder : !arranged(plan));
+
+/** The edges that the layout of this plan turns for the order of its stages. */
+export const turnedForStages = (plan: Plan): Set<number> => (goesByStages(plan) ? againstStages(plan.nodes, plan.edges, plan.groups) : new Set());
+
+/** The plan as it is written after a change: on the layout it was on, and with the word for that only where it does not show. */
+export function arrangedOn(before: Plan | undefined, next: Plan): Plan {
+	if (!before) return next;
+	const { stagesInOrder: said, ...rest } = next;
+	const unsaid = rest as Plan;
+	const inOrder = typeof said === "boolean" ? said : !stagesLoop(before) || goesByStages(before);
+	if (stagesLoop(next) && goesByStages(unsaid) !== inOrder) return { ...next, stagesInOrder: inOrder };
+	return said === undefined ? next : unsaid;
+}
+
+/** Whether Auto-layout would change the chart: something was moved by hand, or its stages do not stand in their order. */
+export const canAutoLayout = (plan: Plan, direction: LayoutDirection): boolean => hasManualLayout(plan, direction) || (plan.stagesInOrder === false && stagesLoop(plan));
+
 // --- what ELK is asked ----------------------------------------------------------------
 
 type Side = "NORTH" | "SOUTH" | "EAST" | "WEST";
@@ -288,7 +355,10 @@ export function chartGraph(
 		groupElkIds.set(elkId, g.id);
 		elkIdForGroup.set(g.id, elkId);
 	}
-	const reversed = new Set([...backEdges(nodes, edges)].filter((i) => edges[i]!.from !== edges[i]!.to));
+	const turned = turnedForStages({ ...plan, nodes, edges, groups });
+	// What is turned closes no loop any more, and inside the stages the walk finds those that are left.
+	const others = edges.map((_, i) => i).filter((i) => !turned.has(i));
+	const reversed = new Set([...turned, ...[...backEdges(nodes, others.map((i) => edges[i]!))].map((at) => others[at]!)].filter((i) => edges[i]!.from !== edges[i]!.to));
 	const primaryIn = IN_SIDE[direction];
 	const primaryOut = OUT_SIDE[direction];
 	const tips = TIPS_BY_DIR[direction];
@@ -1306,9 +1376,11 @@ export function describeEdge(plan: Pick<Plan, "nodes" | "edges">, edge: EdgeRef)
 
 /** The chart's keys, as its Keys help lists them. Tab is not one: it moves on to the next control. */
 /** Safe half-width estimate for each floating action bar kind so clamping never clips left or right edges. */
-export function floatBarHalfWidth(kind: "node" | "edge" | "multi", compact: boolean): number {
+export function floatBarHalfWidth(kind: "node" | "open" | "edge" | "multi", compact: boolean): number {
 	if (kind === "edge") return compact ? 68 : 120;
 	if (kind === "multi") return compact ? 116 : 184;
+	// With the step it can lead on to, by its words where there is room for them.
+	if (kind === "open") return compact ? 150 : 270;
 	return compact ? 136 : 196;
 }
 
@@ -1359,14 +1431,28 @@ export function topOfBar(chosen: Rect, names: readonly Rect[], left: number, hal
 	return leastHiding(places, halfWidth, [chosen, ...names])?.top ?? Math.max(10, Math.min(height - 46, over(chosen)));
 }
 
+/**
+ * Where the bar of a step stands that nothing comes after: over it, under it, a little further down, or beside it, the
+ * first of these that is in the window and hides nothing of what is `shown`, the step itself with it.
+ */
+export function barOfLast(step: Rect, shown: readonly Rect[], room: Size, halfWidth: number): { left: number; top: number } {
+	const [middle, under] = [step.x + step.width / 2, step.y + step.height + 14];
+	const [beside, high] = [step.width / 2 + halfWidth + 14, step.y + step.height / 2 - FLOAT_BAR_HEIGHT / 2];
+	const places = [[middle, step.y - FLOAT_BAR_HEIGHT - 6], [middle, under], [middle, under + 48], [middle + beside, high], [middle - beside, high]]
+		.map(([x, top]) => ({ left: clampFloatBarLeft(x!, room.width, halfWidth), top: top! }))
+		.filter(({ top }) => top >= 10 && top <= room.height - 46);
+	return leastHiding(places, halfWidth, shown) ?? { left: clampFloatBarLeft(middle, room.width, halfWidth), top: Math.max(10, Math.min(room.height - 46, step.y - FLOAT_BAR_HEIGHT - 6)) };
+}
+
 export const KEYS: readonly (readonly [keys: string, what: string])[] = [
 	["Arrow keys", "Move between nodes"],
 	["Enter", "Add the next step, or one on the selected way out; while connecting, connect to the selected node"],
 	["B", "Add a branch: another way out"],
 	["Shift+Enter", "Add an end after the selected step"],
 	["F2", "Edit the words of the node, or the label of the selected way out"],
+	["Any letter", "Begin the label of the selected way out of a question, while it has none; the arrow keys go on to its next one"],
 	["D", "Turn a step into a decision, or back"],
-	["C", "Connect: move to the node it leads to, then Enter"],
+	["C", "Connect: move to the node it leads to, then Enter; Enter at once takes the one that is offered"],
 	["E, Shift+E", "Select the next or the previous way out of the node"],
 	["Shift+Arrows, R", "Move a selected node or wire segment, or reset it"],
 	["Delete", "Delete the selected node or way out"],

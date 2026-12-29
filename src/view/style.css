@@ -46,7 +46,7 @@
 	--editor-info: var(--info);
 	/* Documented Z-Index Tiers (enforced across all CSS files, cmTheme.ts & cmCompletion.ts):
 	   1-20: Editor overlays & sticky bars (.plan-topbar: 15, .cm-panels-top: 16, .cm-md-table-toolbar-wrap: 12,
-	         .plan-edit: 12, .plan-keys: 10, .plan-hint/.plan-path-bar: 9, .plan-float-bar: 8, .plan-float-controls/.picture-map: 6)
+	         .plan-edit: 12, .plan-keys: 10, .plan-path-bar: 9, .plan-float-bar: 8, .plan-float-controls/.picture-map: 6)
 	   40-58: In-workspace popovers/autocompletes/tooltips (.graph-find-list: 40, .table-filter-pop: 55,
 	          .md-hover-card: 56, .cm-md-sel-bubble: 57, .cm-tooltip/.cm-widget-ac/.table-cell-picker/.table-col-drag-ghost: 58)
 	   60: Non-floating dropdowns (.menu-pop: 60)

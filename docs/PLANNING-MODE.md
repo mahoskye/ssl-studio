@@ -84,15 +84,18 @@ A plan is one file, kept with the project in `design/` beside the tidy notes:
   from workspace symbols, so its `ref` comes from the server. A loop is an edge
   back to an earlier node.
 - **Groups become regions.** A group in the chart is a comment region in the
-  code, with the same colour in the chart, blocks and graph.
-- **A plan can name its ticket:** `"ticket": "LIMS-123"`, set in the plan's
-  details. The agent is then told what the ticket asks, the open questions
+  code, with the same colour in the chart, blocks and graph. Groups that lead
+  into each other are drawn in the order of the list
+  ([ADR 0123](adr/0123-a-chart-goes-by-its-list-of-stages-and-leaves-open-what-is-not-said.md)).
+- **A plan can name its ticket:** `"ticket": "LIMS-123"`, chosen from the
+  project's tickets in the Text view or in the plan's details. The agent is then told what the ticket asks, the open questions
   and the decisions that stand when it refines the plan or writes the spec
   ([ADR 0013](adr/0013-the-agent-is-told-the-work-a-question-is-for.md)).
 - **No positions are stored.** ELK lays the chart out, as in graph mode. Diffs
   stay small, and there is nothing to tidy by hand. Keyboard first: Enter adds
-  the next step, B adds a branch, double-click edits the words. Tab is left
-  alone: it moves on to the next part of the window (ADR 0010).
+  the next step, B adds a branch, which ends open until it is led on,
+  double-click edits the words. Tab is left alone: it moves on to the next part
+  of the window (ADR 0010).
 - **A check with no agent and no cost:** unreachable nodes, dead ends, a decision
   with one way out, unlabelled branches, a `ref` the server cannot resolve. These
   show in Problems like any other finding.

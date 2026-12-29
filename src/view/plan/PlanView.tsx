@@ -60,11 +60,13 @@ import { placesByTab, whileShown } from "../editor/places";
 import { shouldPreserveExternalFocusOnMount } from "../shellEffects";
 import { nodeStatuses } from "./build";
 import { hasScopedSpecUnits, startBuild, startScopedBuild } from "./buildRun";
-import { builtOf, chartChanges, pathsForNode, pathSummary, planPaths, unitsOfNode } from "./built";
+import { builtOf, chartChanges, pathsForNode, pathSummary, planPaths, shortPhrase, unitsOfNode } from "./built";
 import {
 	alongLine,
+	barOfLast,
 	applyRouteOffsets,
 	besideLine,
+	canAutoLayout,
 	chartGraph,
 	clampFloatBarLeft,
 	CODE_INDICATOR_WORDS,
@@ -96,6 +98,7 @@ import {
 	routeOf,
 	sizeNode,
 	statusMark,
+	turnedForStages,
 	type ChartGraph,
 	type CodeIndicator,
 	type EdgeHandle,
@@ -115,13 +118,15 @@ import {
 	addEnd,
 	addNodeDoc,
 	addPlanTest,
+	asksForWord,
 	canEnd,
+	checkPlan,
 	connect,
 	duplicateNode,
-	hasManualLayout,
 	insertOnEdge,
 	isPlanPath,
 	edgeAtLine,
+	meetsAgain,
 	nodeAtLine,
 	nodeDocsOf,
 	nodeLines,
@@ -157,7 +162,9 @@ import { builderRequests, registerPlanBridge, requestPlanPaletteTab, type Schedu
 import "./planCanvas.css";
 import { assistOf, createSpecState, planAgentHandoffOptions, planText, specPath, specState } from "./run";
 import { updateAffectedTests, writeTests } from "./testScript";
+import { pickTicketKey, ticketNamed } from "../ticketPick";
 
+type Way = { from: string; to: string };
 type Box = { id: string; x: number; y: number; width: number; height: number; /** How far it was drawn in. */ drawn?: Point; node?: PlanNode; lines: string[]; group?: string; memberCount?: number; pillWidth?: number };
 type Line = {
 	id: string;
@@ -605,7 +612,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	const [ultraTight, setUltraTight] = createSignal(false);
 	const [canvasSize, setCanvasSize] = createSignal<{ width: number; height: number }>({ width: 0, height: 0 });
 	const [panning, setPanning] = createSignal(false);
-	const [editing, setEditing] = createSignal<{ node: string } | { from: string; to: string } | null>(null);
+	/** What the box is open on. `then`: the way out that asks for its word next. `typed`: the letter that opened the box. */
+	const [editing, setEditing] = createSignal<{ node: string; then?: Way } | (Way & { typed?: string }) | null>(null);
 	// Direct authoring drag states: live node/stage dragging, rubber-band wire dragging, segment route dragging, and Palette drop targets.
 	const [nodeDrag, setNodeDrag] = createSignal<NodeDrag | null>(null);
 	const [wireDrag, setWireDrag] = createSignal<WireDrag | null>(null);
@@ -828,6 +836,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				g: preview.groups.map((g) => [g.id, g.name]),
 				n: preview.nodes.map((n) => [n.id, n.kind, n.text, n.group ?? "", Boolean(n.pending)]),
 				e: preview.edges.map((e) => [e.from, e.to, textOf(e.label), Boolean(e.pending), Boolean(e.removing)]),
+				t: [...turnedForStages(preview)],
 			});
 			return { key, plan: p, suggestions, dir };
 		},
@@ -1526,7 +1535,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
 		notify(`“${folder?.name ?? baseName(props.path)}” is marked read-only. Unlock the folder to edit this plan.`, "error");
 	};
-	const beginInlineEdit = (target: { node: string } | { from: string; to: string }) => {
+	const beginInlineEdit = (target: NonNullable<ReturnType<typeof editing>>) => {
 		if (isReadOnly()) {
 			notifyReadOnly();
 			return;
@@ -1677,7 +1686,13 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		notify(`Synced Mermaid flowchart into ${baseName(target.path)}.`);
 		await openFile(target.path);
 	};
-	const findingCount = () => diagnostics[doc()?.model.uri.toString() ?? ""]?.length ?? 0;
+	// What the chart itself shows is counted as it stands. The check of the whole project comes a moment later, and a step
+	// that leads nowhere is not to be called clean until then.
+	const ownFindings = createMemo(() => {
+		const p = plan();
+		return p ? checkPlan(p).length : 0;
+	});
+	const findingCount = () => Math.max(diagnostics[doc()?.model.uri.toString() ?? ""]?.length ?? 0, ownFindings());
 	const stateOf = (n: PlanNode): NodeState => ({
 		unit: unitStatuses().get(n.id),
 		changed: changedOnly().has(n.id),
@@ -1999,8 +2014,17 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			notifyReadOnly();
 			return;
 		}
+		const before = plan();
 		apply(result.plan, result.select ?? null);
-		if (edit && result.select) beginInlineEdit({ node: result.select });
+		if (!edit || !result.select) return;
+		// A new way out of a question asks for its word once the step it leads to has its own.
+		const way = result.plan.edges.find((e) => e.to === result.select);
+		beginInlineEdit({ node: result.select, ...(way && isNewAnswer(before, result.plan, way) ? { then: { from: way.from, to: way.to } } : {}) });
+	};
+	/** Whether a question has one way out more, and this is it. It asks for its word, also where it was given "yes" or "no". */
+	const isNewAnswer = (before: Plan | undefined, now: Plan, way: Way) => {
+		const ways = (p: Plan | undefined) => p?.edges.filter((e) => e.from === way.from).length ?? 0;
+		return now.nodes.find((n) => n.id === way.from)?.kind === "decision" && ways(now) > ways(before);
 	};
 
 	const addNextFrom = (id?: string | null, kind: NodeKind = "step", label?: string, ref?: string) => {
@@ -2019,7 +2043,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	const addDecisionNode = () => addNextFrom(selected(), "decision", "Decision?");
 	const addBranchFrom = (id?: string | null) => {
 		const p = plan();
-		const at = id ?? selected() ?? p?.nodes.find((n) => n.kind === "decision" || n.kind === "step" || n.kind === "call")?.id;
+		const at = id ?? selected() ?? edge()?.from;
 		if (!p || !at) return notify("Select a step or decision to branch from.");
 		const node = p.nodes.find((n) => n.id === at);
 		const prepared = node?.kind === "call" ? setKind(p, at, "step") : p;
@@ -2220,7 +2244,34 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (!from || !p || !id) return;
 		setLinking(null);
 		if (from === id) return notify("A node cannot lead to itself.");
-		apply(connect(p, from, id), from, { from, to: id });
+		leadOn(from, id);
+	};
+	/** Leads a step on to another. A way out of a question asks for its word at once. */
+	const leadOn = (from: string, to: string) => {
+		const p = plan();
+		if (!p) return;
+		const next = connect(p, from, to);
+		if (apply(next, from, { from, to }) && (isNewAnswer(p, next, { from, to }) || asksForWord(next, { from, to }))) beginInlineEdit({ from, to });
+	};
+	/** Where an open step can lead on to, as its question's other ways tell it: offered, and never taken by itself. */
+	const offered = (id: string | null | undefined) => {
+		const p = plan();
+		const to = p && id && !isReadOnly() ? meetsAgain(p, id) : null;
+		return (to && p?.nodes.find((n) => n.id === to)) || null;
+	};
+	/** Where Enter leads the step that is being connected: to the one that was chosen meanwhile, or else to the one that is offered. */
+	const enterLeadsTo = createMemo(() => {
+		const [from, at] = [linking(), selected()];
+		if (!from) return null;
+		return at && at !== from ? (plan()?.nodes.find((n) => n.id === at) ?? null) : offered(from);
+	});
+	const offeredToChosen = createMemo(() => offered(selected()));
+	const [pointedOffer, setPointedOffer] = createSignal<string | null>(null);
+	/** The step that would be led on to, lit in the chart: while a step is being connected, and while the button that offers one is pointed at. */
+	const litOffer = createMemo(() => (linking() ? enterLeadsTo()?.id : offeredToChosen()?.id === pointedOffer() ? pointedOffer() : null) ?? null);
+	const linkingWords = () => {
+		const to = enterLeadsTo();
+		return to ? `Enter leads on to “${shortPhrase(textOf(to.text), 28)}”, or click another step` : "Click the step it leads to, or arrows and Enter";
 	};
 	const nextEdge = (step: 1 | -1) => {
 		const p = plan();
@@ -2336,10 +2387,25 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				return;
 			}
 		}
+		const chosenWay = edge();
+		const read = plan();
+		// The arrow that is chosen asks for its word: any letter begins it, and none is a key of the chart's. E is one of them,
+		// so from there the arrow keys go on to the question's next way out.
+		if (chosenWay && read && !linking() && !isReadOnly() && asksForWord(read, chosenWay)) {
+			if (/^\p{L}$/u.test(e.key)) {
+				e.preventDefault();
+				return beginInlineEdit({ ...chosenWay, typed: e.key });
+			}
+			const next = key.startsWith("Arrow") && cycleEdge(read.edges, chosenWay.from, chosenWay, key === "ArrowDown" || key === "ArrowRight" ? 1 : -1);
+			if (next && next.to !== chosenWay.to) {
+				e.preventDefault();
+				return void setEdge(next);
+			}
+		}
 		const actions: Record<string, () => void> = {
 			Enter: () => {
 				const way = edge();
-				if (linking()) linkTo(selected());
+				if (linking()) linkTo(enterLeadsTo()?.id ?? selected());
 				else if (e.shiftKey) addNextFrom(selected(), "end");
 				else if (way) insertBetween(way.from, way.to);
 				else addNext();
@@ -2461,10 +2527,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				// has. Accepting it here, as part of the drop, would take a proposal into the plan that was never read;
 				// it is accepted in the Assistant, like every other, and the drop says so.
 				if (target?.suggested) notify(SUGGESTED_ONLY);
-				else if (target && p) {
-					apply(connect(p, cur.fromId, target.id), cur.fromId);
-					setEdge({ from: cur.fromId, to: target.id });
-				}
+				else if (target && p) leadOn(cur.fromId, target.id);
 			} else {
 				// Clean single click on '+' port -> quick-add next step or branch!
 				if (cur.kind === "branch") addBranchFrom(cur.fromId);
@@ -2775,6 +2838,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const NEW_SPEC = "New spec for this step…";
 		const DEL = keepMulti ? `Delete ${effectiveCount} selected` : "Delete";
 		const canBranch = n.kind === "step" || n.kind === "call" || n.kind === "decision";
+		const meets = offered(n.id);
+		const LEAD_ON = `Lead on to “${shortPhrase(textOf(meets?.text), 28)}”`;
 		const canDup = n.kind !== "start" && n.kind !== "end";
 		const hasCode = linksOf(n.id).length > 0 || Boolean(textOf(n.ref).trim());
 		const hasDrift = driftNodes().has(n.id) || driftFor(planUri() ?? "").items.length > 0;
@@ -2785,6 +2850,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const flowGroup: RowMenuEntry[] = [
 			...(n.kind !== "end" ? [{ label: ADD_STEP, value: ADD_STEP, keys: "Enter", disabled: ro }, { label: ADD_END, value: ADD_END, keys: "Shift+Enter", disabled: ro }] : []),
 			...(canBranch ? [{ label: ADD_BRANCH, value: ADD_BRANCH, keys: "B", disabled: ro }] : []),
+			...(meets ? [{ label: LEAD_ON, value: LEAD_ON }] : []),
 			...(n.kind !== "end" ? [{ label: CONNECT, value: CONNECT, keys: "C", disabled: ro }] : []),
 		];
 		const transformGroup: RowMenuEntry[] = [
@@ -2848,6 +2914,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		else if (picked === ADD_STEP) addNextFrom(n.id, "step");
 		else if (picked === ADD_BRANCH) addBranchFrom(n.id);
 		else if (picked === ADD_END) addNextFrom(n.id, "end");
+		else if (picked === LEAD_ON && meets) leadOn(n.id, meets.id);
 		else if (picked === CONNECT) beginLink(n.id);
 		else if (picked === TO_STEP) changeKind(n.id, "step");
 		else if (picked === TO_DECISION) changeKind(n.id, "decision");
@@ -2954,13 +3021,12 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const SYNC_MERMAID = "Sync Mermaid into spec / ticket…";
 		const SAVE = "Save picture…";
 		const p = plan();
-		const manual = Boolean(p && hasManualLayout(p, direction()));
+		const manual = Boolean(p && canAutoLayout(p, direction()));
 		const hasDrift = driftFor(planUri() ?? "").items.length > 0;
 		const alignGroup = alignSubmenu();
 		const ticketVal = typeof p?.ticket === "string" ? p.ticket.trim() : "";
-		const ticketDoc = ticketVal
-			? docs().find((d) => d.group === "tickets" && d.exists && d.ticket?.toLowerCase() === ticketVal.toLowerCase()) ?? null
-			: null;
+		const ticketDoc = ticketNamed(ticketVal);
+		const SET_TICKET = ticketVal ? "Change ticket…" : "Choose a ticket…";
 		const startWs = workspaceKey();
 		const startEpoch = untrack(workspaceResetEpoch);
 		const specFile = specPath(props.path);
@@ -2972,6 +3038,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
 		const docItems: RowMenuEntry[] = [
 			...(ticketDoc ? [OPEN_TICKET] : []),
+			{ label: SET_TICKET, value: SET_TICKET, disabled: isReadOnly() },
 			...(hasSpec ? [OPEN_SPEC] : []),
 		];
 		const ro = isReadOnly();
@@ -3014,6 +3081,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		else if (picked === WRITE_TESTS) void runWriteTests();
 		else if (picked === WALK_TESTS) setActivePathIndex(activePathIndex() === null ? 0 : null);
 		else if (picked === OPEN_TICKET && ticketDoc) void openFile(ticketDoc.path);
+		else if (picked === SET_TICKET) void chooseTicket();
 		else if (picked === OPEN_SPEC && hasSpec) void openFile(specFile);
 		else if (picked === FLIP) toggleDirection();
 		else if (picked === AUTO) resetAllLayout();
@@ -3030,12 +3098,19 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const l = layout();
 		const v = view();
 		if (!target || !l) return null;
+		const room = canvasSize();
+		/** What is typed is seen: the box stays in the picture, also where its arrow leaves it. */
+		const inSight = (left: number, top: number, width: number) => ({
+			left: room.width ? Math.max(4, Math.min(left, room.width - width - 4)) : left,
+			top: room.height ? Math.max(4, Math.min(top, room.height - 34)) : top,
+			width,
+		});
 		if ("node" in target) {
 			const b = l.boxes.find((x) => x.node && x.id === target.node);
-			return b ? { left: b.x * v.scale + v.x, top: (b.y + b.height / 2 - 15) * v.scale + v.y, width: Math.max(170, b.width * v.scale) } : null;
+			return b ? inSight(b.x * v.scale + v.x, (b.y + b.height / 2 - 15) * v.scale + v.y, Math.max(170, b.width * v.scale)) : null;
 		}
 		const line = l.lines.find((x) => x.from === target.from && x.to === target.to);
-		return line ? { left: line.at.x * v.scale + v.x - 60, top: line.at.y * v.scale + v.y - 15, width: 120 } : null;
+		return line ? inSight(line.at.x * v.scale + v.x - 60, line.at.y * v.scale + v.y - 15, 120) : null;
 	};
 	const editValue = () => {
 		const target = editing();
@@ -3063,7 +3138,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	// --- Floating Contextual Action Bar Coordinates --------------------------
 
 	const floatBarPos = createMemo(() => {
-		if (editing() || far() || panning() || marquee() || wireDrag() || routeDrag() || nodeDrag()?.moved) return null;
+		if (editing() || linking() || far() || panning() || marquee() || wireDrag() || routeDrag() || nodeDrag()?.moved) return null;
 		const l = layout();
 		if (!l || !canvas) return null;
 		const sz = canvasSize();
@@ -3081,6 +3156,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			const left = clampFloatBarLeft(chosen.x + chosen.width / 2, width, half);
 			return { left, top: topOfBar(chosen, names, left, half, height) };
 		};
+		const words = l.lines.filter((x) => x.shown && x.labelWidth > 0).map((x) => ({ x: x.at.x - x.labelWidth / 2, y: x.at.y - 10.5, width: x.labelWidth, height: 21 }));
 		const isCompact = compact() || tight();
 		const multi = selectedIds();
 		if (multi.size >= 2) {
@@ -3094,7 +3170,6 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			const half = floatBarHalfWidth("edge", isCompact);
 			const at = { x: line.at.x * v.scale + v.x, y: line.at.y * v.scale + v.y };
 			// The steps, and what the arrows say: the words of the other way out are what a name is chosen by.
-			const words = l.lines.filter((x) => x.shown && x.labelWidth > 0).map((x) => ({ x: x.at.x - x.labelWidth / 2, y: x.at.y - 10.5, width: x.labelWidth, height: 21 }));
 			// And the other arrows: over one of those the bar reads as that one's, and the wrong way is changed.
 			const others = l.lines.filter((x) => x !== line).flatMap((x) => alongLine(x.points, 8 / v.scale));
 			const shown = [...l.boxes.filter((b) => b.node), ...words, ...others].map(onScreen);
@@ -3111,7 +3186,12 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (!selId) return null;
 		const b = l.boxes.find((x) => x.id === selId && x.node);
 		if (!b?.node) return null;
-		return { kind: "node" as const, node: b.node, ...placeFor([b], floatBarHalfWidth("node", isCompact)) };
+		const to = offeredToChosen();
+		const half = floatBarHalfWidth(to ? "open" : "node", isCompact);
+		if (l.lines.some((x) => x.from === selId)) return { kind: "node" as const, node: b.node, to, ...placeFor([b], half) };
+		// Nothing comes after it, so there is room under it. Over it the bar lay on the question that it is a new way out of.
+		const { left, top } = barOfLast(onScreen(b), [...l.boxes.filter((x) => x.node), ...l.boxes.filter(isGroupBox).map(stageName), ...words].map(onScreen), { width, height }, half);
+		return { kind: "node" as const, node: b.node, to, left, top };
 	});
 
 	// --- Plan & Node Field Mutators (shared with Palette via planBridge) -----
@@ -3126,6 +3206,15 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (!p) return;
 		const { [field]: _old, ...rest } = p;
 		apply((value.trim() || field === "title" ? { ...rest, [field]: value.trim() } : rest) as Plan);
+	};
+	/** Which ticket the plan is for, chosen from those of the project. */
+	const chooseTicket = async () => {
+		if (isReadOnly()) return notifyReadOnly();
+		const [startWs, startEpoch] = [workspaceKey(), untrack(workspaceResetEpoch)];
+		const now = ticketKey(textOf(plan()?.ticket));
+		const key = await pickTicketKey("The ticket of this plan", now);
+		if (key === null || unmounted || workspaceKey() !== startWs || untrack(workspaceResetEpoch) !== startEpoch) return;
+		if (key !== now) setPlanField("ticket", key);
 	};
 	const setTargets = (value: string) => {
 		// As the plan's other fields: the Target scripts field can hand its text over a moment after it is taken away.
@@ -3208,6 +3297,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				triggerScheduledBuild,
 				openAssistant,
 				setPlanField: (field, value) => setPlanField(field, field === "ticket" ? ticketKey(value) : value),
+				chooseTicket,
 				setTargets,
 				addTestCase: (input) => {
 					const p = plan();
@@ -3344,12 +3434,10 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 
 	const more = (): MenuItem[] => {
 		const p = plan();
-		const manual = Boolean(p && hasManualLayout(p, direction()));
+		const manual = Boolean(p && canAutoLayout(p, direction()));
 		const pathCount = allPaths().paths.length;
 		const ticketVal = typeof p?.ticket === "string" ? p.ticket.trim() : "";
-		const ticketDoc = ticketVal
-			? docs().find((d) => d.group === "tickets" && d.exists && d.ticket?.toLowerCase() === ticketVal.toLowerCase()) ?? null
-			: null;
+		const ticketDoc = ticketNamed(ticketVal);
 		const specFile = specPath(props.path);
 		const hasSpec =
 			specFile !== props.path &&
@@ -3373,6 +3461,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			},
 			{ label: "Open Assistant tab", run: openAssistant },
 			...(ticketDoc ? [{ label: "Open ticket", run: () => void openFile(ticketDoc.path) }] : []),
+			{ label: ticketVal ? "Change ticket…" : "Choose a ticket…", run: () => void chooseTicket(), disabled: ro, why: "Unlock this read-only folder to change the plan's ticket" },
 			...(hasSpec ? [{ label: "Open plan doc", run: () => void openFile(specFile) }] : []),
 			{
 				label: activePathIndex() === null ? `Walk test paths (${pathCount})` : "Hide highlighted test path",
@@ -3512,10 +3601,23 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 				{(curPlan) => (
 				<>
 				{/* Slim, calm top bar: title, step finder, layout direction switch (chart), health pill, overflow menu. */}
-				<div class={["plan-topbar", { compact: compact(), tight: tight(), ultratight: ultraTight() }]}>
-					<span class="plan-topbar-title" title={curPlan().title || "Plan"}>
-						{curPlan().title || "Plan"}
-					</span>
+				<div class={["plan-topbar", { compact: compact(), tight: tight(), ultratight: ultraTight(), linking: Boolean(linking()) && !isTextMode() }]}>
+					<Show
+						when={!isTextMode() && linking()}
+						fallback={
+							<span class="plan-topbar-title" title={curPlan().title || "Plan"}>
+								{curPlan().title || "Plan"}
+							</span>
+						}
+					>
+						{/* What to do next stands here: over the chart it would lie on the steps that are to be clicked. */}
+						<span class="plan-linking" role="status" title={linkingWords()}>
+							{linkingWords()}
+						</span>
+						<button type="button" class="plan-linking-stop" title="Stop connecting (Esc)" onClick={() => (setLinking(null), refocus())}>
+							Cancel
+						</button>
+					</Show>
 					<Finder
 						choices={curPlan().nodes.map((n) => ({
 							id: n.id,
@@ -3552,7 +3654,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 							<span class="plan-readonly-text">Read-only</span>
 						</button>
 					</Show>
-					<Show when={!isTextMode() && !isReadOnly() && hasManualLayout(curPlan(), direction())}>
+					<Show when={!isTextMode() && !isReadOnly() && canAutoLayout(curPlan(), direction())}>
 						<button
 							type="button"
 							class="plan-reset-pill"
@@ -3644,6 +3746,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 									const p = plan();
 									if (p) apply(removePlanTest(p, id));
 								}}
+								onChooseTicket={chooseTicket}
 								onFind={() => focusFinder?.()}
 								onUndo={() => undo("undo")}
 								onRedo={() => undo("redo")}
@@ -3978,6 +4081,8 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 													e.stopPropagation();
 													select(null);
 													setEdge({ from: l.from, to: l.to });
+													const p = plan();
+													if (p && !isReadOnly() && !linking() && asksForWord(p, l)) return beginInlineEdit({ from: l.from, to: l.to });
 													refocus();
 												};
 												return (
@@ -4188,7 +4293,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 																			Boolean(nodeDrag()?.moved) &&
 																			(nodeDrag()?.id === nid || Boolean(nodeDrag()?.multiIds?.includes(nid))),
 																		origin: linking() === nid || wireDrag()?.fromId === nid,
-																		"drop-target": dropNodeId() === nid,
+																		"drop-target": dropNodeId() === nid || litOffer() === nid,
 																		trouble: Boolean(trouble()),
 																		pending: Boolean(node().pending),
 																		changed: changedOnly().has(nid),
@@ -4580,8 +4685,26 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 																<span>{node().kind === "decision" ? "To Step" : "Decision"}</span>
 															</button>
 														</Show>
+														<Show when={nb().to}>
+															{(to) => (
+																<button
+																	type="button"
+																	class="plan-lead-on"
+																	aria-label={`Lead on to “${textOf(to().text)}”`}
+																	title={`Lead on to “${textOf(to().text)}”, where the paths meet again (C, Enter)`}
+																	onMouseEnter={() => setPointedOffer(to().id)}
+																	onMouseLeave={() => setPointedOffer(null)}
+																	onFocus={() => setPointedOffer(to().id)}
+																	onBlur={() => setPointedOffer(null)}
+																	onClick={() => { const [from, next] = [node().id, to().id]; setPointedOffer(null), leadOn(from, next), refocus(); }}
+																>
+																	<Icon name="arrow-right" />
+																	<span>{shortPhrase(textOf(to().text), 18)}</span>
+																</button>
+															)}
+														</Show>
 														<Show when={node().kind !== "end"}>
-															<button type="button" disabled={isReadOnly()} class={{ on: linking() === node().id }} title="Connect to another node (C)" onClick={() => { const n = node(); linking() ? setLinking(null) : beginLink(n.id), refocus(); }}>
+															<button type="button" disabled={isReadOnly()} title="Connect to another node (C)" onClick={() => { const n = node(); beginLink(n.id), refocus(); }}>
 																<Icon name="symbol-event" />
 															</button>
 														</Show>
@@ -4624,7 +4747,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 														<Icon name="refresh" />
 													</button>
 													<Show when={ebAcc().edge.route && Object.keys(ebAcc().edge.route!).length > 0}>
-														<button type="button" disabled={isReadOnly()} title="Reset manual wire route (R)" onClick={() => { const eb = ebAcc(); resetEdgeRoute({ from: eb.edge.from, to: eb.edge.to }), refocus(); }}>
+														<button type="button" disabled={isReadOnly()} title={`Reset manual wire route${plan() && asksForWord(plan()!, ebAcc().edge) ? "" : " (R)"}`} onClick={() => { const eb = ebAcc(); resetEdgeRoute({ from: eb.edge.from, to: eb.edge.to }), refocus(); }}>
 															<Icon name="discard" />
 															<span>Reset</span>
 														</button>
@@ -4695,7 +4818,6 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 							{(target) => {
 								const initial = untrack(editValue);
 								const box = createMemo(() => editBox());
-								const hasBox = createMemo(() => Boolean(box()));
 								let inputEl: HTMLInputElement | undefined;
 								let settled = false;
 								// A step is found again by its number, so an edit of the agent's elsewhere in the chart leaves the box open.
@@ -4714,18 +4836,17 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 									},
 									(there) => void (there || queueMicrotask(() => settled || take(inputEl?.value ?? initial, false))),
 								);
+								const letter = "typed" in target ? target.typed : undefined;
+								// It has the keyboard before the chart is drawn with the new step in it: what is typed at once is not lost.
 								createEffect(
-									() => hasBox(),
-									(ready) => {
-										if (ready && inputEl) {
-											queueMicrotask(() => {
-												if (inputEl?.isConnected) {
-													inputEl.focus();
-													inputEl.select();
-												}
-											});
-										}
-									},
+									() => target,
+									() =>
+										queueMicrotask(() => {
+											if (!inputEl?.isConnected) return;
+											inputEl.focus({ preventScroll: true });
+											if (letter === undefined) inputEl.select();
+											else inputEl.setSelectionRange(letter.length, letter.length);
+										}),
 								);
 								return (
 									<input
@@ -4735,18 +4856,22 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 										style={
 											box()
 												? { left: `${box()!.left}px`, top: `${box()!.top}px`, width: `${box()!.width}px` }
-												: { display: "none" }
+												: { left: "0px", top: "0px", width: "120px", opacity: "0", "pointer-events": "none" }
 										}
 										ref={(el) => {
 											inputEl = el;
 											typed.show(el, initial, take);
+											if (letter !== undefined) el.value = letter;
 										}}
 										onMouseDown={(e) => e.stopPropagation()}
 										onClick={(e) => e.stopPropagation()}
 										onKeyDown={(e) => {
 											e.stopPropagation();
 											if (e.isComposing || e.keyCode === 229) return;
-											if (e.key === "Enter") take(e.currentTarget.value);
+											if (e.key === "Enter") {
+												take(e.currentTarget.value);
+												if ("node" in target && target.then) beginInlineEdit(target.then);
+											}
 											if (e.key === "Escape") {
 												settled = true;
 												typed.done();
@@ -4760,12 +4885,6 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 									/>
 								);
 							}}
-						</Show>
-
-						<Show when={linking()}>
-							<div class="plan-hint" role="status">
-								Click the target node or navigate with arrows and press Enter. Press Esc to cancel.
-							</div>
 						</Show>
 
 						<Show when={!linking() && activePathInfo()}>

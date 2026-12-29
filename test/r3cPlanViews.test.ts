@@ -309,7 +309,7 @@ describe("PlanView.tsx — pure helpers & layout invariants", () => {
 		// Float-bar non-editing buttons call refocus().
 		const floatBarIdx = src.indexOf('class="plan-float-bar"');
 		expect(floatBarIdx).toBeGreaterThan(-1);
-		const floatBar = src.slice(floatBarIdx, floatBarIdx + 6500);
+		const floatBar = src.slice(floatBarIdx, src.indexOf("Floating bottom-left zoom", floatBarIdx));
 		expect(floatBar).toContain("reverseSelectedEdge({ from: eb.edge.from, to: eb.edge.to }), refocus()");
 		expect(floatBar).toContain("resetEdgeRoute({ from: eb.edge.from, to: eb.edge.to }), refocus()");
 		expect(floatBar).toContain("toggleDecision(n.id), refocus()");

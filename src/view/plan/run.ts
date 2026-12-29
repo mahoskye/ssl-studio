@@ -26,6 +26,7 @@ import { addQuestions, answerQuestion, applySuggestion, formatSurvey, MAX_SURVEY
 import { modelIsLocal, procedureSpans, procedureText, sameText, type BuildRun, type ProcedureSpan } from "./build";
 import { builtOf, revisionText, settledNodes } from "./built";
 import { resolvePlanScriptPath, workspaceResetTick } from "./drift";
+import { arrangedOn } from "./chart";
 import { codeOf, parsePlan, printPlan, type Plan } from "./model";
 
 export { isAllowedContextPath };
@@ -285,7 +286,8 @@ export const planOf = (path: string): Plan | undefined => {
 /** The text a plan is to have, with what has not changed left as it stands in the open document. */
 export const planText = (path: string, plan: Plan) => {
 	const doc = documents.get(canonical(path)) ?? documents.get(path);
-	return printPlan(plan, doc && !doc.binary && !doc.model.isDisposed() ? doc.model.getValue() : undefined);
+	const was = doc && !doc.binary && !doc.model.isDisposed() ? doc.model.getValue() : undefined;
+	return printPlan(was === undefined ? plan : arrangedOn(parsePlan(was).plan, plan), was);
 };
 export const savePlan = (path: string, plan: Plan) => applyText(path, planText(path, plan));
 const rel = (path: string, root = snapshot(state).workspace?.root) => relativeTo(root, path);
