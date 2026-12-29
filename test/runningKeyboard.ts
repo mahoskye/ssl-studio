@@ -590,7 +590,7 @@ export async function pressEverything(app: RunningApp, parts: Part[], leftOut: L
 					const returned = Boolean(place.pressedGone) && place.stood;
 					// A question that was only just asked is not answered with that either.
 					if (!wrong && (returned || !place.stood) && THROWS.test(place.on)) wrong = `on ${place.on}, which throws something away`;
-					if (!wrong && place.beside) wrong = `not on the next row, ${place.beside}`;
+					if (!wrong && place.beside) wrong = `on ${place.on}, and not on the next row, ${place.beside}`;
 					if (!wrong && returned && by === "mouse" && place.framed) wrong = "in a frame after a press of the mouse";
 					if (!wrong && place.moved) wrong = await keysThere(place, by, says, when);
 					else if (by === "Enter") await hand.send("keyUp", key);

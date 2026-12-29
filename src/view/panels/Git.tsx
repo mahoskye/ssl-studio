@@ -1840,7 +1840,7 @@ export function GitPanel() {
 	}) => {
 		const open = () => !isCollapsed(props.foldKey);
 		return (
-			<div class="git-sec">
+			<div class="git-sec" data-rows-part>
 				<div class={["git-sec-head", { merge: props.tone === "merge" }]}>
 					<button
 						type="button"
