@@ -525,6 +525,12 @@ function whichFolder(path: string): string {
 	return at?.isDirectory() ? `${at.dev} ${at.ino}` : "";
 }
 
+/** The links that a path leads through: itself, and the folders above it. One that cannot be looked at counts as one. */
+function linksOn(path: string): string[] {
+	const above = dirname(path);
+	return [...(attempt(() => lstatSync(path).isSymbolicLink()) === false ? [] : [path]), ...(above === path ? [] : linksOn(above))];
+}
+
 /** The system's reason for not telling of a folder. "No space left on device" is how Linux says that no watch is left, and it reads as if the disk were full. */
 function whyNotWatched(e: unknown): string {
 	const { code, message } = (e ?? {}) as { code?: string; message?: string };
@@ -549,7 +555,9 @@ export function gitFolderOutside(root: string): string | null {
 
 export class WorkspaceFiles {
 	readonly root: string;
-	readonly realRoot: string;
+	private _realRoot: string;
+	/** The links on the way to the folder when it was opened. Where they lead is followed, and no link that stands there since. */
+	private readonly links: string[];
 	private watcher?: FSWatcher;
 	private _unwatched?: string;
 	/** Which folder stood here when it was looked at last: another one may be put in its place. None yet, before the first look. */
@@ -581,7 +589,33 @@ export class WorkspaceFiles {
 	constructor(root: string) {
 		this.root = resolve(root);
 		if (!statSync(this.root).isDirectory()) throw new Error(`not a folder: ${root}`);
-		this.realRoot = realpathSync.native(this.root);
+		this.links = linksOn(this.root);
+		this._realRoot = realpathSync.native(this.root);
+	}
+
+	/** Where the folder is. Everything that is read or written has to lie in it. Another one only after `follow()`. */
+	get realRoot(): string {
+		return this._realRoot;
+	}
+
+	/**
+	 * Where the folder is now. A link that the folder was opened by may lead elsewhere since, and that is the folder that was
+	 * asked for. A link that somebody has put in the place of a folder is not followed: that would let it lead out of the project.
+	 */
+	private leads(): string {
+		const now = attempt(() => (linksOn(this.root).every((link) => this.links.includes(link)) ? realpathSync.native(this.root) : undefined));
+		const fold = folding(this.root);
+		return now === undefined || fold(now) === fold(this._realRoot) ? this._realRoot : now;
+	}
+
+	/** Whether the folder is another place now than the one everything is held to (`realRoot`). */
+	get turned(): boolean {
+		return this.leads() !== this._realRoot;
+	}
+
+	/** Holds everything to where the folder is now. */
+	follow() {
+		this._realRoot = this.leads();
 	}
 
 	inside(path: string): string {
@@ -1458,7 +1492,7 @@ export class WorkspaceFiles {
 	 * watch ended, never by a date. A new date on a folder says that a file was made in it, or nothing at all.
 	 */
 	get wasReplaced(): boolean {
-		return this.known !== undefined && (this.ended || this.known !== whichFolder(this.root));
+		return this.known !== undefined && (this.ended || this.known !== whichFolder(this.root) || this.turned);
 	}
 
 	/**

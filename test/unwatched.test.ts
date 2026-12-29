@@ -3,7 +3,7 @@
 // as soon as the system has room.
 import { afterAll, afterEach, beforeAll, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { createRoot, flush, snapshot } from "solid-js";
@@ -11,6 +11,7 @@ import { createBackend } from "../src/bun/backend";
 import { WorkspaceFiles } from "../src/bun/workspace";
 import { DEFAULT_SETTINGS } from "../src/shared/protocol";
 import { allAnswered } from "./late";
+import { linkFolder } from "./machine";
 import { connectTestRpc, disconnectTestRpc, files, first, handshake, lsp, openFile, PROCEDURE, pushed, resetAll, serverRuns, session, setState, SILENT, sleep, state, textOf, until } from "./viewWithFakeServer";
 
 const { useUnwatched } = await import("../src/view/unwatched");
@@ -382,6 +383,122 @@ test("[REQ-17] a project folder within another one that is opened by a link is t
 	} finally {
 		await made.dispose();
 		rmSync(link, { force: true });
+	}
+});
+
+/** Two projects, each a repository with the same script in it, and the link that is opened and leads to the first. */
+const linked = async () => {
+	const at = (name: string) => join(dir, name);
+	const git = (name: string, ...args: string[]) => expect([name, args, Bun.spawnSync(["git", "-C", at(name), "-c", "user.name=T", "-c", "user.email=t@example.com", ...args]).exitCode]).toEqual([name, args, 0]);
+	for (const name of ["spring", "autumn"]) {
+		mkdirSync(at(name));
+		writeFileSync(join(at(name), "Level.ssl"), `:RETURN "${name}";\n`);
+		git(name, "init", "-q", "-b", name);
+		git(name, "add", "-A");
+		git(name, "commit", "-qm", name);
+	}
+	const turn = (to: string, link = "project") => (rmSync(at(link), { force: true }), linkFolder(at(to), at(link)));
+	turn("spring");
+	without([]);
+	const made = backendOf();
+	const told = replacedIn(made);
+	const read = (path: string) => made.api.read(at(path)).then(({ text }) => text, (e) => String(e.message).replaceAll(dir, "").replaceAll("\\", "/"));
+	return { ...made, at, turn, told, read };
+};
+
+test("[REQ-17] a project folder that is a link is read, written and asked git of where the link leads once another program has turned it, and nothing outside of that is", async () => {
+	const { api, dispose, at, turn, told, read } = await linked();
+	const seen = async () => [await read("project/Level.ssl"), (await api.gitStatus())?.branch, (await api.history(at("project/Level.ssl"))).length];
+	try {
+		mkdirSync(at("elsewhere"));
+		writeFileSync(at("elsewhere/Secret.ssl"), ":RETURN 0;\n");
+		for (const name of ["spring", "autumn"]) linkFolder(at("elsewhere"), at(`${name}/out`));
+		await api.openFolder(at("project"));
+		await api.write(at("project/Level.ssl"), ':RETURN "spring, mended";\n');
+		expect(await seen()).toEqual([':RETURN "spring, mended";\n', "spring", 1]);
+
+		turn("autumn");
+		await api.watchAgain();
+		expect(told()).toEqual([["project"], 1]);
+		expect(await seen()).toEqual([':RETURN "autumn";\n', "autumn", 0]);
+		await api.write(at("project/Level.ssl"), ':RETURN "autumn, mended";\n');
+		expect([readFileSync(at("autumn/Level.ssl"), "utf8"), readFileSync(at("spring/Level.ssl"), "utf8")]).toEqual([':RETURN "autumn, mended";\n', ':RETURN "spring, mended";\n']);
+		// What lies outside is refused as before: by a link in it that leads out, by a way up, and the folder it led to.
+		for (const path of ["project/out/Secret.ssl", "elsewhere/Secret.ssl", "spring/Level.ssl"]) expect(await read(path)).toBe(`outside the workspace: /${path}`);
+		await expect(api.write(at("project/out/New.ssl"), "")).rejects.toThrow("outside the workspace");
+		await api.watchAgain();
+		expect(told()).toEqual([[], 0]);
+
+		// The way back, with the history that was kept there. In between there is no folder at all.
+		rmSync(at("project"), { force: true });
+		await api.watchAgain();
+		turn("spring");
+		await api.watchAgain();
+		expect(await seen()).toEqual([':RETURN "spring, mended";\n', "spring", 1]);
+		// The folder is moved, and the link is made to lead there: the same folder at another place.
+		renameSync(at("spring"), at("summer"));
+		turn("summer");
+		await api.watchAgain();
+		expect(await read("project/Level.ssl")).toBe(':RETURN "spring, mended";\n');
+	} finally {
+		await dispose();
+	}
+});
+
+test("[REQ-17] a project folder that was none when it was opened is not followed when a link stands in its place, nor is a link beside it", async () => {
+	const { api, dispose, at, told, read } = await linked();
+	try {
+		mkdirSync(at("spring/gauges"));
+		writeFileSync(at("autumn/Secret.ssl"), ":RETURN 0;\n");
+		await api.openFolder(at("spring"));
+		await api.addWorkspaceFolder(at("spring/gauges"));
+		told();
+		rmSync(at("spring/gauges"), { recursive: true });
+		linkFolder(at("autumn"), at("spring/gauges"));
+		for (let times = 0; times < 2; times++) await api.watchAgain();
+		expect(told()).toEqual([["gauges"], 1]);
+		expect(await read("spring/gauges/Secret.ssl")).toBe("outside the workspace: /spring/gauges/Secret.ssl");
+		expect(await read("spring/Level.ssl")).toBe(':RETURN "spring";\n');
+	} finally {
+		await dispose();
+	}
+});
+
+test("[REQ-17] a link that is turned to a folder that another window has open is said to be open there", async () => {
+	const { api, dispose, of, at, turn } = await linked();
+	const other = backendOf();
+	try {
+		await other.api.openFolder(at("autumn"));
+		await api.openFolder(at("project"));
+		expect(of("notice")).toEqual([]);
+		turn("autumn");
+		await api.watchAgain();
+		await until(() => of("notice").length > 0);
+		expect(of("notice")[0].text).toStartWith("project is open in another window");
+	} finally {
+		await dispose();
+		await other.dispose();
+	}
+});
+
+test("[REQ-17] a link that is turned to a folder in which nothing is to be written is not written through, and what it enclosed before is watched by itself", async () => {
+	const { api, dispose, at, turn, told, read } = await linked();
+	try {
+		mkdirSync(at("spring/gauges"));
+		await api.openFolder(at("project"));
+		await api.addWorkspaceFolder(at("spring/gauges"));
+		await api.addWorkspaceFolder(at("autumn"), { readOnly: true });
+		await api.write(at("project/Level.ssl"), ":RETURN 1;\n");
+		told();
+		turn("autumn");
+		system.asked = [];
+		await api.watchAgain();
+		expect(told()).toEqual([["project"], 1]);
+		expect(system.asked).toContain("gauges");
+		await expect(api.write(at("project/Level.ssl"), ":RETURN 2;\n")).rejects.toThrow("read-only");
+		expect(await read("project/Level.ssl")).toBe(':RETURN "autumn";\n');
+	} finally {
+		await dispose();
 	}
 });
 

@@ -25,7 +25,8 @@ const workspaceFileSaves = new Serial();
 
 export type ManagedWorkspaceFolder = {
 	path: string;
-	realRoot: string;
+	/** Where the folder is, of one that is opened by a link: as `WorkspaceFiles` has it, which asks again when the link was turned. */
+	readonly realRoot: string;
 	name: string;
 	primary: boolean;
 	readOnly: boolean;
@@ -87,7 +88,9 @@ export class WorkspaceCollection {
 		return new WorkspaceCollection([
 			{
 				path: wf.root,
-				realRoot: wf.realRoot,
+				get realRoot() {
+					return wf.realRoot;
+				},
 				name: opts.name?.trim() || basename(wf.root),
 				primary: true,
 				readOnly: Boolean(opts.readOnly),
@@ -118,7 +121,9 @@ export class WorkspaceCollection {
 				seen.add(rk);
 				managed.push({
 					path: wf.root,
-					realRoot: wf.realRoot,
+					get realRoot() {
+					return wf.realRoot;
+				},
 					name: e.name?.trim() || basename(wf.root),
 					primary: Boolean(e.primary),
 					readOnly: Boolean(e.readOnly),
@@ -746,8 +751,7 @@ export class WorkspaceCollection {
 		const late = this._folders.filter((folder) => !this.covered(folder) && folder.files.late);
 		const replaced = this._folders.filter((folder) => folder.files.wasReplaced);
 		// Watched first, and then looked at: what changes in between is told of twice, and not missed.
-		for (const folder of new Set([...late, ...replaced])) this.watchOne(folder);
-		this.tellReplaced(replaced);
+		this.watchAnew(new Set([...late, ...replaced]), replaced);
 		const told = (path: string) => replaced.some((folder) => isWithin(folder.path, path));
 		for (const folder of late) for (const path of await folder.files.changedSince()) if (this._folders.includes(folder) && !told(path)) this._watchCb?.(path);
 	}
@@ -755,7 +759,16 @@ export class WorkspaceCollection {
 	private rewatch() {
 		const replaced = this._folders.filter((folder) => folder.files.wasReplaced);
 		for (const f of this._folders) f.files.close();
+		// Before the first is watched: which folder encloses which goes by where they are.
+		for (const { files } of this._folders) files.follow();
 		for (const folder of this._folders) this.watchOne(folder);
+		this.tellReplaced(replaced);
+	}
+
+	/** Watches these folders again, and tells of those that were replaced. With one that is elsewhere now, another may lie in it, or no longer: then all are. */
+	private watchAnew(folders: Iterable<ManagedWorkspaceFolder>, replaced: ManagedWorkspaceFolder[]) {
+		if (replaced.some(({ files }) => files.turned)) return this.rewatch();
+		for (const folder of folders) this.watchOne(folder);
 		this.tellReplaced(replaced);
 	}
 
@@ -767,8 +780,7 @@ export class WorkspaceCollection {
 	private changed(folder: ManagedWorkspaceFolder, path: string) {
 		this._watchCb?.(path);
 		const replaced = this._folders.filter((other) => other !== folder && isWithin(path, other.realRoot) && other.files.wasReplaced);
-		for (const other of replaced) this.watchOne(other);
-		this.tellReplaced(replaced);
+		if (replaced.length) this.watchAnew(replaced, replaced);
 	}
 
 	/** Whether another folder of the project encloses this one: its watcher tells of this one too, and of which folder stands there nothing. */
@@ -813,7 +825,9 @@ export class WorkspaceCollection {
 			const prevPrimaries = prevFolders.map((f) => f.primary);
 			const managed: ManagedWorkspaceFolder = {
 				path: wf.root,
-				realRoot: wf.realRoot,
+				get realRoot() {
+					return wf.realRoot;
+				},
 				name: opts.name?.trim() || basename(wf.root),
 				primary: Boolean(opts.primary),
 				readOnly: Boolean(opts.readOnly),

@@ -1032,6 +1032,10 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			if (!isStale()) host.emit("unwatched", { folders: nextWs.unwatched });
 		}, (folders) => {
 			if (isStale()) return;
+			// One that is a link may be another folder of the disk now, with a history and unsaved text of its own.
+			reconcileFolderMaps(nextWs);
+			holdOnly(nextWs);
+			void haveOwn(foldersToHold(nextWs.folders, nextWs.root));
 			for (const path of folders) host.emit("folderReplaced", { path });
 			// Told to forget the folder and to read it again, the language server forgets the open scripts in it, and while it reads
 			// it renames in the files that it has read so far. One that starts knows all afterwards, and until then it refuses.
