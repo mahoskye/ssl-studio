@@ -322,6 +322,17 @@ Append-only log of changes from the initial design.
 | `2026-12-28` | Commit of all | Failed over one gone | What was asked about and is still changed is staged; what came since stays out (`REQ-05`). |
 | `2026-12-28` | Nothing left | Git's own refusal | With nothing left at the answer there is no commit, and that is said (`REQ-05`). |
 | `2026-12-28` | Removal in a folder | Unstage refused | What the last commit has of a folder with its own repository can be unstaged (`REQ-21`). |
+| `2026-12-28` | Repository gone | Commit in another | Where it is taken out of the project meanwhile, nothing more is done, and that is said (`REQ-21`). |
+| `2026-12-28` | Nested repository | Done in the outer | What is meant for one that is not open, or a file of it, is refused in plain words (`REQ-21`). |
+| `2026-12-28` | Folder while staging | Commit held back | A commit goes on with git's newest list when a folder comes to the project (`REQ-21`). |
+| `2026-12-28` | Other project opened | Pull asked on there | What was asked in the project before is not gone on with, also a pull before a push (`REQ-21`). |
+| `2026-12-28` | File gone by a pull | Moved to the trash | It is said to be removed by git, and only where this step removed it (`REQ-21`). |
+| `2026-12-28` | File gone before | Said at each step | That a file with unsaved text is gone from the disk is said once (`REQ-21`). |
+| `2026-12-28` | Wait for git's list | Might be of before | Who waits has one asked for after their own step, however often others ask (`REQ-18`). |
+| `2026-12-28` | A folder comes | Lists went blank | What git listed stays in sight until it has answered for the new folders (`REQ-18`). |
+| `2026-12-28` | Two presses | Two commits | While a commit is being made a second press says so, and makes none (`REQ-05`). |
+| `2026-12-28` | Words of a commit | Went with the list | They go as soon as git has made it; what was typed meanwhile stays (`REQ-05`). |
+| `2026-12-28` | Tests of git steps | Action by action | `test/gitActionsTable.ts` has the right end of each; a new action gets a row (`REQ-21`). |
 
 ## 6. Verification & Traceability
 

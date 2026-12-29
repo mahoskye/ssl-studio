@@ -219,6 +219,10 @@ Append-only log of changes from the initial living spec.
 | `2026-12-28` | New date on a folder | Taken for a new one | Only another folder, or the end of its watch, counts as a replacement (`REQ-17`). |
 | `2026-12-28` | Folder away briefly | New scripts unknown | Where a file was looked for meanwhile, its return counts as a replacement (`REQ-17`). |
 | `2026-12-28` | Script back on disk | Callers unknown | The language server hears of it as of a saved one, and reads it again (`REQ-17`). |
+| `2026-12-28` | Closed script | Change told to none | Without a file watch the return to the window tells of each changed file (`REQ-17`). |
+| `2026-12-28` | Why it comes late | Not in Output | The reason stands there from the first notice on, once for each folder (`REQ-17`, `ERR-12`). |
+| `2026-12-28` | Git's own store | Said to show late | Nothing is said where only `.git` or a skipped folder has no watch (`REQ-17`). |
+| `2026-12-28` | Folder put anew | Not looked at | The return to the window tells of what is gone and what is there, tabs and symbols too (`REQ-17`). |
 
 ---
 

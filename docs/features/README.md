@@ -46,9 +46,9 @@ invariants:
 | `W1` | [Debugger & SQL](debugger-and-datasource-runner.md) | 12 of 77 | Pluggable DAP, breakpoints, local SQL runner (0038, 0055) |
 | `W1` | [Settings & Themes](settings-themes-and-customizations.md) | 15 of 68 | Layered settings, Style Profile, themes, starter pack (0053, 0058) |
 | `W1` | [Shell & Menus](shell-chrome-menus-and-navigation.md) | 18 of 61 | Layout docking, cascading menus, QuickPick, keys (0032, 0044) |
-| `W2` | [Editor & LSP](code-editor-lsp-and-formatting.md) | 18 of 77 | Monaco, LSP silence recovery, opt-in formatting, tabs (0054) |
+| `W2` | [Editor & LSP](code-editor-lsp-and-formatting.md) | 19 of 77 | Monaco, LSP silence recovery, opt-in formatting, tabs (0054) |
 | `W2` | [Explorer & Files](explorer-and-workspace-files.md) | 17 of 68 | File tree, watcher, atomic file ops, lossless moves (0009, 0021) |
-| `W2` | [Git & Review](source-control-and-review.md) | 32 of 74 | Multi-repo Git backend/panel, gutter marks, diff review (0022) |
+| `W2` | [Git & Review](source-control-and-review.md) | 33 of 74 | Multi-repo Git backend/panel, gutter marks, diff review (0022) |
 | `W2` | [Search & Replace](search-and-replace.md) | 11 of 62 | Workspace regex/glob search, safe replace & RO skips (0050) |
 | `W2` | [Local History](local-history-and-snapshots.md) | 4 of 54 | SQLite snapshots, size limits, timeline diff & restore (0052) |
 | `W3` | [Markdown Live](markdown-live-preview-and-inspector.md) | 19 of 64 | CM6 live preview, inspector, wiki links, templater (0028, 0041) |
