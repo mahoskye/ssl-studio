@@ -112,3 +112,17 @@ None open.
   noticed.** The call graph goes on showing a script that is gone, and not the one that
   came, until the language server is started again. A project folder is noticed
   (ADR 0127). *Seen by: the running app, 2026-12-28.*
+- **A name typed in the first tenth of a second after F2 goes into the script.** The
+  editor's box for a new name takes the keyboard 0.1 s after it is there. With Ctrl+A in
+  between, the whole script is replaced by the name; undo brings it back.
+  *Seen by: test in the app, also on a slow Mac, 2026-12-28.*
+- **What is typed right after Enter in "Go to file" goes into the file one was in,** when
+  no time at all lies between the keys. At 40 ms nothing goes wrong. The same holds for
+  the lists of branches and of colour themes (ADR 0121).
+  *Seen by: test in the app, 2026-12-28.*
+- **A long table that is scrolled far down moves by about a dozen rows when another
+  program adds a row.** The heights of the rows above are guessed anew. The chosen cell
+  stays on its row. *Seen by: test in the app, 2026-12-28.*
+- **A search result in a plan that is written on one line is listed under "End › End",**
+  whichever step it is in. It leads to the right step.
+  *Seen by: test in the app, 2026-12-28.*

@@ -1,6 +1,8 @@
 // The keyboard after what goes away under it (ADR 0121), in the running app: a notice, a panel, a cross, a button at the
 // end of its steps. What is typed next is written where one was, or goes on where one is.
 import { expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { inApp, MAC, type RunningApp } from "./runningApp";
 import { holdEnter, pressAt } from "./runningKeyboard";
 import { REPORT, WELLS } from "./runningProject";
@@ -266,4 +268,20 @@ test("after a button that is greyed out by its own press, a key too many opens, 
 	await pressAt(app, "Enter", pressed + 200);
 	await app.sees("100%", ".settings-stepper");
 	expect(app.disk("src/Snow/Stations.ssl")).toBe(CLOSED);
+}));
+
+test("after the last file that is not staged is staged by a key, the file before it has the keyboard, and not the line of the stashes", inApp({ files: WELLS, git: true, before: (folder, git) => {
+	writeFileSync(join(folder, "AGENTS.md"), "# Later\n");
+	git("stash", "push", "-q", "-m", "Before the pumps");
+	for (const path of ["AGENTS.md", "src/Reports/Weekly.ssl", "src/Wells/Depths.ssl"]) writeFileSync(join(folder, path), ":RETURN 1;\n");
+} }, async (app) => {
+	await app.keys("mod+alt+g");
+	await app.lists("Changes: AGENTS.md M, Weekly.ssl src/Reports M, Depths.ssl src/Wells M, 1 stash Shut.");
+	await app.click("Depths.ssl src/Wells");
+	await app.keyboardOn('option "Depths.ssl src/Wells M"');
+	await goOn(app, "[aria-label='Stage Depths.ssl']");
+	await app.keyboardOn('button "Stage Depths.ssl"');
+	await app.keys("space");
+	await app.lists("Staged Changes: Depths.ssl src/Wells M | Changes: AGENTS.md M, Weekly.ssl src/Reports M, 1 stash Shut.");
+	await app.keyboardOn('option "Weekly.ssl src/Reports M"');
 }));

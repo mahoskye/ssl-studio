@@ -30893,6 +30893,17 @@ export const breaks: readonly Break[] = [
 		test: "test/plan.test.ts",
 		name: "in a plan on one line each node and arrow is found by its place in it, and nothing at its beginning",
 	},
+	{
+		task: "commit",
+		what: "The last file that was not staged is staged by a key, and the keyboard is on the line of the stashes instead of on the file before it",
+		spec: "source-control-and-review",
+		id: "REQ-08",
+		file: "src/view/panels/Git.tsx",
+		find: "<div class=\"git-sec\" data-rows-part>",
+		replace: "<div class=\"git-sec\">",
+		test: "test/running.keyboard-home.test.ts",
+		name: "after the last file that is not staged is staged by a key, the file before it has the keyboard, and not the line of the stashes",
+	},
 ];
 
 /** A file's text with the break in it. */
