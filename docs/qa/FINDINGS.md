@@ -134,3 +134,6 @@ None open.
   named the branches, a few tenths of a second on a slow Windows machine. Enter then takes the
   branch one is on, and nothing is switched.
   *Seen by: test in the app on Windows, 2026-12-29.*
+- **While the app starts, the outline says that the language server is not running** and how to
+  restart it, on a slow Windows machine for a second or more. It is about to start by itself.
+  *Seen by: test in the app on Windows, 2026-12-29.*

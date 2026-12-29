@@ -186,10 +186,9 @@ function inPage() {
 			const marks = [...document.querySelectorAll(`${PRESS}, input, select, textarea`)].filter((el) => drawn(el) || (row(el) && drawn(row(el)!))).map((el) => `${el.hasAttribute("data-row") ? "" : says(el)} ${["aria-expanded", "aria-selected", "aria-checked", "aria-pressed", "aria-current"].map((name) => el.getAttribute(name)?.[0] ?? "-").join("")} ${off(el) ? "off" : ""} ${el.matches("input, select, textarea") ? `${(el as HTMLInputElement).value}${(el as HTMLInputElement).checked ?? ""}` : ""}`);
 			// The names of parameters are put between the words of a script when the language server has them, sooner or later.
 			const without = document.head.appendChild(document.createElement("style"));
-			without.textContent = ".view-line [class*=dyn-rule] { display: none !important; }";
-			const whole = document.body.innerText;
-			// What a shell writes, and when, is its own. So are the lines of Output, but not whether there are any.
-			const text = [...document.querySelectorAll<HTMLElement>(".xterm, .output-text, .output-time")].reduce((all, own) => all.replace(own.innerText, () => ""), whole) + (document.querySelector(".output-text") ? "\nOutput has lines" : "");
+			// What a shell writes, and when, is its own. So are the lines of Output, but not whether there are any. Hidden like this they keep their room, and nothing scrolls.
+			without.textContent = ".view-line [class*=dyn-rule], .xterm, .xterm *, .output-line, .output-line * { visibility: hidden !important; }";
+			const text = document.body.innerText + (document.querySelector(".output-line") ? "\nOutput has lines" : "");
 			without.remove();
 			return `${steady(text)}\n${marks.join("\n")}`;
 		},
@@ -262,7 +261,7 @@ function inPage() {
 		/** Whether the next key reaches something: told by what the browser gives it to. */
 		listen: () => {
 			(window as any).__reached = [];
-			addEventListener("keydown", (e) => void (window as any).__reached.push(e.target === document.body || e.target === document.documentElement ? "nothing" : says(e.target as Element)), { capture: true, once: true });
+			addEventListener("keydown", (e) => void (window as any).__reached.push(!(e.target instanceof Element) || e.target === document.body || e.target === document.documentElement ? "nothing" : says(e.target as Element)), { capture: true, once: true });
 		},
 		reached: () => (window as any).__reached[0] ?? "no key",
 		/** From now on: whether a key comes to what has the keyboard now. */
@@ -329,6 +328,8 @@ export class Hand {
 		await this.app.measure(store ? `sessionStorage.setItem("the beginning", ${JSON.stringify(store)})` : `sessionStorage.removeItem("the beginning")`);
 		await this.browser.send("Page.navigate", { url: this.app["url"] });
 		await this.app.until("the window is drawn", () => this.browser.evaluate<boolean>("Boolean(window.__still) && document.querySelectorAll('button').length > 5").catch(() => false), 60_000);
+		// It starts with the page, and what it knows of the open file is part of the beginning.
+		await this.app.until("the language server runs", () => this.browser.evaluate<boolean>("Boolean(document.querySelector('.statusbar [aria-label^=\"Language server\"][aria-label*=\" running\"]'))"), 60_000);
 		await this.still();
 	}
 	/** The app's own process ends, and starts again at the same address. Killed, it would take the project with it. */
@@ -353,7 +354,13 @@ export class Hand {
 	/** Pressed by the mouse: what a selector fits, once it is there. */
 	async click(what: string, how: { button?: "left" | "right"; count?: number; modifiers?: number } = {}) {
 		let at: { x: number; y: number } | null = null;
-		await this.app.until(`${what} is there`, async () => Boolean((at = await this.browser.evaluate(`(() => { const el = [...document.querySelectorAll(${JSON.stringify(what)})].find((each) => each.getClientRects().length); if (!el) return null; el.scrollIntoView({ block: "nearest" }); const box = el.getBoundingClientRect(); return { x: box.left + box.width / 2, y: box.top + box.height / 2 }; })()`))));
+		// While the window is still being drawn it moves on, and the press would miss it.
+		const stands = async () => {
+			const was = at;
+			return Boolean((at = await place())) && was?.x === at!.x && was?.y === at!.y;
+		};
+		const place = () => this.browser.evaluate<typeof at>(`(() => { const el = [...document.querySelectorAll(${JSON.stringify(what)})].find((each) => each.getClientRects().length); if (!el) return null; el.scrollIntoView({ block: "nearest" }); const box = el.getBoundingClientRect(); return { x: box.left + box.width / 2, y: box.top + box.height / 2 }; })()`);
+		await this.app.until(`${what} is there and stands still`, async () => (await stands()) || (await Bun.sleep(30), false));
 		await this.browser.click(at!, how);
 		await this.still();
 	}
@@ -397,9 +404,20 @@ export class Hand {
 		return this.browser.move(to);
 	}
 	/** `at`: when it was pressed, in ms, for a hand that is quicker than this machine. */
-	send(type: "keyDown" | "keyUp", key: "Enter" | " ", { autoRepeat = false, at = Date.now() } = {}) {
+	async send(type: "keyDown" | "keyUp", key: "Enter" | " ", { autoRepeat = false, at = Date.now() } = {}) {
 		const { text, ...rest } = NOW[key];
-		return this.browser.send("Input.dispatchKeyEvent", { type, ...rest, timestamp: at / 1000, ...(type === "keyDown" ? { text, autoRepeat } : {}) });
+		// Newer browsers take no time from outside: on a slow machine a key 0.2 s after another one was one of seconds later.
+		// So the page says it, for this key alone.
+		await this.browser.evaluate(`(() => {
+			if (!window.__stamp) {
+				const own = Object.getOwnPropertyDescriptor(Event.prototype, "timeStamp").get;
+				Object.defineProperty(Event.prototype, "timeStamp", { configurable: true, get() { return this.type === "keydown" && window.__stamp.at !== null ? window.__stamp.at : own.call(this); } });
+			}
+			window.__stamp = { at: performance.now() - (Date.now() - ${at}) };
+		})()`);
+		await this.browser.send("Input.dispatchKeyEvent", { type, ...rest, ...(type === "keyDown" ? { text, autoRepeat } : {}) });
+		// What was pressed may have opened the page anew.
+		await this.browser.evaluate("window.__stamp && (window.__stamp.at = null)").catch(() => {});
 	}
 	/** Whether a key that is pressed now, or is still held down, comes to what has the keyboard. It does nothing there. */
 	async comes(key: "Enter" | " ", how: { autoRepeat?: boolean; at?: number } = {}) {
@@ -416,7 +434,7 @@ export class Hand {
 /** Presses Enter or the blank, and gives the time at which that was: one more is pressed soon after it, however long the app takes for the first. */
 export async function pressAt(app: RunningApp, key: "Enter" | " ", at = Date.now()): Promise<number> {
 	const hand = new Hand(app);
-	// A press of a time to come is one of now for newer browsers: that time is waited for.
+	// A press of a time to come is waited for: what goes on until then goes on.
 	await Bun.sleep(Math.max(0, at - Date.now()));
 	await hand.send("keyDown", key, { at });
 	await hand.send("keyUp", key, { at });

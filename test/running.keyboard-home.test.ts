@@ -249,6 +249,8 @@ test("after a button that is greyed out by its own press, a key too many opens, 
 	const staged = () => app.git("diff", "--cached", "-U0").match(/(?<=^\+)[^+\r\n]+/gm)?.join() ?? "";
 	await app.click("Source control: 1 pending change");
 	await app.click('[data-panel="git"] [role=option]');
+	// Until then these words fit the button of the row, "Stage Changes", which takes the whole file.
+	await app.sees('button "Stage change"');
 	for (const all of ["/* station 4 closed;", "/* station 4 closed;,/* station 19 closed;"]) {
 		await app.click("Stage change");
 		await app.until(`staged are: ${all}`, () => staged() === all);
