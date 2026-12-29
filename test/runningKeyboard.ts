@@ -100,7 +100,7 @@ function inPage() {
 	];
 	const clean = (text: string) => text.replace(/[\u200b\ufeff\ue000-\uf8ff]/g, "").replace(/\s+/g, " ").trim();
 	/** What changes by itself from one time to the next is not told. */
-	const steady = (text: string) => clean(text).replace(/\b(?:just now|now|(?:\d+|an?) (?:second|minute|hour)s? ago|\d+ ?(?:s|m|ms|min)(?: ago)?)\b/gi, "a while ago").replace(/\b\d\d?:\d\d(?::\d\d)?(?: ?[AP]M)?\b/g, "0:00").replace(/\b\d+(?:\.\d+)? ?m?s\b/g, "0 s").replace(/\b[0-9a-f]{7,40}\b/g, "0000000");
+	const steady = (text: string) => clean(text).replace(/\b(?:just now|now|(?:\d+|an?) (?:second|minute|hour)s? ago|\d+(?:\.\d+)? ?(?:s|m|ms|min)(?: ago)?)\b/gi, "a while ago").replace(/\b\d\d?:\d\d(?::\d\d)?(?: ?[AP]M)?\b/g, "0:00").replace(/\b[0-9a-f]{7,40}\b/g, "0000000");
 	const drawn = (el: Element) => el.isConnected && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden";
 	const off = (el: Element) => el.matches(":disabled, [aria-disabled=true]") || Boolean(el.closest("[inert], [aria-hidden=true]"));
 	const says = (el: Element) => {
@@ -512,7 +512,10 @@ export async function pressEverything(app: RunningApp, parts: Part[], leftOut: L
 			const now = await anew(8000);
 			if (now === beginning) return "all anew";
 			const [is, was] = [now.split("\n"), beginning.split("\n")];
-			const other = [...is.filter((line) => !was.includes(line)).slice(0, 3), "instead of", ...was.filter((line) => !is.includes(line)).slice(0, 3)].map((line) => line.slice(0, 300));
+			// The words of the window are one long line: it is told from where the two are no longer the same.
+			const [there, then] = [is.filter((line) => !was.includes(line)), was.filter((line) => !is.includes(line))];
+			const from = Math.max(0, [...(there[0] ?? "")].findIndex((letter, i) => letter !== then[0]?.[i]) - 40);
+			const other = [...there.slice(0, 3), "instead of", ...then.slice(0, 3)].map((line) => (line.length > 300 ? line.slice(from, from + 300) : line));
 			beginning = now;
 			return `NOT THE SAME: ${other.join(" | ")}`;
 		};
