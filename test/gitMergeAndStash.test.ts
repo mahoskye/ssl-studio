@@ -904,6 +904,56 @@ describe("one commit is brought over, and a release has its tag", () => {
 		});
 	});
 
+	test("[REQ-31] a commit that a remote has says where it is from once it is brought over, one after the other and after a conflict, and one that is only here does not", async () => {
+		await repository(async (at) => {
+			const words = ["DEMO-2 The gauge at the weir is read", "DEMO-3 The tide is in metres\n\n# Chart datum\nNot the mean level.\n\nReviewed-by: Kim <kim@example.test>", "DEMO-4 The well has a cap\n\n- iron\n- locked", "DEMO-5 Not shown to anybody yet"];
+			await at.git.createBranch("maint");
+			const shas = words.map((said, n) => {
+				at.put(n === 2 ? "src/Due.ssl" : `src/New${n}.ssl`, `:RETURN ${n + 20};\n`);
+				at.sh("add", "-A");
+				at.sh("commit", "-qm", said, "--author", "Ann <ann@example.com>", "--date", `2025-03-0${n + 1}T10:00:00Z`);
+				return at.sh("rev-parse", "HEAD").trim();
+			});
+			at.sh("remote", "add", "origin", at.root);
+			at.sh("update-ref", "refs/remotes/origin/maint", shas[2]!);
+			await at.git.checkout("main");
+			at.put("src/Due.ssl", ":RETURN 3;\n");
+			at.sh("commit", "-qam", "main goes on");
+			/** The last commit whole: who made it, on which day, and its words. */
+			const last = () => at.sh("log", "-1", "--format=%an %as%n%B").trimEnd();
+			const from = (n: number) => `(cherry picked from commit ${shas[n]})`;
+
+			expect((await at.git.cherryPick(shas[0]!)).ok).toBe(true);
+			expect(last()).toBe(`Ann 2025-03-01\n${words[0]}\n\n${from(0)}`);
+			// Behind a line of the same kind there is no blank one between them. A short number is written whole.
+			expect((await at.git.cherryPick(shas[1]!.slice(0, 9))).ok).toBe(true);
+			expect(last()).toBe(`Ann 2025-03-02\n${words[1]}\n${from(1)}`);
+
+			// It stands in the box while the conflict is settled, and is in the commit once.
+			expect((await at.git.cherryPick(shas[2]!)).conflict).toBe(true);
+			const said = (await at.git.status())!.merging!;
+			expect(said).toBe(`${words[2]}\n\n${from(2)}`);
+			at.put("src/Due.ssl", ":RETURN 22;\n");
+			at.sh("add", "-A");
+			await at.git.commit(said);
+			expect(last()).toBe(`Ann 2025-03-03\n${said}`);
+
+			expect((await at.git.cherryPick(shas[3]!)).ok).toBe(true);
+			expect(last()).toBe(`Ann 2025-03-04\n${words[3]}`);
+		});
+	});
+
+	test("[REQ-34] a commit is found by its number or the beginning of it on whichever branch it is, and nothing else is taken for one", async () => {
+		await repository(async (at) => {
+			await mended(at);
+			const far = at.sh("rev-parse", "maint").trim();
+			at.sh("branch", "beef12", "main");
+			expect((await at.git.commitAt(far))!.subject).toBe("DEMO-2 The due day is right");
+			expect((await at.git.commitAt(far.slice(0, 8).toUpperCase()))!.sha).toBe(far);
+			expect(await Promise.all([far.slice(0, 3), "beef12", "maint", "--all", "0".repeat(40), ""].map((id) => at.git.commitAt(id)))).toEqual([null, null, null, null, null, null]);
+		});
+	});
+
 	test("[REQ-32] a commit is taken back into the staged changes, beside what is changed elsewhere, and is committed or given up", async () => {
 		await repository(async (at) => {
 			at.put("src/Due.ssl", ":RETURN 1;\n");

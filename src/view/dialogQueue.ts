@@ -39,6 +39,13 @@ export type QuickPickItemData<T = string> = {
 	danger?: boolean;
 	divide?: boolean;
 	keywords?: string;
+	/**
+	 * A line that leads further than the list, to a box or a list of its own. It stands under what fits, whatever is typed,
+	 * and what is typed goes along: it is told when the line is chosen, "" where that looked for the line itself.
+	 */
+	further?: true | ((typed: string) => void);
+	/** Whether what is typed is meant for this line and not for the others that lead further: then it is the first of them. */
+	meant?: (typed: string) => boolean;
 };
 
 /** What is typed as a row of its own. With `first` it stands above the others and Enter takes it, and else below them. */
@@ -50,6 +57,8 @@ export type QuickPickQueueOptions<T = string> = {
 	items: QuickPickItemData<T>[];
 	empty?: string;
 	searchable?: boolean;
+	/** What stands in the box when it opens. */
+	value?: string;
 	/** More that fits what is typed, where `items` is not all there is. */
 	find?: (text: string) => Promise<QuickPickItemData<T>[]>;
 	/** What is typed as a row of its own, where it may be taken as it is. */
@@ -65,6 +74,7 @@ export type QuickPickRequest<T = any> = {
 	items: QuickPickItemData<T>[];
 	empty: string;
 	searchable: boolean;
+	value?: string;
 	find?: (text: string) => Promise<QuickPickItemData<T>[]>;
 	typed?: (text: string) => QuickPickTyped<T> | null;
 	note?: string;
@@ -104,6 +114,8 @@ export type FileBrowserQueueOptions = {
 	pinned?: FileBrowserPinnedItem[];
 	pinnedLabel?: string;
 	exclude?: Set<string> | Iterable<string>;
+	/** What it looks for when it opens. */
+	query?: string;
 };
 
 export type FileBrowserRequest = {
@@ -114,6 +126,7 @@ export type FileBrowserRequest = {
 	pinned: FileBrowserPinnedItem[];
 	pinnedLabel: string;
 	exclude: Set<string>;
+	query?: string;
 	resolve: (picked: { path: string; rel: string } | null) => void;
 };
 
@@ -264,6 +277,7 @@ export class DialogQueue {
 				items: options.items,
 				empty: options.empty ?? "No matching items.",
 				searchable: options.searchable ?? true,
+				...(options.value ? { value: options.value } : {}),
 				...(options.find ? { find: options.find } : {}),
 				...(options.typed ? { typed: options.typed } : {}),
 				...(options.note ? { note: options.note } : {}),
@@ -300,6 +314,7 @@ export class DialogQueue {
 				pinned: options.pinned ?? [],
 				pinnedLabel: options.pinnedLabel ?? "Suggested files",
 				exclude,
+				...(options.query ? { query: options.query } : {}),
 				resolve,
 			}),
 		);

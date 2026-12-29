@@ -397,6 +397,18 @@ describe("the last commit", () => {
 		expect(at(p.mine)("rev-parse", "HEAD")).toBe(last.sha);
 	}, 30_000);
 
+	test("[REQ-23][REQ-24] a commit is left alone where git cannot say whether a remote has it, as when it ran out of time", async () => {
+		const p = project();
+		p.add(p.mine, "C.ssl", "three\n");
+		const last = (await p.git.lastCommit())!;
+		const real = (p.git as any).run.bind(p.git);
+		for (const err of ["git took too long", ""]) {
+			(p.git as any).run = (args: string[], ...more: unknown[]) => (args.includes("--contains") ? { code: 1, out: new Uint8Array(), err } : real(args, ...more));
+			for (const step of [() => p.git.amend("Other words", last.sha), () => p.git.undoCommit(last.sha)]) await expect(step()).rejects.toThrow(err || "git could not say whether the last commit is on a remote");
+		}
+		expect(at(p.mine)("rev-parse", "HEAD")).toBe(last.sha);
+	}, 30_000);
+
 	test("[REQ-24] the oldest commit of a shallow clone is not taken for the first", async () => {
 		const p = project();
 		p.theirCommit("B.ssl", "two\n");

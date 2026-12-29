@@ -1,8 +1,11 @@
 import { isNamed } from "./callPath";
 import { room, SMALL_BUDGET, SMALL_CONTEXT_CHARS, type ContextBudget } from "./contextBudget";
 import { csvDelimiterForPath, parseCsv } from "./csv";
+import { ticketsNamed } from "./filesSince";
 import { frontMatter } from "./frontMatter";
+import type { GitStatus } from "./gitStatus";
 import { isFenceClose, matchFenceOpen, unclosedFenceIn } from "./markdownFences";
+import { ticketsOfBranch } from "./menuBar";
 import { byName } from "./nameOrder";
 import { dirName, resolvePath } from "./paths";
 import { summarizePlanForPrompt } from "./planSummary";
@@ -860,6 +863,16 @@ const relFromRoot = (filePath: string, root?: string | null) => {
 	return full.toLowerCase().startsWith(`${top.toLowerCase()}/`) ? full.slice(top.length + 1) : full;
 };
 
+/** The names of a file that a reference is compared with. The last file's are kept: one is compared with every reference of the project in a row. */
+function asCompared(filePath: string, root?: string | null, displayPath?: string | null) {
+	if (compared?.filePath === filePath && compared.root === root && compared.displayPath === displayPath) return compared;
+	const rel = relFromRoot(filePath, root).toLowerCase();
+	const disp = displayPath ? slashes(displayPath).trim().replace(/^\/+/, "").toLowerCase() : "";
+	const base = rel.slice(rel.lastIndexOf("/") + 1);
+	return (compared = { filePath, root, displayPath, full: slashes(filePath).toLowerCase(), rel, disp, base, stem: stripExt(base), relNoExt: stripExt(rel), dispNoExt: disp ? stripExt(disp) : "" });
+}
+let compared: ({ filePath: string; root?: string | null; displayPath?: string | null } & Record<"full" | "rel" | "disp" | "base" | "stem" | "relNoExt" | "dispNoExt", string>) | undefined;
+
 /**
  * True when a workspace code/SQL file (`filePath`) matches a reference (`ref`) written as:
  * - workspace-relative path (`src/DueDates/SetSampleDueDates.ssl`),
@@ -870,9 +883,7 @@ const relFromRoot = (filePath: string, root?: string | null) => {
 export function codeMatchesRef(filePath: string, ref: string, root?: string | null, displayPath?: string | null): boolean {
 	const clean = slashes(ref).trim().replace(/^\/+/, "").replace(/^\.\//, "").toLowerCase();
 	if (!clean) return false;
-	const full = slashes(filePath).toLowerCase();
-	const rel = relFromRoot(filePath, root).toLowerCase();
-	const disp = displayPath ? slashes(displayPath).trim().replace(/^\/+/, "").toLowerCase() : "";
+	const { full, rel, disp, base, stem, relNoExt, dispNoExt } = asCompared(filePath, root, displayPath);
 	if (
 		rel === clean ||
 		full === clean ||
@@ -882,11 +893,6 @@ export function codeMatchesRef(filePath: string, ref: string, root?: string | nu
 	) {
 		return true;
 	}
-
-	const base = rel.slice(rel.lastIndexOf("/") + 1);
-	const stem = stripExt(base);
-	const relNoExt = stripExt(rel);
-	const dispNoExt = disp ? stripExt(disp) : "";
 
 	// Extensionless slash path (e.g. `DueDates/WorkCalendar` -> `src/DueDates/WorkCalendar.ssl`,
 	// or multi-root `SharedLib/src/Helpers` -> `<secondary>/src/Helpers.ssl`).
@@ -1175,10 +1181,99 @@ const names = (text: string, key: string) => new RegExp(`(?<![A-Za-z0-9_-])${key
 export function ticketsNotOver(keys: readonly string[], docs: readonly DocFile[], files: readonly string[], lastSubjects: readonly string[] = []): string[] {
 	const changed = new Set(files.map((path) => slashes(path).toLowerCase()));
 	return keys.filter((key) => {
-		const own = docs.find((doc) => doc.exists && doc.group === "tickets" && doc.ticket?.toLowerCase() === key.toLowerCase());
-		if (!own || !["done", "off"].includes(toneOf(own.status))) return true;
-		return changed.has(slashes(own.path).toLowerCase()) || lastSubjects.some((subject) => names(subject, key));
+		if (!ticketClosed(docs, key)) return true;
+		return changed.has(slashes(documentOf(docs, key)!.path).toLowerCase()) || lastSubjects.some((subject) => names(subject, key));
 	});
+}
+
+const documentOf = (docs: readonly DocFile[], key: string) => docs.find((doc) => doc.exists && doc.group === "tickets" && same(doc.ticket, key));
+/** Whether a ticket's own document says that it is done or dropped. One without a document may be open. */
+export const ticketClosed = (docs: readonly DocFile[], key: string): boolean => ["done", "off"].includes(toneOf(documentOf(docs, key)?.status));
+
+/**
+ * What says that a ticket is the one at work: the files that changed, somebody who made it the active one, the branch's
+ * name, the scripts that changed, the open file, or that it is the only one in progress.
+ */
+export type TicketBy = "changes" | "chosen" | "branch" | "scripts" | "open" | "progress";
+export type TicketInWork = { key: string; by: TicketBy };
+export type WorkAtHand = {
+	docs: readonly DocFile[];
+	root?: string | null;
+	/** What git says of the project's repository. */
+	status?: Pick<GitStatus, "branch" | "files" | "last" | "merging"> | null;
+	/** The active ticket. */
+	chosen?: string;
+	/** The open file, and the ticket that it is for as it stands in the editor. Asked for only where nothing else tells. */
+	open?: () => string | null;
+	openSays?: () => string;
+};
+
+/** A document that says its ticket counts for as much as so many scripts, which are named by every ticket they were ever changed for. */
+const A_DOCUMENT = 3;
+/** A document that is for more tickets than these does not say which of them is meant. So many are offered, and the active one beside them. */
+const TELLS = 3;
+
+/**
+ * The tickets the work at hand can be for, the one that is meant first: what is offered for a commit, and what every
+ * place that names one ticket names (ADR 0126). It is the one that the changed files belong to where they tell, by a new
+ * line in the list of changes or by the documents among them; else the active one; else the one of the branch, of the
+ * changed scripts or of the open file; else the only one in progress. The active one stands beside another that the
+ * files tell of, and before it when they tell of both.
+ */
+export function ticketsInWork({ docs, root, status, chosen = "", open, openSays }: WorkAtHand): TicketInWork[] {
+	const found: TicketInWork[] = [];
+	const add = (by: TicketBy, keys: readonly string[]) => {
+		for (const key of keys) if (key && !found.some((one) => same(one.key, key))) found.push({ key, by });
+	};
+	// The files of a merge are the other branch's.
+	const files = status && status.merging === undefined ? status.files : [];
+	const paths = files.map((file) => file.path);
+	const stillMeant = (keys: readonly string[]) => ticketsNotOver(keys, docs, paths, status?.last);
+	const known = docs.flatMap((doc) => doc.ticket ?? []);
+	const spelled = (key: string) => documentOf(docs, key)?.ticket ?? key.toUpperCase();
+	const ofBranch = ticketsOfBranch(status?.branch, known).map(spelled);
+	const front = chosen || ofBranch[0] || ticketAtHand(docs);
+	const chosenFirst = (keys: readonly string[]) => [...keys].sort((a, b) => Number(same(b, chosen)) - Number(same(a, chosen)));
+
+	/** What the files tell of which something is staged, or is not; `sure` when it is not only the scripts that tell. */
+	const told = (side: "staged" | "unstaged"): { keys: string[]; sure: boolean } => {
+		const on = files.filter((file) => file[side]);
+		const written = [...new Set(on.flatMap((file) => file.begins?.[side] ?? []).flatMap((key) => (known.length ? ticketsOfBranch(key, known) : ticketsNamed(key))).map(spelled))];
+		if (written.length && written.length <= TELLS) return { keys: chosenFirst(written), sure: true };
+		const named = on.map((file) => ticketsForFile(docs, file.path, root));
+		// Asked once for each ticket, and not for each file that is for it.
+		const meant = new Set(stillMeant([...new Set(named.flat())]));
+		const each = on.map((file, at) => {
+			const keys = named[at]!.filter((key) => meant.has(key));
+			return { keys, says: keys.length > 0 && keys.length <= TELLS && saysItsTicket(docs, file) };
+		});
+		const all = ticketsToOffer(each.flatMap(({ keys, says }) => Array<string[]>(says ? A_DOCUMENT : 1).fill(keys)), front);
+		// An epic changes with the tickets in it, and it is they that are worked on.
+		const holds = (key: string) => Number(all.some((other) => same(documentOf(docs, other)?.parent, key)));
+		const keys = chosenFirst([...all].sort((a, b) => holds(a) - holds(b)));
+		return { keys, sure: each.some((one) => one.says && one.keys.includes(keys[0]!)) };
+	};
+	const staged = told("staged");
+	const said = staged.keys.length ? staged : told("unstaged");
+	if (said.sure) add("changes", said.keys);
+	add("chosen", [chosen]);
+	if (!chosen) add("branch", ofBranch);
+	if (!said.sure) add("scripts", said.keys);
+	if (!found.length) add("open", stillMeant(ticketsForFile(docs, open?.(), root)));
+	if (!found.length) add("open", stillMeant([openSays?.() ?? ""]));
+	if (!found.length) add("progress", stillMeant([ticketAtHand(docs)]));
+	return found.filter(({ by }, at) => at < TELLS || by === "chosen");
+}
+
+/**
+ * Whether a changed file is a ticket's own document, lies in its folder, or says which ticket it is for. A ticket that is
+ * only written down now is seldom the one at work: it is what was noticed on the way.
+ */
+function saysItsTicket(docs: readonly DocFile[], file: GitStatus["files"][number]): boolean {
+	const clean = slashes(file.path).toLowerCase();
+	const here = docs.find((doc) => doc.exists && slashes(doc.path).toLowerCase() === clean);
+	if (here?.group === "tickets" && here.ticket) return !(file.staged === "added" || file.unstaged === "untracked") || toneOf(here.status) === "active";
+	return Boolean(here?.tickets?.length) || docs.some((doc) => doc.exists && doc.group === "tickets" && doc.ticketFolder && clean.startsWith(`${slashes(doc.ticketFolder).toLowerCase().replace(/\/+$/, "")}/`));
 }
 
 /**

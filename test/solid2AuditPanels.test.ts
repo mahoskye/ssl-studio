@@ -5,6 +5,7 @@ import { createEffect, createMemo, createRoot, createSignal, flush, onCleanup, o
 import { frontMatter, frontMatterInnerSpan } from "../src/shared/frontMatter";
 import { getPath, HOUSE_STYLE, SERVER_DEFAULTS, setPath } from "../src/shared/styleProfile";
 import { createAsyncQuery } from "../src/view/asyncQuery";
+import { shownTicketScope } from "../src/view/panels/gitTree";
 
 // Minimal headless browser & Monaco shims so view modules load cleanly under Bun.
 const storage = new Map<string, string>();
@@ -249,7 +250,7 @@ describe("Solid 2.0.3 Audit — Agent.tsx workspace reset & snapshot(agent).chat
 		const src = readSrc("../src/view/agent/Agent.tsx");
 		expect(src).toContain("function ensureAgentWorkspace(): boolean");
 		expect(src).toContain("const ctx = snapshot(agentCtx);");
-		expect(src).toContain("const picked = ctx.pickedTicket;");
+		expect(src).toContain("const picked = pickedOf(ctx, untrack(docs));");
 		expect(src).toContain("includeSchema: ctx.withSchema,");
 		expect(src).toContain("includeRegistries: ctx.withRegistries,");
 		expect(src).toContain("includeState: ctx.withState,");
@@ -1152,20 +1153,17 @@ describe("Solid 2.0.3 Audit Pass 2 — Settings.tsx failed-save DraftInput rever
 
 	test("Git.tsx guards ticket scope buttons .on class with ticket key presence so disabled buttons are never active", () => {
 		const src = readSrc("../src/view/panels/Git.tsx");
-		expect(src).toContain('class={{ on: Boolean(activeTicketKey()) && (commitScope() === "active" || !fileTicketKey()) }}');
-		expect(src).toContain('class={{ on: Boolean(fileTicketKey()) && (commitScope() === "file" || !activeTicketKey()) }}');
+		for (const scope of ["active", "chosen", "file"]) expect(src).toContain(`class={{ on: ticketScope() === "${scope}" }}`);
 
-		const states = (active: string, file: string, scope: "active" | "file") => ({
-			activeOn: Boolean(active) && (scope === "active" || !file),
-			fileOn: Boolean(file) && (scope === "file" || !active),
-		});
-
-		expect(states("", "LIMS-9", "active")).toEqual({ activeOn: false, fileOn: true });
-		expect(states("", "LIMS-9", "file")).toEqual({ activeOn: false, fileOn: true });
-		expect(states("LIMS-1", "", "file")).toEqual({ activeOn: true, fileOn: false });
-		expect(states("LIMS-1", "", "active")).toEqual({ activeOn: true, fileOn: false });
-		expect(states("LIMS-1", "LIMS-9", "active")).toEqual({ activeOn: true, fileOn: false });
-		expect(states("LIMS-1", "LIMS-9", "file")).toEqual({ activeOn: false, fileOn: true });
-		expect(states("", "", "active")).toEqual({ activeOn: false, fileOn: false });
+		expect(shownTicketScope("active", "", "", "WL-9")).toBe("file");
+		expect(shownTicketScope("file", "", "", "WL-9")).toBe("file");
+		expect(shownTicketScope("file", "WL-1", "", "")).toBe("active");
+		expect(shownTicketScope("active", "WL-1", "", "")).toBe("active");
+		expect(shownTicketScope("active", "WL-1", "WL-2", "WL-9")).toBe("active");
+		expect(shownTicketScope("file", "WL-1", "WL-2", "WL-9")).toBe("file");
+		expect(shownTicketScope("chosen", "WL-1", "WL-2", "WL-9")).toBe("chosen");
+		// The active ticket is the one at work again.
+		expect(shownTicketScope("chosen", "WL-1", "", "WL-9")).toBe("active");
+		expect(shownTicketScope("active", "", "", "")).toBeNull();
 	});
 });

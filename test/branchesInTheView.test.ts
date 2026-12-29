@@ -7,9 +7,9 @@ import { DEFAULT_SETTINGS, type GitBranchesResult } from "../src/shared/protocol
 import { connectTestRpc, dialogs, disconnectTestRpc, documents, files, first, openFile, resetAll, setState, state, textOf, until } from "./viewWithFakeServer";
 import { allAnswered } from "./late";
 
-const { gitCheckoutAtForRepo, gitCreateBranchForRepo, gitMergeBranchForRepo, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
+const { gitCheckoutAtForRepo, gitCreateBranchForRepo, gitCreateBranchFromForRepo, gitFilesSinceCommand, gitMergeBranchForRepo, gitStashFiles, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
 const { gitRepos, openConflict, refreshGit, showSide } = await import("../src/view/git");
-const { wrapsLines } = await import("../src/view/project");
+const { docs, useProject, wrapsLines } = await import("../src/view/project");
 const { closeReview, currentReviewSync, openReview } = await import("../src/view/editor/Review");
 const { explorerMove, explorerPrompts } = await import("../src/view/panels/Explorer");
 const { changes, runEditorTool, setChanges, takenBackIn, undoChanges } = await import("../src/view/agent/editorTools");
@@ -122,6 +122,114 @@ describe("branches", () => {
 		asked.length = 0;
 		await gitCreateBranchForRepo("/ws", { ref: "b".repeat(40), name: "bbbbbbb" });
 		expect([asked, called("gitCreateBranch").map(([name, , ref]) => [name, ref])]).toEqual([[], [["kept", undefined]]]);
+	});
+
+	test("[REQ-34], [REQ-08] what no branch is called goes along to the name of a new one, and a commit's number to the list of commits, where one of another branch is found too", async () => {
+		const [last, before, far] = [["Now", "a"], ["Before", "3"], ["WL-9 The tide in metres", "7c05"]].map(([subject, sha]) => ({ subject, sha: sha!.padEnd(40, "0"), shortSha: sha!.padEnd(7, "0"), time: 1 }));
+		const was = first.answers;
+		first.answers = (method, args) => {
+			if (method === "gitRecentLog") return [last, before];
+			if (method === "gitTags") return [{ name: "R2026.11", sha: "7c05000", time: 1 }];
+			if (method === "gitFilesSince") return calls.push({ method, args }), { files: [], commits: 0 };
+			if (method === "gitCommitAt") return calls.push({ method, args }), far!.sha.startsWith(String(args[0])) ? far : null;
+			if (method === "gitCheckoutAt" || method === "gitCreateBranch") return calls.push({ method, args }), { ok: true, message: "Done." };
+			return was(method, args);
+		};
+		const lists: any[] = [];
+		const typing = (words: string, label: string) => (dialogs.quickPick = (options: any) => {
+			lists.push(options);
+			const line = options.items.find((item: any) => item.label === label);
+			if (!line) return null;
+			line.further(words);
+			return line.value;
+		});
+		const asked: (string | undefined)[] = [];
+		dialogs.ask = (_, value) => (asked.push(value), value ?? null);
+		typing("tide gauges 2", "Create new branch…");
+		await gitSwitchBranchForRepo("/ws");
+		expect([asked, called("gitCreateBranch")]).toEqual([["tide-gauges-2"], [["tide-gauges-2", "/ws", undefined]]]);
+
+		typing("7c05000", "Switch to a tag or commit…");
+		await gitSwitchBranchForRepo("/ws");
+		const places = lists.at(-1);
+		expect([places.title.replace(/^ws — /, ""), places.value, places.items.map((item: any) => item.label)]).toEqual(["Switch to a tag or commit", "7c05000", ["R2026.11", "feature/a", "Before"]]);
+		const [found] = await places.find("7c05000");
+		expect([found.label, found.value, found.keywords]).toEqual(["WL-9 The tide in metres", { ref: far!.sha, name: "7c05000" }, far!.sha]);
+		// Words are no number, and one that there is not is not in the list.
+		expect([await places.find("tides"), await places.find("beef123"), called("gitCommitAt").map(([id]) => id)]).toEqual([[], [], ["7c05000", "beef123"]]);
+		const meant = lists.at(-2).items.find((item: any) => item.label === "Switch to a tag or commit…").meant;
+		expect(["7c05000", "7C05000AB", "7c05", "tides", "2026-04"].map(meant)).toEqual([true, true, false, false, false]);
+		// A tag is meant by its name, and by the beginning of it. The next release has none yet, and gets a branch.
+		expect(["R2026.11", "r2026.1", "R2026.12", "2026.11"].map(meant)).toEqual([true, true, false, false]);
+
+		// Wherever a place in the history is asked for, such a commit is found, and is the one that is taken.
+		calls.length = 0;
+		dialogs.quickPick = async (options: any) => (await options.find(far!.sha.slice(0, 9)))[0].value;
+		dialogs.ask = () => "tides";
+		await gitFilesSinceCommand("/ws");
+		await gitCreateBranchFromForRepo("/ws");
+		expect([called("gitFilesSince").map(([ref]) => ref), called("gitCreateBranch")]).toEqual([[far!.sha], [["tides", "/ws", far!.sha]]]);
+	});
+
+	test("[REQ-09], [REQ-13] the message of a stash begins with the ticket that is offered for a commit of the same changes", async () => {
+		const was = first.answers;
+		const list = (key: string, of = "/ws") => ({ path: `${of}/CHANGES.md`, staged: null, unstaged: "modified", begins: { staged: [], unstaged: [key] } });
+		const script = (path: string, unstaged = "modified") => ({ path, staged: null, unstaged });
+		const status = (...files: object[]) => ({ branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files });
+		const own = status(list("GN-4"), script("/ws/src/Tide.ssl"));
+		first.answers = (method, args) => {
+			if (method === "gitStatus") return own;
+			if (method === "gitRepos") return [{ root: "/ws", name: "ws", folderRoots: ["/ws"], status: own }, { root: "/tides", name: "tides", folderRoots: ["/tides"], status: status(script("/tides/Ebb.ssl"), script("/tides/Flood.ssl", "untracked")) }];
+			return method === "gitStash" ? { ok: true, message: "", entries: [] } : was(method, args);
+		};
+		const asked: (string | undefined)[] = [];
+		dialogs.ask = (_, value) => (asked.push(value), null);
+		dialogs.quickPick = () => "push";
+		/** What the box begins with, for what is asked. */
+		const begins = async (stash: () => Promise<void>) => {
+			await stash();
+			return asked.splice(0);
+		};
+		setState((s) => { s.settings.activeTicket = "GN-2"; });
+		await refreshGit();
+		flush();
+		expect(await begins(() => gitStashFiles(["/ws/CHANGES.md"], "/ws"))).toEqual(["GN-4: "]);
+		expect(await begins(() => gitStashForRepo("/ws"))).toEqual(["GN-4: WIP"]);
+		// What is put aside is often just what does not belong to the commit: the files that stay say nothing of it.
+		expect(await begins(() => gitStashFiles(["/ws/src/Tide.ssl"], "/ws"))).toEqual(["GN-2: "]);
+
+		// The tickets are the project's: in another repository none is offered for a commit either.
+		setState((s) => { s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }, { path: "/tides", name: "tides" }] } as any; });
+		await refreshGit();
+		flush();
+		expect(await begins(() => gitStashFiles(["/tides/Ebb.ssl"], "/tides"))).toEqual([""]);
+		expect(await begins(() => gitStashForRepo("/tides"))).toEqual([""]);
+		expect(await begins(() => gitStashForRepo("/ws"))).toEqual(["GN-4: WIP"]);
+	});
+
+	test("[REQ-09], [REQ-13] new files that stay where they are do not name the stash of the others", async () => {
+		const was = first.answers;
+		const files = [{ path: "/ws/docs/tickets/GN-4/levels.csv", staged: null, unstaged: "untracked" }, { path: "/ws/src/Tide.ssl", staged: null, unstaged: "modified" }];
+		first.answers = (method, args) => {
+			if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files };
+			if (method === "docs") return [{ path: "/ws/docs/tickets/GN-4/GN-4.md", name: "GN-4.md", group: "tickets", exists: true, ticket: "GN-4", ticketFolder: "/ws/docs/tickets/GN-4" }];
+			return method === "gitStash" ? { ok: true, message: "", entries: [] } : was(method, args);
+		};
+		const stop = createRoot((end) => (useProject(), end));
+		try {
+			setState((s) => { s.settings.activeTicket = "GN-2"; });
+			await refreshGit();
+			await until(() => docs().length === 1);
+			const asked: (string | undefined)[] = [];
+			dialogs.ask = (_, value) => (asked.push(value), null);
+			for (const kind of ["push", "push-all"]) {
+				dialogs.quickPick = () => kind;
+				await gitStashForRepo("/ws");
+			}
+			expect(asked).toEqual(["GN-2: WIP", "GN-4: WIP"]);
+		} finally {
+			stop();
+		}
 	});
 
 	test("[REQ-09] the latest stash is popped with one command, and only a repository that has one is meant", async () => {

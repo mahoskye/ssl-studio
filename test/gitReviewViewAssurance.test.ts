@@ -4312,9 +4312,9 @@ describe("tags, single commits and the graph", () => {
 		let staged = true;
 		await withMockBackendWs(
 			async (method, args) => {
-				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [{ path: "/tags/docs/tickets/DEMO-1/notes.txt", staged: staged ? "modified" : null, unstaged: staged ? null : "modified" }] };
+				if (method === "gitStatus") return { branch: "main", detached: false, initial: false, ahead: 0, behind: 0, files: [{ path: "/tags/scripts/Gauge.ssl", staged: staged ? "modified" : null, unstaged: staged ? null : "modified" }] };
 				if (method === "gitRecentLog") return asked.push(args[0] as number), Array.from({ length: Math.min(args[0] as number, 40) }, (_, n) => commit(n));
-				if (method === "docs") return [{ path: "/tags/docs/tickets/DEMO-1.md", name: "docs/tickets/DEMO-1.md", group: "tickets", exists: true, title: "One", ticket: "DEMO-1", ticketFolder: "/tags/docs/tickets/DEMO-1" }];
+				if (method === "docs") return [{ path: "/tags/docs/tickets/DEMO-1.md", name: "docs/tickets/DEMO-1.md", group: "tickets", exists: true, title: "One", ticket: "DEMO-1", codeRefs: ["scripts/Gauge.ssl"] }];
 				if (method === "gitTicketLog" || method === "files" || method === "unsavedKept") return [];
 				if (method === "docAudit") return { issues: [], unusedAttachments: [] };
 				if (method === "settings") return { settings: structuredClone(DEFAULT_SETTINGS), effective: structuredClone(DEFAULT_SETTINGS) };

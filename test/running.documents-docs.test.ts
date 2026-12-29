@@ -1,7 +1,7 @@
 // The list of a project's documents: what it says of each, what is made and changed from it. In the running app.
 import { expect, test } from "bun:test";
 import { readdirSync, writeFileSync } from "node:fs";
-import { inApp, RIGHT, type RunningApp } from "./runningApp";
+import { inApp, RIGHT, type RunningApp, SHIFT } from "./runningApp";
 import { WELLS } from "./runningProject";
 
 const lf = (...lines: string[]) => lines.map((line) => `${line}\n`).join("");
@@ -95,6 +95,20 @@ test("the tags of the documents are listed without what only looks like one, and
 	await app.seesNo("WL-9 Rain", PANEL);
 	const rows = (await app.look(PANEL)).match(/option "(?!#)[^"]*"/g);
 	expect(rows).toEqual(['option "Code"', 'option "Ice"']);
+}));
+
+test("a tag that no document has yet is typed once for the documents that are picked: the box for a new one begins with it", inApp({ files: { ...PROJECT, "docs/code.md": lf("# Code", "", "A #frost mark.") } }, async (app) => {
+	await docs(app);
+	await app.click("WL-8 The quarry well", SHIFT);
+	await app.click("WL-9 Rain beside", SHIFT);
+	await app.click("Add tag…");
+	await app.sees('option "#frost', "[role=dialog]");
+	await app.type("by-hand");
+	await app.keys("enter");
+	await app.until("the box begins with it", async () => (await app.look("[role=dialog]")).includes('= "by-hand"'));
+	await app.keys("enter");
+	await app.click("Add #by-hand to 2 documents");
+	for (const key of ["WL-8", "WL-9"]) await app.until(`${key} has it`, () => /^tags: \[by-hand\]$/m.test(app.disk(`docs/tickets/${key}.md`)));
 }));
 
 test("a document that is made from a template of the project asks for what the template asks for, in a box with no more in it than the template suggests", inApp({ files: { ...PROJECT, "docs/templates/Visit.md": '# <% tp.system.prompt("Which well", null, true) %>\n\nRead by <% tp.system.prompt("By whom", "hand") %>.\n' }, settings: { templatesFolder: "docs/templates" } }, async (app) => {

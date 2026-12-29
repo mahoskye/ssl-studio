@@ -1797,6 +1797,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.recentLog(limit, toChoose);
 		},
+		gitCommitAt: async (id, repoRoot) => {
+			if (disposed || !workspace || workspace.closed) return null;
+			const { git } = await resolveRepoTarget(repoRoot);
+			return git.commitAt(id);
+		},
 		gitInit: async (repoRoot) => {
 			if (disposed || !workspace || workspace.closed) return { ok: false, message: "No workspace open." };
 			const { ws, folder, git } = await resolveRepoTarget(repoRoot);

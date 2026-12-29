@@ -11,11 +11,11 @@ import { createAsyncQuery } from "../asyncQuery";
 import { branchBeside, canFetch, lastCommitProblem, remoteDue } from "../../shared/gitRemote";
 import { amendProblem, branchLabel, changeLetter, changeWord, chosenSaid, commitAsks, commitProblem, GIT_ACTIONS, NOTHING_STAGED, namesSaid, rowMenuEntries, SETTLED, SETTLED_NOT_STAGED, stagedOf, standsOn, stashName, stepMessage, unstagedOf, type GitFile, type GitStatus } from "../../shared/gitStatus";
 import { formatTicketChangelog } from "../../shared/markdownDiff";
-import { detectBranchTicketMismatch, ticketsOfBranch } from "../../shared/menuBar";
+import { detectBranchTicketMismatch } from "../../shared/menuBar";
 import type { RowMenuEntry } from "../../shared/contextMenu";
 import { baseName, relativeTo } from "../../shared/paths";
 import type { DocFile, GitGraphCommit, GitOwnChanges, GitStashResult, TicketGitCommit, WorkspaceGitRepo } from "../../shared/protocol";
-import { codeMatchesRef, docsToLookAt, ticketsForFile, ticketsNotOver, ticketsToOffer, ticketWork } from "../../shared/workContext";
+import { codeMatchesRef, docsToLookAt, ticketsForFile, ticketWork } from "../../shared/workContext";
 import { backend } from "../backend";
 import { docAuditData } from "../docAudit";
 import { languageFor } from "../editor/languages";
@@ -27,7 +27,8 @@ import { CommitLanes, LanesBelow, lanesWidth } from "./CommitLanes";
 import { commitLanes } from "../../shared/commitLanes";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { docs } from "../project";
-import { appendNoteToTicket, staleCatalogSummary, ticketAtHand, updateCatalogs, updateManifest } from "../projectDocs";
+import { appendNoteToTicket, staleCatalogSummary, ticketOfOpen, updateCatalogs, updateManifest } from "../projectDocs";
+import { activeBeside, ticketsAtWork, whyThisTicket } from "../ticketInWork";
 import { activePath, canonical, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, mention, mentionDone, notify, onWorkspaceFullReset, openFile, state, workspaceFolders, workspaceKey } from "../state";
 import {
 	buildGitFileTree,
@@ -49,7 +50,9 @@ import {
 	relPathInRepo,
 	resolveCommitFileTarget,
 	resolveTicketCommitKey,
+	shownTicketScope,
 	type GitTreeNode,
+	type TicketScope,
 } from "./gitTree";
 import { choose } from "../dialogs";
 import { chooseFromMenu } from "./RowMenu";
@@ -396,8 +399,8 @@ type MountedGitPanelForTest = {
 	setDriftOpen: (v: boolean) => void;
 	commitsOpen: () => boolean;
 	setCommitsOpen: (v: boolean) => void;
-	commitScope: () => "active" | "file";
-	setCommitScope: (v: "active" | "file") => void;
+	commitScope: () => TicketScope;
+	setCommitScope: (v: TicketScope) => void;
 	initRepoFor: (targetRoot?: string, isRo?: boolean) => Promise<void>;
 	make: () => Promise<void>;
 	stageAll: () => Promise<boolean>;
@@ -559,7 +562,7 @@ export function GitPanel() {
 	const stagedTotal = () => staged().length + above();
 	const [driftOpen, setDriftOpen] = createSignal(false);
 	const [commitsOpen, setCommitsOpen] = createSignal(false);
-	const [commitScope, setCommitScope] = createSignal<"active" | "file">("active");
+	const [commitScope, setCommitScope] = createSignal<TicketScope>("active");
 	const [collapsed, setCollapsed] = createSignal<Set<string>>(new Set());
 	/** The commit all files of which are listed, not only the first ones. */
 	const [allFilesOf, setAllFilesOf] = createSignal<string | null>(null);
@@ -595,12 +598,14 @@ export function GitPanel() {
 	});
 	onCleanup(stopPanelReset);
 	const activeTicketKey = () => state.settings.activeTicket?.trim() || "";
-	const fileTicketKey = createMemo(() => {
-		const fromFile = ticketsForFile(docs(), activePath(), state.workspace?.root)[0];
-		return fromFile || ticketAtHand() || "";
-	});
+	const fileTicketKey = createMemo(() => ticketsForFile(docs(), activePath(), state.workspace?.root)[0] || ticketOfOpen());
+	/** The ticket at work, the same that is offered for a commit and goes along with a question to the agent. */
+	const atWork = createMemo(() => ticketsAtWork(primaryStatus())[0]);
+	/** The active ticket, where another one is at work. */
+	const activeToo = () => (atWork() ? activeBeside(atWork()!) : "");
+	const ticketScope = createMemo(() => shownTicketScope(commitScope(), atWork()?.key ?? "", activeToo(), fileTicketKey()));
 	const displayedCommitTicket = createMemo(() =>
-		resolveTicketCommitKey(commitScope(), activeTicketKey(), fileTicketKey()),
+		ticketScope() === "chosen" ? activeToo() : resolveTicketCommitKey(ticketScope() === "file" ? "file" : "active", atWork()?.key ?? "", fileTicketKey()),
 	);
 	const branchMismatch = createMemo(() => detectBranchTicketMismatch(primaryStatus()?.branch, activeTicketKey(), docs().flatMap((d) => d.ticket ?? [])));
 	const runGitCmd = async (id: string) => {
@@ -1037,31 +1042,9 @@ export function GitPanel() {
 		const target = repo ?? currentRepo();
 		return folderTrailInRepo(path, target?.root || state.workspace?.root, target?.repoTop, target?.folderRoots);
 	};
-	/** Candidate ticket prefixes: the active ticket, then what the staged files say, then changed files, then the active file. */
-	const suggestedTicketsFor = (stFiles: readonly GitFile[], chFiles: readonly GitFile[], repo: { root?: string; branch?: string }) => {
-		const allDocs = docs();
-		const root = state.workspace?.root;
-		const keys: string[] = [];
-		const add = (k: string) => {
-			if (k && !keys.some((x) => x.toLowerCase() === k.toLowerCase())) keys.push(k);
-		};
-		const paths = [...stFiles, ...chFiles].map((f) => f.path);
-		const last = ((askedCommits()?.root === repo.root && recentCommits()) || []).slice(0, 3).map((c) => c.subject);
-		const stillMeant = (of: readonly string[]) => ticketsNotOver(of, allDocs, paths, last);
-		const addOf = (files: readonly GitFile[]) => ticketsToOffer(files.map((f) => stillMeant(ticketsForFile(allDocs, f.path, root))), ticketAtHand()).forEach(add);
-		// The ticket at work first: it is the one that is meant most often.
-		if (state.settings.activeTicket?.trim()) add(state.settings.activeTicket.trim());
-		else ticketsOfBranch(repo.branch, allDocs.flatMap((d) => d.ticket ?? [])).forEach((k) => add(k.toUpperCase()));
-		const atWork = keys.length;
-		addOf(stFiles);
-		if (keys.length === atWork) addOf(chFiles);
-		if (!keys.length) {
-			for (const k of stillMeant(ticketsForFile(allDocs, activePath(), root))) add(k);
-			if (!keys.length) stillMeant([ticketAtHand()]).forEach(add);
-		}
-		return keys.slice(0, 3);
-	};
-	const suggestedTickets = createMemo(() => suggestedTicketsFor(staged(), changes(), { root: currentRepoRoot(), branch: currentStatus()?.branch }));
+	/** The tickets offered for a commit in this repository, the one that is meant first. */
+	const suggestedTicketsFor = (status: GitStatus | null | undefined) => ticketsAtWork(status).map(({ key }) => key);
+	const suggestedTickets = createMemo(() => suggestedTicketsFor(currentStatus()));
 	const textMentionsKey = (text: string, key: string) => {
 		const esc = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 		return new RegExp(`(?<![A-Za-z0-9_-])${esc}(?![A-Za-z0-9_-])`, "i").test(text);
@@ -1321,8 +1304,7 @@ export function GitPanel() {
 	const draftMessageForRepo = (repo: WorkspaceGitRepo) => {
 		const st = repo.status ? stagedOf(repo.status) : [];
 		if (!st.length) return notify("Stage files first to draft a commit message.");
-		const ch = repo.status ? unstagedOf(repo.status) : [];
-		const suggested = isPrimaryRepo(repo) ? suggestedTicketsFor(st, ch, { root: repo.root, branch: repo.status?.branch }) : [];
+		const suggested = isPrimaryRepo(repo) ? suggestedTicketsFor(repo.status) : [];
 		const primaryKey = suggested[0] || (isPrimaryRepo(repo) ? activeTicketKey() : "") || "";
 		const ticketDoc = primaryKey
 			? docs().find((d) => d.exists && d.group === "tickets" && d.ticket?.toLowerCase() === primaryKey.toLowerCase())
@@ -1860,34 +1842,39 @@ export function GitPanel() {
 			</Show>
 		);
 	};
-	const SectionHeader = (props: {
+	/** A group of files with its head, which stays over them while the list is scrolled: in an element of its own it goes with the last of them. */
+	const Section = (props: {
 		foldKey: string;
 		title: string;
 		count: number;
 		tone?: "merge";
 		actions?: any;
+		children: any;
 	}) => {
 		const open = () => !isCollapsed(props.foldKey);
 		return (
-			<div class={["git-sec-head", { merge: props.tone === "merge" }]}>
-				<button
-					type="button"
-					class="git-sec-toggle"
-					aria-expanded={open() ? "true" : "false"}
-					onClick={() => toggleCollapsed(props.foldKey)}
-				>
-					<Icon name={open() ? "chevron-down" : "chevron-right"} class="twisty" />
-					<Show when={props.tone === "merge"}>
-						<Icon name="git-merge" class="git-merge-icon" />
+			<div class="git-sec">
+				<div class={["git-sec-head", { merge: props.tone === "merge" }]}>
+					<button
+						type="button"
+						class="git-sec-toggle"
+						aria-expanded={open() ? "true" : "false"}
+						onClick={() => toggleCollapsed(props.foldKey)}
+					>
+						<Icon name={open() ? "chevron-down" : "chevron-right"} class="twisty" />
+						<Show when={props.tone === "merge"}>
+							<Icon name="git-merge" class="git-merge-icon" />
+						</Show>
+						<span class="git-sec-title">{props.title}</span>
+					</button>
+					<Show when={props.actions}>
+						<span class="git-sec-acts" onClick={(e) => e.stopPropagation()}>
+							{props.actions}
+						</span>
 					</Show>
-					<span class="git-sec-title">{props.title}</span>
-				</button>
-				<Show when={props.actions}>
-					<span class="git-sec-acts" onClick={(e) => e.stopPropagation()}>
-						{props.actions}
-					</span>
-				</Show>
-				<span class={["git-count-pill", { merge: props.tone === "merge" }]}>{props.count}</span>
+					<span class={["git-count-pill", { merge: props.tone === "merge" }]}>{props.count}</span>
+				</div>
+				<Show when={open()}>{props.children}</Show>
 			</div>
 		);
 	};
@@ -2165,7 +2152,7 @@ export function GitPanel() {
 					? "The commit is being made"
 					: boxProblem(st(), props.repo.root);
 		const rTickets = createMemo(() =>
-			isPrim() ? suggestedTicketsFor(rStaged(), rChanges(), { root: props.repo.root, branch: st()?.branch }).filter((k) => !textMentionsKey(msg(), k)) : [],
+			isPrim() ? suggestedTicketsFor(st()).filter((k) => !textMentionsKey(msg(), k)) : [],
 		);
 		const rStagedTree = createMemo<GitTreeNode[]>(() =>
 			treeView()
@@ -2370,8 +2357,7 @@ export function GitPanel() {
 								<Show when={st()?.files.length || st()?.stashes}>
 									<Rows label={`${st()?.files.length ? "Changed files" : "Stashes"} in ${props.repo.name}`} multi api={(rows) => void lists.set(props.repo.root, rows)} role={treeView() ? "tree" : "group"} class="tree git-changes-tree">
 										<Show when={rConflicts().length > 0}>
-											<SectionHeader foldKey={`${foldKey()}:merge`} title="Merge Changes" count={rConflicts().length} tone="merge" />
-											<Show when={!isCollapsed(`${foldKey()}:merge`)}>
+											<Section foldKey={`${foldKey()}:merge`} title="Merge Changes" count={rConflicts().length} tone="merge">
 												<Show
 													when={treeView()}
 													fallback={<FileRows files={rConflicts()} staged={false} />}
@@ -2381,10 +2367,10 @@ export function GitPanel() {
 													</For>
 												</Show>
 												<More count={rConflicts().length - ROWS_SHOWN} />
-											</Show>
+											</Section>
 										</Show>
 										<Show when={rStaged().length > 0}>
-											<SectionHeader
+											<Section
 												foldKey={`${foldKey()}:staged`}
 												title="Staged Changes"
 												count={rStaged().length}
@@ -2398,8 +2384,7 @@ export function GitPanel() {
 														/>
 													</Show>
 												}
-											/>
-											<Show when={!isCollapsed(`${foldKey()}:staged`)}>
+											>
 												<Show
 													when={treeView()}
 													fallback={<FileRows files={rStaged()} staged={true} />}
@@ -2409,10 +2394,10 @@ export function GitPanel() {
 													</For>
 												</Show>
 												<More count={rStaged().length - ROWS_SHOWN} />
-											</Show>
+											</Section>
 										</Show>
 										<Show when={rOrdinary().length > 0}>
-											<SectionHeader
+											<Section
 												foldKey={`${foldKey()}:changes`}
 												title="Changes"
 												count={rOrdinary().length}
@@ -2436,8 +2421,7 @@ export function GitPanel() {
 														</>
 													</Show>
 												}
-											/>
-											<Show when={!isCollapsed(`${foldKey()}:changes`)}>
+											>
 												<Show
 													when={treeView()}
 													fallback={<FileRows files={rOrdinary()} staged={false} />}
@@ -2447,7 +2431,7 @@ export function GitPanel() {
 													</For>
 												</Show>
 												<More count={rOrdinary().length - ROWS_SHOWN} />
-											</Show>
+											</Section>
 										</Show>
 										<Show when={st()?.stashes}>{(count) => <StashRows root={props.repo.root} count={count()} readOnly={isRo()} />}</Show>
 									</Rows>
@@ -2706,8 +2690,7 @@ export function GitPanel() {
 					<Show when={currentStatus()?.files.length || currentStatus()?.stashes}>
 						<Rows label={currentStatus()?.files.length ? "Changed files" : "Stashes"} multi api={(rows) => void lists.set("", rows)} role={treeView() ? "tree" : "group"} class="tree git-changes-tree">
 							<Show when={conflicts().length > 0}>
-								<SectionHeader foldKey="sec:merge" title="Merge Changes" count={conflicts().length} tone="merge" />
-								<Show when={!isCollapsed("sec:merge")}>
+								<Section foldKey="sec:merge" title="Merge Changes" count={conflicts().length} tone="merge">
 									<Show
 										when={treeView()}
 										fallback={<FileRows files={conflicts()} staged={false} />}
@@ -2717,10 +2700,10 @@ export function GitPanel() {
 										</For>
 									</Show>
 									<More count={conflicts().length - ROWS_SHOWN} />
-								</Show>
+								</Section>
 							</Show>
 							<Show when={staged().length > 0}>
-								<SectionHeader
+								<Section
 									foldKey="sec:staged"
 									title="Staged Changes"
 									count={staged().length}
@@ -2729,8 +2712,7 @@ export function GitPanel() {
 											<IconButton label="Unstage all" title="Unstage All Changes" icon="remove" onClick={() => void unstage(staged(), currentRepoRoot() || undefined)} />
 										</Show>
 									}
-								/>
-								<Show when={!isCollapsed("sec:staged")}>
+								>
 									<Show
 										when={treeView()}
 										fallback={<FileRows files={staged()} staged={true} />}
@@ -2740,10 +2722,10 @@ export function GitPanel() {
 										</For>
 									</Show>
 									<More count={staged().length - ROWS_SHOWN} />
-								</Show>
+								</Section>
 							</Show>
 							<Show when={ordinaryChanges().length > 0}>
-								<SectionHeader
+								<Section
 									foldKey="sec:changes"
 									title="Changes"
 									count={ordinaryChanges().length}
@@ -2762,8 +2744,7 @@ export function GitPanel() {
 											</>
 										</Show>
 									}
-								/>
-								<Show when={!isCollapsed("sec:changes")}>
+								>
 									<Show
 										when={treeView()}
 										fallback={<FileRows files={ordinaryChanges()} staged={false} />}
@@ -2773,7 +2754,7 @@ export function GitPanel() {
 										</For>
 									</Show>
 									<More count={ordinaryChanges().length - ROWS_SHOWN} />
-								</Show>
+								</Section>
 							</Show>
 							<Show when={currentStatus()?.stashes}>{(count) => <StashRows root={currentRepoRoot()} count={count()} readOnly={repoReadOnly()} />}</Show>
 						</Rows>
@@ -2916,6 +2897,7 @@ export function GitPanel() {
 									type="button"
 									class="git-accordion-toggle"
 									aria-expanded={commitsOpen() ? "true" : "false"}
+									title={ticketScope() === "active" ? whyThisTicket(atWork()!) : undefined}
 									onClick={() => setCommitsOpen((v) => !v)}
 								>
 									<Icon name={commitsOpen() ? "chevron-down" : "chevron-right"} class="twisty" />
@@ -2945,16 +2927,23 @@ export function GitPanel() {
 								<div class="git-ticket-scope" role="group" aria-label="Ticket commit filter source">
 									<button
 										type="button"
-										class={{ on: Boolean(activeTicketKey()) && (commitScope() === "active" || !fileTicketKey()) }}
-										disabled={!activeTicketKey()}
-										title={activeTicketKey() ? `Show commits mentioning active ticket ${activeTicketKey()}` : "No active ticket set"}
+										class={{ on: ticketScope() === "active" }}
+										disabled={!atWork()}
+										title={atWork() ? `Show commits mentioning ${atWork()!.key}. ${whyThisTicket(atWork()!)}` : "No ticket is at hand"}
 										onClick={() => setCommitScope("active")}
 									>
-										Active ticket{activeTicketKey() ? ` (${activeTicketKey()})` : ""}
+										At hand{atWork() ? ` (${atWork()!.key})` : ""}
 									</button>
+									<Show when={activeToo()}>
+										{(active) => (
+											<button type="button" class={{ on: ticketScope() === "chosen" }} title={`Show commits mentioning active ticket ${active()}`} onClick={() => setCommitScope("chosen")}>
+												Active ticket ({active()})
+											</button>
+										)}
+									</Show>
 									<button
 										type="button"
-										class={{ on: Boolean(fileTicketKey()) && (commitScope() === "file" || !activeTicketKey()) }}
+										class={{ on: ticketScope() === "file" }}
 										disabled={!fileTicketKey()}
 										title={fileTicketKey() ? `Show commits mentioning current file's ticket ${fileTicketKey()}` : "Current file is not linked to a ticket"}
 										onClick={() => setCommitScope("file")}
