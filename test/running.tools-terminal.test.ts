@@ -5,10 +5,10 @@ import { inApp, type RunningApp } from "./runningApp";
 import { DEPTHS, WELLS } from "./runningProject";
 
 const panel = "section[aria-label='Bottom panel']";
-/** Waits for the shell to be there to be typed to: it has the keyboard and has written its first line. */
+/** Waits for the shell to be there to be typed to: it has the keyboard and has written its first line, with the folder or, as a Mac's bash, its own name. */
 const ready = async (app: RunningApp) => {
 	await app.until("the terminal has the keyboard", async () => (await app.keyboard()) === "the terminal");
-	await app.sees(/wells[^\n]*[$>%#] *$/m, panel);
+	await app.sees(/(wells|bash-[\d.]+)[^\n]*[$>%#] *$/m, panel);
 };
 
 test("a command in the terminal is answered there and what it did shows in the app, and put away and opened again it is as it was", inApp({ files: WELLS, git: true }, async (app) => {
@@ -39,13 +39,14 @@ test("a command in the terminal is answered there and what it did shows in the a
 test("a second terminal is one of its own, killing it leaves the first, and a shell that has ended starts again at Enter", inApp({ files: WELLS, git: true }, async (app) => {
 	await app.keys("ctrl+`");
 	await ready(app);
-	await app.type("echo the first one\n");
+	// In quotes: PowerShell answers three words on three lines.
+	await app.type('echo "the first one"\n');
 	await app.sees(/\n[^\n]*\$ the first one\n/, panel);
 	await app.keys("ctrl+shift+`");
 	await app.sees(/listbox "Open terminals"/, panel);
 	await app.seesNo("the first one", panel);
 	await ready(app);
-	await app.type("echo the second one\n");
+	await app.type('echo "the second one"\n');
 	await app.sees(/\n[^\n]*\$ the second one\n/, panel);
 	await app.type("exit\n");
 	await app.sees(/Process exited with code 0 — press Enter to restart/, panel);

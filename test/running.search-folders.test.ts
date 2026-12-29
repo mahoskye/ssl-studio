@@ -28,7 +28,7 @@ test("a folder of the workspace that is marked read-only is changed neither in t
 	await app.keys("mod+x");
 	await app.sees("Cannot cut files from a read-only workspace folder. Use Copy instead.");
 	await app.keys("delete");
-	await app.sees("Cannot move files inside a read-only workspace folder to the trash.");
+	await app.sees(/Cannot move files inside a read-only workspace folder to the (trash|Trash|Recycle Bin)\./);
 	await app.click(await app.in(TREE, "Depths.ssl"));
 	await app.keys("mod+c");
 	await app.click(folder);

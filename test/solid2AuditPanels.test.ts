@@ -367,7 +367,7 @@ describe("Solid 2.0.3 Audit — StyleProfile.tsx & Settings.tsx", () => {
 		expect(src).toContain("const [draft, setDraft] = createSignal(untrack(displayedText));");
 		// The draft takes what the field can read: an unreadable number so far ("12e") reports "" and is not mirrored.
 		expect(src).toContain("if (!e.currentTarget.validity.badInput) setDraft(e.currentTarget.value);");
-		expect(src).toContain('innerHTML={preview()?.html ?? ""}');
+		expect(src).toContain('innerHTML={preview() ?? ""}');
 		expect(src).not.toContain("preview.latest");
 
 		// Verify rapid back-to-back updater chaining preserves both SSL setting paths in the same tick.

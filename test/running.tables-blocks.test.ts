@@ -8,8 +8,6 @@ const LEVELS = 'Gauge,Read on,Level,Flow\nG-1,2026-05-01,12,"3,5"\nG-2,2026-05-0
 const FILES = { "registry/levels.csv": LEVELS };
 
 const foot = async (app: RunningApp) => (await app.look(".table-footer")).split("\n").slice(3).join(", ");
-/** What is on the clipboard, with the line ends that Windows makes of all of them put back. */
-const copied = async (app: RunningApp) => (await app.clipboard()).replace(/\r\n/g, "\n");
 const begin = async (app: RunningApp) => {
 	await app.open("levels.csv");
 	await app.sees("G-5");
@@ -43,10 +41,10 @@ test("marked cells are copied as Excel takes them, and one value or a block fill
 	await app.click(cell(4, 4));
 	await app.click(cell(2, 3), SHIFT);
 	await app.keys("mod+c");
-	await app.until("the cells are copied", async () => (await copied(app)) === '1,234\t\n"dry\nsince ""May"""\t\n\t');
+	await app.until("the cells are copied", async () => (await app.clipboard()) === '1,234\t\n"dry\nsince ""May"""\t\n\t');
 	await app.click(cell(1, 1));
 	await app.keys("shift+down", "mod+c");
-	await app.until("two cells are copied", async () => (await copied(app)) === "G-1\nG-2");
+	await app.until("two cells are copied", async () => (await app.clipboard()) === "G-1\nG-2");
 	await app.click(cell(2, 2));
 	await app.keys("shift+down", "shift+down", "shift+down", "shift+right", "mod+v");
 	await app.sees("4 × 2 cells", ".table-footer");

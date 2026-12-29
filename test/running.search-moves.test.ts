@@ -71,7 +71,8 @@ test("the results of a search go along with the text that is typed above them, a
 	await app.click('[data-panel="search"] [data-row$="gauge.ssl:3"]');
 	await app.sees("Line 3, column 13.");
 	await app.keys("delete");
-	await app.keys("mod+1", "mod+home");
+	await app.keys("mod+1");
+	await app.toStart();
 	await app.type("\n");
 	await lists(app, " creek.ssl", "1 /* level;", " gauge.ssl", "7 /* The last level;", " wells.ssl", "1 /* High level;");
 	// A replace in that row is made on the line where it stands now, and in nothing else.
@@ -101,9 +102,11 @@ test("lines that are moved, commented out and in, or deleted and brought back st
 	const [rounds, well] = [[" rounds.md", " North", "5 The level at Wye.", " South", "9 A level a day."], [" well.ssl", "1 nLevel := 7;"]];
 	await lists(app, ...rounds, " gauge.ssl", "1 /* level one;", "2 nLevel := 2;", "3 /* level three;", "4 /* level four;", ...well);
 	await app.open("gauge.ssl");
-	await app.keys("mod+home", "alt+down");
+	await app.toStart();
+	await app.keys("alt+down");
 	await lists(app, ...rounds, " gauge.ssl", "1 nLevel := 2;", "2 /* level one;", "3 /* level three;", "4 /* level four;", ...well);
-	await app.keys("mod+home", "mod+/");
+	await app.toStart();
+	await app.keys("mod+/");
 	await app.sees("/* nLevel := 2;", ".monaco-editor");
 	await app.keys("mod+/", "end");
 	await app.type("\nnFlow := nLevel;");
@@ -111,13 +114,14 @@ test("lines that are moved, commented out and in, or deleted and brought back st
 	await lists(app, ...rounds, " gauge.ssl", "1 nLevel := 2;", "2 /* level one;", "3 /* level three;", "4 /* level four;", ...well);
 	// Of all the rows only that of the line that is typed in is drawn again.
 	await app.measure(`document.querySelectorAll('[data-panel="search"] .label').forEach((label) => label.childNodes.forEach((part) => (part.seen = true))), 0`);
-	await app.keys("mod+end", "left");
+	await app.toEnd();
+	await app.keys("left");
 	await app.type(" deep");
 	await lists(app, ...rounds, " gauge.ssl", "1 nLevel := 2;", "2 /* level one;", "3 /* level three;", "4 /* level four; deep", ...well);
 	expect(await app.measure<string[]>(`[...document.querySelectorAll('[data-panel="search"] .label')].filter((label) => ![...label.childNodes].every((part) => part.seen)).map((label) => label.textContent)`)).toEqual(["/* level four; deep"]);
 	// A match that is typed anew is listed as well, under its heading, and what was there keeps its own.
 	await app.open("rounds.md");
-	await app.keys("mod+end");
+	await app.toEnd();
 	await app.type("\n## West\n\nNo level.");
 	await lists(app, ...rounds, " West", "13 No level.", " gauge.ssl", "1 nLevel := 2;", "2 /* level one;", "3 /* level three;", "4 /* level four; deep", ...well);
 	await app.click("Replace across files");

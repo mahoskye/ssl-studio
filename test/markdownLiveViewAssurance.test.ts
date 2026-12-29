@@ -1373,7 +1373,8 @@ describe("Phase 1 defect ratchets (B1-B11) & confirmed Q3-Q6 contracts [REQ-01][
 				part.update({ view, startState, state: tr.state, transactions: [tr], docChanged: tr.docChanged, selectionSet: Boolean(tr.selection) });
 			};
 			startCompletion(view);
-			for (let i = 0; i < 1000 && completionStatus(view.state) !== "active"; i++) await new Promise((done) => setTimeout(done, 5));
+			// Until it is there, or it is known that nothing fits.
+			while (completionStatus(view.state) === "pending") await new Promise((done) => setTimeout(done, 5));
 			expect(completionStatus(view.state)).toBe("active");
 			// The list takes no key in the first moment after it came.
 			await new Promise((done) => setTimeout(done, 90));
@@ -6326,14 +6327,47 @@ describe("finding in the drawn table and callout themselves, from where the keyb
 
 	test("the Source view says whether its cursor is in sight, so that the other view shows it in a block higher than the page", async () => {
 		const { placeInSource } = await import("../src/view/editor/liveBridge");
-		const at = (lineNumber: number, ...visible: [number, number][]) => placeInSource({ getPosition: () => ({ lineNumber, column: 4 }), getVisibleRanges: () => visible.map(([startLineNumber, endLineNumber]) => ({ startLineNumber, endLineNumber })), getScrollTop: () => ((visible[0]?.[0] ?? 1) - 1) * 20 + 5, getTopForLineNumber: (line: number) => (line - 1) * 20, getBottomForLineNumber: (line: number) => line * 20 } as any, 9);
+		// The lines that are whole in sight, as the editor names them. Of the one above, 15 of its 20 pixels are in sight.
+		let above = 15;
+		const at = (lineNumber: number, ...visible: [number, number][]) => placeInSource({ getPosition: () => ({ lineNumber, column: 4 }), getVisibleRanges: () => visible.map(([startLineNumber, endLineNumber]) => ({ startLineNumber, endLineNumber })), getScrollTop: () => ((visible[0]?.[0] ?? 1) - 1) * 20 - above, getTopForLineNumber: (line: number) => (line - 1) * 20, getBottomForLineNumber: (line: number) => line * 20 } as any, 9);
 		expect([at(44, [26, 60]), at(44, [26, 43]), at(44, [3, 5], [40, 44]), at(44)]).toEqual([
-			// A quarter of the line at the top is above the edge.
-			{ line: 44, column: 4, topLine: 26, into: 0.25, seen: true },
-			{ line: 44, column: 4, topLine: 26, into: 0.25, seen: false },
-			{ line: 44, column: 4, topLine: 3, into: 0.25, seen: true },
+			{ line: 44, column: 4, topLine: 25, into: 0.25, seen: true },
+			{ line: 44, column: 4, topLine: 25, into: 0.25, seen: false },
+			{ line: 44, column: 4, topLine: 2, into: 0.25, seen: true },
 			{ line: 44, column: 4, topLine: 9, seen: false },
 		]);
+		// A sliver of it is not the line at the top, and above the first there is none.
+		above = 3;
+		expect([at(44, [26, 60]).topLine, at(1, [1, 30]).topLine]).toEqual([26, 1]);
+	});
+
+	/**
+	 * A page of three lines whose second is a picture, 200 pixels high. The editor goes on taking it for 20 until it is asked to
+	 * measure. The edge of the page is in the middle of the picture.
+	 */
+	const withAPicture = () => {
+		const { doc } = EditorState.create({ doc: "Upstream.\n![staff](staff.svg)\nDownstream." });
+		let [asked, high] = [false, 20];
+		const block = (n: number) => {
+			const [{ from, to }, top, bottom] = [doc.line(n), [0, 20, 20 + high][n - 1]!, [20, 20 + high, 40 + high][n - 1]!];
+			return { from, to, top, bottom, height: bottom - top, type: 0, widget: n === 2 ? {} : null };
+		};
+		const lineBlockAtHeight = (height: number) => {
+			if (asked) high = 200;
+			return [1, 2, 3].map(block).find(({ bottom }) => bottom > height) ?? block(3);
+		};
+		const view = { state: { doc }, documentTop: -120, requestMeasure: () => void (asked = true), lineBlockAtHeight, lineBlockAt: (at: number) => block(doc.lineAt(at).number), coordsAtPos: () => null };
+		return [{ scrollTop: 120, getBoundingClientRect: () => ({ top: 0 }) } as any, view as any] as const;
+	};
+
+	test("the line at the top of the drawn page is told by the heights of now, also where a picture has just come", async () => {
+		const { topOfText } = await import("../src/view/editor/topOfPage");
+		expect(topOfText(...withAPicture())).toEqual({ topLine: 2, into: 0.5 });
+	});
+
+	test("a page is brought to where a line is by now: the editor measures and draws first, though the browser has not said yet that it is in sight", async () => {
+		const { scrollToText } = await import("../src/view/editor/topOfPage");
+		expect([scrollToText(...withAPicture(), { topLine: 3 }), scrollToText(...withAPicture(), { topLine: 2, into: 0.5 })]).toEqual([220, 120]);
 	});
 
 	test("Enter in a callout's numbered list numbers the items below again, and the caret is in the new one", async () => {

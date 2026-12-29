@@ -1,7 +1,7 @@
 // The keyboard after what goes away under it (ADR 0098), in the running app: a notice, a cross, a button at the end of
 // its steps. What is typed next is written where one was, or goes on where one is.
 import { expect, test } from "bun:test";
-import { inApp, type RunningApp } from "./runningApp";
+import { inApp, MAC, type RunningApp } from "./runningApp";
 import { REPORT, WELLS } from "./runningProject";
 
 /** What has the keyboard, by the name a screen reader says. */
@@ -109,6 +109,8 @@ test("in History the steps go on under the keys: at each end the other button ha
 	// Compared with the script as it is, the last step closes the comparison. The script does not take the keys then.
 	await app.click("vs Current");
 	await app.sees("Restore this snapshot");
+	// With its text: a comparison that is closed before that has nothing to give the keyboard away for.
+	await app.until("the comparison is drawn", () => app.measure<boolean>("document.querySelectorAll('.monaco-diff-editor .view-line').length > 2"));
 	await app.click("[aria-label='Newer revision']");
 	await at("At Current · 2 revisions", "Older");
 	await app.keys("space");
@@ -142,7 +144,7 @@ test("one press takes a filter away, also beside an empty box, and the next word
 	// The box is there and empty: it is not put away under the press, and has the keyboard after it.
 	await hide("Show Errors", "equals_vs_strict_equals");
 	await app.click("Filter Problems");
-	await app.click("Filter by Text… Ctrl+F");
+	await app.click(`Filter by Text… ${MAC ? "Cmd" : "Ctrl"}+F`);
 	await has(app, 'search "Filter problems by message, rule code, or file path"');
 	await press(app, '[title="Remove filter: Errors hidden"]');
 	await app.until("both are back", async () => (await rows()) === both);

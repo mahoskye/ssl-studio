@@ -56,7 +56,7 @@ test("the heading that was gone to stays the current one until somebody scrolls 
 	await app.keys("mod+n", "ctrl+pageup");
 	await current("The round");
 	await app.click("Source");
-	await app.click("[title='Hide the bottom panel']");
+	await app.click("[title^='Hide the bottom panel']");
 	for (const view of ["Read", "Live"]) {
 		await app.click(view);
 		for (const [row, heading] of [...(view === "Live" ? [["H2: Gauge 7", "Gauge 7"], ["H3: Frost", "Frost"]] : []), ["H2: Home", "Home"]] as [string, string][]) {
@@ -130,10 +130,12 @@ test("an exported page draws its formulas and columns by itself, and a link that
 			await reader.evaluate<unknown>(`(() => {
 				const box = (of, n) => (n === undefined ? document.querySelector(of) : document.querySelector(of).children[n]).getBoundingClientRect();
 				const [line, sum] = document.querySelectorAll("math");
+				// By its middle and its size: the boxes of a font for formulas, as Windows has one, reach far over and under the letters.
+				const [letter, raised] = ["msup > :first-child", "msup > :last-child mn"].map((of) => { const { top, bottom } = box(of); return { middle: (top + bottom) / 2, size: parseFloat(getComputedStyle(document.querySelector(of)).fontSize) }; });
 				return {
 					words: line.closest("p").innerText.normalize("NFKC").replace(/\\s+/g, ""),
 					over: box("mfrac", 0).bottom <= box("mfrac", 1).top + 2,
-					raised: box("msup", 1).bottom < box("msup", 0).bottom - 2 && box("msup", 1).height < box("msup", 0).height,
+					raised: raised.middle < letter.middle - 1 && raised.size < letter.size,
 					rooted: box("msqrt", 0).left > box("msqrt").left + 4,
 					limits: box("munderover", 2).bottom < box("munderover", 1).top - 8,
 					ofItsOwn: Math.abs(sum.querySelector("mrow").getBoundingClientRect().left + sum.querySelector("mrow").getBoundingClientRect().right - innerWidth) < 60 && sum.getBoundingClientRect().top > line.getBoundingClientRect().bottom,
@@ -191,9 +193,11 @@ test("the marks within the words of a link are not shown, in Live and in Read, u
 	await app.click("Read");
 	await shows("Read", clean);
 	await app.click("Live");
-	await app.keys("mod+home", "down", "down", ...Array.from({ length: 9 }, () => "right"));
+	await app.toStart();
+	await app.keys("down", "down", ...Array.from({ length: 9 }, () => "right"));
 	await shows("the cursor in the link", ["Read [the **old**, ~~last~~ and \\[first\\] `list` of ==2025==](other.md#at-noon) and then go.", "**|old|**|then", "~~|last|~~", "list"]);
-	await app.keys("end");
+	// In a wide font the line takes two rows, and End goes to the end of the row first.
+	await app.keys("end", "end");
 	await shows("the cursor behind it", clean);
 	// A ticket and a tag are pressed for themselves, and in the words of a link for the link.
 	const others = () => app.measure<string>("[...document.querySelectorAll('.cm-md-host .cm-line [data-md-ticket], .cm-md-host .cm-line [data-md-tag]')].map((each) => each.textContent).join()");

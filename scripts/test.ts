@@ -16,10 +16,9 @@
 import { readdirSync, statSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
+import { LONGEST } from "./testTime";
 
 const root = resolve(import.meta.dir, "..");
-// Bun gives a test five seconds, which one that writes 500 files does not always have beside three others on Windows.
-const LONGEST = ["--timeout", "30000"];
 // Bun names the tests it left out, but not to a coding agent, which it knows by these.
 const env = { ...process.env, AGENT: "0", CLAUDECODE: "0", REPL_ID: "0" };
 

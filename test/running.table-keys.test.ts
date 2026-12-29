@@ -20,7 +20,7 @@ test("Tab in the text of a tab-separated file writes a tab, though spaces are se
 	settings: { ssl: { format: { indentStyle: "space", indentSize: 2 } } },
 }, async (app) => {
 	const typed = async (...values: string[]) => {
-		await app.keys("mod+end");
+		await app.toEnd();
 		for (const [at, value] of values.entries()) {
 			if (at) await app.keys("tab");
 			await app.type(value);
@@ -47,7 +47,8 @@ test("after a start the chosen cell of the table in use has the keyboard, and no
 	await app.keys("down", "mod+\\");
 	await app.open("gauges.csv");
 	// Far down, in a row that is drawn only when one is there: the third from the end.
-	await app.keys("mod+end", "up", "up");
+	await app.toEnd();
+	await app.keys("up", "up");
 	await has(app, "397.5");
 	await app.again();
 	await has(app, "397.5");
@@ -57,10 +58,11 @@ test("after a start the chosen cell of the table in use has the keyboard, and no
 	// The same table in both halves, and the second one in use.
 	await app.click({ x: 500, y: 400 });
 	await app.open("gauges.csv");
-	await app.keys("mod+home");
+	await app.toStart();
 	await has(app, "G-1");
 	await app.click({ x: 1100, y: 400 });
-	await app.keys("mod+end", "up");
+	await app.toEnd();
+	await app.keys("up");
 	await has(app, "398.5");
 	await app.again();
 	await has(app, "398.5");
@@ -262,7 +264,8 @@ test("cells moved into another file go back in both files or in neither: when on
 	await has(app, "W-01");
 	await app.keys("mod+x");
 	await app.open("old.csv");
-	await app.keys("mod+home", "mod+v", "mod+s");
+	await app.toStart();
+	await app.keys("mod+v", "mod+s");
 	await app.saved("old.csv", "Gauge,Level\nW-01,0.4\n");
 	await app.open("wells.csv");
 	await shows(app, "|12", "W-02|");

@@ -188,7 +188,8 @@ describe("3. a text too large to open", () => {
 				get(of, name) {
 					asked.push(String(name));
 					const value = Reflect.get(of, name, of);
-					return typeof value === "function" ? value.bind(of) : value;
+					// Whoever asks for all of it gets nothing: three gigabytes would be read for a test that fails.
+					return typeof value !== "function" ? value : name === "slice" ? value.bind(of) : async () => "";
 				},
 			});
 		try {

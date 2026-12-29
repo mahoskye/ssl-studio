@@ -16,6 +16,9 @@ export function explodes<T = string>(textOf: (parts: number) => T, call: (text: 
 	return false;
 }
 
+/** The clock of Windows goes in steps of a ten-thousandth of a millisecond: what is over in a hundred of them has no time to compare. */
+const TOO_QUICK = 0.01;
+
 /**
  * The two are timed in turn and the quickest time of each counts: a pause makes a time longer, never shorter. What
  * takes less than a millisecond is timed two hundred times whatever is said. And an answer over the limit is not taken
@@ -25,8 +28,10 @@ export function explodes<T = string>(textOf: (parts: number) => T, call: (text: 
 function timings(rounds: number) {
 	let [short, long, done] = [Infinity, Infinity, 0];
 	const begun = performance.now();
+	const tooQuick = () => long < TOO_QUICK;
 	return {
-		goOn: () => done < rounds || (long < 1 && done < 200) || (long / short >= LINEAR && performance.now() - begun < 5_000),
+		goOn: () => done < rounds || (long < 1 && done < 200) || (!tooQuick() && long / short >= LINEAR && performance.now() - begun < 5_000),
+		tooQuick,
 		took(shorts: number, longs: number) {
 			[short, long, done] = [Math.min(short, shorts), Math.min(long, longs), done + 1];
 		},
@@ -42,12 +47,16 @@ function timings(rounds: number) {
  * Each call is given a text made for it: what the app keeps of a text that it has seen would hide the first reading of
  * it, and that is the one a person waits for. `rounds` is how often the two are timed. Fewer do for a call that takes
  * tens of milliseconds: a slow way is far from a quick one there, and twelve rounds of it take long.
+ *
+ * What is too quick for the clock with texts of these lengths is asked with ten times as many parts, and a hundred times.
  */
 export function growth<T = string>(textOf: (parts: number) => T, call: (text: T) => unknown, rounds = 12): number {
 	if (explodes(textOf, call)) return Infinity;
-	const timed = timings(rounds);
-	while (timed.goOn()) timed.took(timeOf(call, Array.from({ length: 16 }, () => textOf(100))), timeOf(call, [textOf(1600)]));
-	return timed.growth();
+	for (let size = 1; ; size *= 10) {
+		const timed = timings(rounds);
+		while (timed.goOn()) timed.took(timeOf(call, Array.from({ length: 16 }, () => textOf(100 * size))), timeOf(call, [textOf(1600 * size)]));
+		if (!timed.tooQuick() || size === 100) return timed.growth();
+	}
 }
 
 /** The same of work that is waited for, such as a command of the backend. */

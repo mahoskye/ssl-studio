@@ -204,13 +204,22 @@ export function refreshSslProposalChecks(
 /** The comparison in front as it is by now, where that is another than it was opened with. */
 const [compared, setCompared] = createSignal<{ of: Review; now: Compared } | null>(null);
 let following = 0;
+/** The last time it was asked for: only its answer counts. */
+let bringing: Promise<void> | undefined;
 /** Brings the comparison in front up to date: a commit, a file staged or a save has changed what it compares. */
-export async function followComparison(): Promise<void> {
-	const r = currentReview;
-	if (!r?.follow) return;
-	const mine = ++following;
-	const now = await r.follow().catch(() => null);
-	if (now && mine === following && currentReview === r) setCompared({ of: r, now });
+export const followComparison = (): Promise<void> =>
+	(bringing = (async () => {
+		const r = currentReview;
+		if (!r?.follow) return;
+		const mine = ++following;
+		const now = await r.follow().catch(() => null);
+		if (now && mine === following && currentReview === r) setCompared({ of: r, now });
+	})());
+/** Until it shows what git has by now, also where somebody else asks for that meanwhile. */
+async function broughtUpToDate(): Promise<void> {
+	void followComparison();
+	for (let last: Promise<void> | undefined; last !== bringing; ) await (last = bringing);
+	flush();
 }
 /** What the review in front shows by now; null when there is none. */
 export const reviewNow = (): Compared | null => {
@@ -668,8 +677,12 @@ export function ReviewView() {
 		try {
 			const shown = untrack(now);
 			if (!(await r.parts.take(changes, { original: shown.original, proposed: shown.proposed }))) stepped = false;
-			// The texts follow git, and the changes follow the texts: the button is back when both have.
-			else if (mountedAlive) await untilWorkedOut();
+			// The texts follow git, and the changes follow the texts: the button is back when both have. Until the texts had, the
+			// part that was just staged still stood there as one to stage, and a second press did nothing.
+			else {
+				await broughtUpToDate();
+				if (mountedAlive) await untilWorkedOut();
+			}
 		} finally {
 			if (mountedAlive) {
 				setTaking(false);
@@ -717,12 +730,15 @@ export function ReviewView() {
 	/** Which of the changes one is at. Both of these layouts open at the first. */
 	let changeNumber = 0;
 	let blockAt: HTMLElement | null = null;
+	/** The steps that were asked for before the changes were worked out, a moment after the texts are there. */
+	const askedEarly: boolean[] = [];
 	const stepToChange = (back = false) => {
 		if (isCodeDiff()) {
+			if (!editor?.getLineChanges()) return void askedEarly.push(back);
 			const changes = (editor?.getLineChanges() ?? []).map((change) => ({ change, start: Math.max(1, change.charChanges?.find((each) => each.modifiedStartLineNumber > 0)?.modifiedStartLineNumber ?? change.modifiedStartLineNumber) }));
 			const to = conflictFrom(changes, editor?.getModifiedEditor().getPosition()?.lineNumber ?? 1, back);
 			if (to) return goToChange(to.change);
-			return notify(editor?.getLineChanges() ? "Nothing differs here." : "The changes are still being worked out. Ask again in a moment.");
+			return notify("Nothing differs here.");
 		}
 		const { above, rows } = comparedRows();
 		const stops = changeStops(above, rows);
@@ -788,6 +804,7 @@ export function ReviewView() {
 			stepped = false;
 			const next = changes.find((change) => Math.max(change.modifiedEndLineNumber, change.modifiedStartLineNumber) >= from) ?? changes[0];
 			if (next) goToChange(next);
+			for (const back of askedEarly.splice(0)) stepToChange(back);
 		});
 		// Beside each change stands the step that stages it alone, or takes it out again, as VS Code has it.
 		const marks = r.parts && diff.getModifiedEditor().createDecorationsCollection();

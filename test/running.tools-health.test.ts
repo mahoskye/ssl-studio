@@ -72,6 +72,8 @@ test("the project's Health ticks a task in its ticket and moves a citation to wh
 	await app.keys("mod+s");
 	await app.click("1 drifted citation");
 	await app.sees("Citation src/Wells/Depths.ssl#L13-L20 moved to L15-L22.", side);
+	// The row has its button under the pointer.
+	await app.hover(await app.in(side, "Citation src/Wells/Depths.ssl#L13-L20"));
 	await app.click("Re-anchor");
 	const moved = QUOTED.replace("lines 13 to 20", "lines 15 to 22").replace("#L13-L20", "#L15-L22");
 	await app.saved("docs/depth.md", moved);

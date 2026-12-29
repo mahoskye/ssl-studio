@@ -3564,6 +3564,76 @@ describe("a change that is shown follows what git has of the file", () => {
 		});
 	});
 
+	test("[REQ-27] after a change is staged a second press waits for the texts that git has then, however late they come", async () => {
+		const line = (n: number) => ({ originalStartLineNumber: n, originalEndLineNumber: n, modifiedStartLineNumber: n, modifiedEndLineNumber: n });
+		let late: Promise<void> | undefined;
+		const at = { head: "a\nb\nc\n", index: "a\nb\nc\n", disk: "A\nb\nC\n", staged: null, unstaged: "modified", also: (method: string) => (late && method === "gitBase" ? late.then(() => at.index) : undefined) } as Parameters<typeof withFile>[0];
+		await withFile(at, async (calls) => {
+			shownDiff.changes = [line(1), line(3)];
+			await showChange(gitStatus()!.files[0]!, false);
+			flush();
+			let dispose = () => {};
+			try {
+				createRoot((end) => ((dispose = end), ReviewView()));
+				flush();
+				for (const told of shownDiff.told) told();
+				let come = () => {};
+				late = new Promise((yes) => (come = yes));
+				partStep()!.take();
+				await rest(20);
+				flush();
+				// git has staged it, and the comparison still shows it as one to stage.
+				expect([calls.length, reviewNow()!.original]).toEqual([1, "a\nb\nc\n"]);
+				partStep()!.take();
+				await rest(20);
+				expect(calls).toHaveLength(1);
+				come();
+				await rest(20);
+				expect(reviewNow()!.original).toBe(at.index);
+				// The changes of these texts are there, and the next one is taken from them.
+				Object.assign(at, { index: "A\nb\nc\n", unstaged: "modified" });
+				await refreshGit();
+				await rest(20);
+				flush();
+				shownDiff.changes = [line(3)];
+				for (const told of shownDiff.told) told();
+				await rest(5);
+				partStep()!.take();
+				await rest(20);
+				expect(calls.map(([, asked]) => (asked as { original: string }).original)).toEqual(["a\nb\nc\n", "A\nb\nc\n"]);
+			} finally {
+				dispose();
+				shownDiff.changes = [];
+			}
+		});
+	});
+
+	test("[REQ-33] a step to the next change that is asked for before the changes are worked out is made once they are", async () => {
+		const line = (n: number) => ({ originalStartLineNumber: n, originalEndLineNumber: n, modifiedStartLineNumber: n, modifiedEndLineNumber: n });
+		const at = { head: "a\nb\nc\nd\n", index: "a\nb\nc\nd\n", disk: "A\nb\nC\nD\n", staged: null, unstaged: "modified" } as Parameters<typeof withFile>[0];
+		await withFile(at, async () => {
+			shownDiff.changes = null as any;
+			shownDiff.line = 1;
+			await showChange(gitStatus()!.files[0]!, false);
+			flush();
+			let dispose = () => {};
+			try {
+				createRoot((end) => ((dispose = end), ReviewView()));
+				flush();
+				const said = snapshot(state).messages.length;
+				for (const id of ["next-change", "next-change", "previous-change"]) runCommand(id);
+				expect(shownDiff.line).toBe(1);
+				shownDiff.changes = [line(1), line(3), line(4)];
+				for (const told of shownDiff.told) told();
+				// From the first one, which it opens at: to the second, to the third and back.
+				expect([shownDiff.line, snapshot(state).messages.length]).toEqual([3, said]);
+			} finally {
+				dispose();
+				shownDiff.changes = [];
+			}
+		});
+	});
+
 	test("[REQ-33] one goes from change to change, in a comparison and in the open file, and round again behind the last", async () => {
 		const lines = (changed: number[]) => Array.from({ length: 30 }, (_, i) => (changed.includes(i + 1) ? `changed ${i + 1}` : `line ${i + 1}`)).join("\n");
 		const at = { head: lines([]), index: lines([]), disk: lines([3, 7, 8, 20]), staged: null, unstaged: "modified" } as Parameters<typeof withFile>[0];

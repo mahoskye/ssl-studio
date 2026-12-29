@@ -7,8 +7,10 @@ import { join } from "node:path";
 import type { Browser } from "../tools/workday/browser";
 import { inApp, MAC, type RunningApp } from "./runningApp";
 import { DEPTHS, WELLS } from "./runningProject";
-import { aRun, madeIn, outcomes, until } from "./runningRuns";
+import { aRun, leftIn, madeIn, outcomes, until } from "./runningRuns";
 
+/** How long programs may take to come or to go. What does not end by itself is there after it too: the time says nothing of it. */
+const AS_LONG_AS_IT_TAKES = 60_000;
 const answers = (address: string) => fetch(address).then(() => true, () => false);
 /** Where the browser of a run is spoken to. */
 const browserOf = (folder: string) => {
@@ -30,19 +32,22 @@ test("a run that is killed takes its app, the language server and its browser al
 		kill();
 		await ended;
 		// Windows holds the folder of a process that is still there, and so tells of the language server too.
-		await until("the app, the browser and their folders are gone", async () => !(await answers(app)) && !(await answers(browser)) && !made().length, 10_000);
+		await until(() => `the app, the browser and their folders are gone. There are:\n${leftIn(folder)}`, async () => !(await answers(app)) && !(await answers(browser)) && !made().length, AS_LONG_AS_IT_TAKES);
 	});
 });
 
 test("scripts/test.ts that is killed takes the tests along that it runs, and the browser that it keeps for them", async () => {
 	// A file of several tests: without a word of it they would go on to the last, each in a browser of their own.
-	await aRun({ file: "running.git.test" }, async ({ made, kill, ended }) => {
+	await aRun({ file: "running.git.test" }, async ({ folder, made, kill, ended }) => {
 		await until("an app and a browser are there", () => made().length === 2, 60_000);
+		const those = made();
 		kill();
 		await ended;
+		// The next test would have a folder within a moment of the first one's end.
+		const others = () => made().filter((name) => !those.includes(name));
 		let gone = 0;
-		// The next test would have a folder within a moment.
-		await until("their folders are gone, and no other comes", () => (gone = made().length ? 0 : gone || Date.now()) > 0 && Date.now() - gone > 1500, 10_000);
+		await until(() => `their folders are gone. There are:\n${leftIn(folder)}`, () => others().length > 0 || ((gone = made().length ? 0 : gone || Date.now()) > 0 && Date.now() - gone > 1500), AS_LONG_AS_IT_TAKES);
+		expect(others()).toEqual([]);
 	});
 });
 
@@ -56,13 +61,12 @@ test("a browser that dies fails its test at once and says so, and the next test 
 		await until("the app is there", () => existsSync(join(folder, "says.txt")), 60_000);
 		const socket = new WebSocket(browserOf(folder).socket);
 		await new Promise((yes) => (socket.onopen = yes));
-		const from = performance.now();
 		socket.send(JSON.stringify({ id: 1, method: "Browser.close" }));
 		const { said } = await ended;
 		expect(said).toContain("error: The browser of these tests has ended, and nothing more can be seen or pressed. It ended with ");
 		expect(said).not.toContain("In two lines.\"");
-		// With the whole of the second test. What is waited for in vain would alone take twenty.
-		expect(performance.now() - from).toBeLessThan(18_000);
+		// Nothing was waited for until patience ran out.
+		expect(said).not.toContain("Not within");
 		expect([/^\(fail\) one\b/m.test(said), /^\(pass\) two\b/m.test(said)]).toEqual([true, true]);
 	});
 });
@@ -80,6 +84,17 @@ test("after a test that ran out of time, and where the browser that was lent has
 		const { code, said } = await ended;
 		expect([outcomes(said), code]).toEqual([["two pass"], 0]);
 	}, { SSL_STUDIO_BROWSER: `ws://127.0.0.1:${port}/devtools/browser/gone 0` });
+});
+
+test("a test that hangs says at what, and what stands in the window, before its time is up", async () => {
+	await aRun(`test("one", inApp({ files: { "a.md": "# A\\n" } }, async (app) => {
+		await app.open("a.md");
+		await app.measure("new Promise(() => {})");
+	}));`, async ({ ended }) => {
+		const { said } = await ended;
+		expect(said).toContain('error: The time of this test is nearly up, and it is still at measure("new Promise(() => {})").');
+		expect([/^\[\d+\] tab "a\.md"/m.test(said), outcomes(said)]).toEqual([true, ["one fail"]]);
+	}, { SSL_STUDIO_LAST_WORD: "20000" });
 });
 
 test("without a browser on the machine the tests say what to install", async () => {

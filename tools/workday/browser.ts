@@ -21,6 +21,12 @@ export function findChrome(): string {
 	throw new Error("No Chromium found. Name one in WORKDAY_CHROME.");
 }
 
+/**
+ * A machine without a screen has no mouse either, as far as a browser on Linux can tell, and the page is then laid out for
+ * fingers: what a row shows under the pointer is there all the time. These say that there is one, as on a person's machine.
+ */
+export const WITH_A_MOUSE = "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4";
+
 type Key = { key: string; code: string; keyCode: number; text?: string };
 const NAMED: Record<string, Key> = {
 	enter: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
@@ -97,7 +103,7 @@ export class Browser {
 		// A browser that was here before leaves its number behind.
 		const file = join(profile, "DevToolsActivePort");
 		rmSync(file, { force: true });
-		const proc = Bun.spawn([findChrome(), "--headless", "--remote-debugging-port=0", `--user-data-dir=${profile}`, `--window-size=${size.width},${size.height}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars=false", "about:blank"], { stdout: "ignore", stderr: "ignore" });
+		const proc = Bun.spawn([findChrome(), "--headless", "--remote-debugging-port=0", `--user-data-dir=${profile}`, `--window-size=${size.width},${size.height}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars=false", WITH_A_MOUSE, "about:blank"], { stdout: "ignore", stderr: "ignore" });
 		let port = "";
 		// Half a second here, and many on a machine that has just been started.
 		for (let i = 0; i < 400 && !port && proc.exitCode === null; i++) {

@@ -126,7 +126,8 @@ export async function line(d: Driver, n: number): Promise<string> {
 export async function fill(d: Driver, path: string, from: string): Promise<string> {
 	const place = placeOf(d, path);
 	const text = readFileSync(from, "utf8");
-	if (existsSync(place.full)) await open(d, path);
+	const isNew = !existsSync(place.full);
+	if (!isNew) await open(d, path);
 	else {
 		await run(d, "File: New File…");
 		const box = await until("the box for the new file's name", async () => /textbox "New file in ([^"]*)"/.exec(await d.look("[role=dialog]"))?.[1]);
@@ -135,16 +136,19 @@ export async function fill(d: Driver, path: string, from: string): Promise<strin
 		await d.keys("enter");
 		await until(`${path} in front`, () => inFront(d, place));
 	}
-	// Text for a table or a chart, Source for a document.
-	const view = linesOf(await d.look()).find((l) => /button "(Source|Text)"/.test(l.text) && !/\bpressed\b/.test(l.text));
-	if (view) await d.click(view.n);
+	// Source for a document or a chart, whose Text is an outline; Text for a table, which has no Source.
+	const views = linesOf(await d.look());
+	const view = views.find((l) => /button "Source"/.test(l.text)) ?? views.find((l) => /button "Text"/.test(l.text));
+	if (view && !/\bpressed\b/.test(view.text)) await d.click(view.n);
 	const editor = await until("the text of the file", async () => linesOf(await d.look()).find((l) => /\] (code|document) editor/.test(l.text)));
 	if (!/HAS THE KEYBOARD/.test(editor.text)) await d.click(editor.n);
 	await until("the keyboard in the text", async () => /editor$/.test((await d.front()).keyboard));
 	await d.keys("mod+a");
 	await d.paste(text);
 	await d.keys("mod+s");
-	const same = () => existsSync(place.full) && readFileSync(place.full).equals(readFileSync(from));
+	// A file that the app makes has the system's line ends, whichever the text has that was given.
+	const lines = (text: string) => (isNew ? text.replaceAll("\r\n", "\n") : text);
+	const same = () => existsSync(place.full) && lines(readFileSync(place.full, "utf8")) === lines(text);
 	try {
 		await until("the file as it was given", async () => same(), 5000);
 	} catch {
@@ -159,7 +163,7 @@ export async function fill(d: Driver, path: string, from: string): Promise<strin
 
 /** Turns the wheel over the list of changes. */
 async function scroll(d: Driver, by: number) {
-	const at = await d.measure<string>("(() => { const r = document.querySelector('aside[aria-label=\"Side panel\"]').getBoundingClientRect(); return `${Math.round(r.left + r.width / 2)},${Math.round(r.top + r.height * 0.6)}`; })()");
+	const at = await d.measure<string>("(() => { const r = (document.querySelector('.git-changes-body') ?? document.querySelector('aside[aria-label=\"Side panel\"]')).getBoundingClientRect(); return `${Math.round(r.left + r.width / 2)},${Math.round(r.top + r.height * 0.6)}`; })()");
 	await d.wheel(by, at);
 }
 
@@ -185,9 +189,14 @@ export async function stage(d: Driver, paths: string[], back = false): Promise<s
 	const places = paths.map((path) => placeOf(d, path));
 	const part = await repository(d, places[0]!.folder);
 	const group = back ? "Staged Changes" : "Changes";
+	// In a long list the head of a group scrolls out of sight: the rows on top belong to the last head that was seen.
+	let under = "";
 	const rowOf = async (rel: string) => {
 		const lines = await part();
-		const from = lines.findIndex((l) => l.text.includes(`button "${group}"`));
+		const heads = lines.flatMap((l, at) => /button "(Merge Changes|Staged Changes|Changes)"/.exec(l.text)?.[1] ? [{ at, name: /button "([^"]+)"/.exec(l.text)![1]! }] : []);
+		const own = heads.find((h) => h.name === group);
+		const from = own ? own.at : under === group ? 0 : -1;
+		if (heads.length) under = heads.at(-1)!.name;
 		const folder = posix.dirname(rel);
 		return from < 0 ? undefined : lines.slice(from).find((l) => l.text.includes(`option "${basename(rel)}${folder === "." ? "" : ` ${folder}`} `) && /option "[^"]* \S"/.test(l.text));
 	};

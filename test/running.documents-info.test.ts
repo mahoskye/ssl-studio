@@ -63,7 +63,14 @@ test("the status and the tags of a document are set in the panel, and the lines 
 	await app.saved("docs/specs/dry.md", tagged("dry-season"));
 	// Others stand beside the first, and one that is taken away from between them leaves the two.
 	for (const tag of ["#north", "deep"]) {
-		await app.click("Add value to tags");
+		// Until the project knows of the first one, no list is offered and a name is asked for at once.
+		await app.until("the tags of the project are offered", async () => {
+			await app.click("Add value to tags");
+			await app.sees(/Enter new tag…|New tag name/);
+			if ((await app.look()).includes('option "#dry-season')) return true;
+			await app.keys("escape");
+			return false;
+		});
 		await app.click("Enter new tag…");
 		await app.sees("New tag name");
 		await app.type(tag);

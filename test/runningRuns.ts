@@ -7,9 +7,11 @@ import { join, resolve } from "node:path";
 export const ROOT = resolve(import.meta.dir, "..");
 /** The folders of an app and of a browser that are there: a picture of a failure stays. */
 export const madeIn = (folder: string) => readdirSync(folder).filter((name) => /^ssl-studio-(running|browser)-\w+$/.test(name));
+/** What is left in them, for whoever wonders which program still holds it. */
+export const leftIn = (folder: string) => madeIn(folder).map((name) => `${name}: ${(readdirSync(join(folder, name), { recursive: true }) as string[]).slice(0, 12).join(", ") || "empty"}`).join("\n");
 /** Until it is so, for a run of tests that is looked at from outside. */
-export const until = async (what: string, holds: () => boolean | Promise<boolean>, most: number) => {
-	for (const from = Date.now(); !(await holds()); await Bun.sleep(50)) if (Date.now() - from > most) throw new Error(`Not within ${most / 1000} s: ${what}`);
+export const until = async (what: string | (() => string), holds: () => boolean | Promise<boolean>, most: number) => {
+	for (const from = Date.now(); !(await holds()); await Bun.sleep(50)) if (Date.now() - from > most) throw new Error(`Not within ${most / 1000} s: ${typeof what === "string" ? what : what()}`);
 };
 
 /** A run of tests of its own, with a folder for all that it makes: of these tests, or of a file that scripts/test.ts runs. */

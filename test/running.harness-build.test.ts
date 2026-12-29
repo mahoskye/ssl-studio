@@ -106,7 +106,7 @@ async function aProject(files: Record<string, string>, breaks: Planned[], work: 
 	const folder = realpathSync(mkdtempSync(join(tmpdir(), "ssl-studio-a-run-")));
 	const all = {
 		...files,
-		"scripts/breaks.ts": readFileSync(join(ROOT, "scripts", "breaks.ts"), "utf8"),
+		...Object.fromEntries(["breaks.ts", "testTime.ts"].map((name) => [`scripts/${name}`, readFileSync(join(ROOT, "scripts", name), "utf8")])),
 		"test/breaks.ts": `export { broken } from ${JSON.stringify(join(ROOT, "test", "breaks"))};\nexport const breaks = ${JSON.stringify(breaks.map((each) => ({ task: "write", ...each })))};\n`,
 	};
 	try {
