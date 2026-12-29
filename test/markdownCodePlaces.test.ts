@@ -12,6 +12,7 @@ import { protectedMarkdownSpans, replaceErDiagramBlock } from "../src/shared/men
 import { namePlaces } from "../src/shared/namedLinks";
 import type { DocFile } from "../src/shared/protocol";
 import { extractSchemaColumns, extractSchemaPreview } from "../src/shared/schemaIndex";
+import { mergeSqlTablesIntoMarkdown, parseCreateTables } from "../src/shared/sqlSchema";
 import { extractTags } from "../src/shared/tags";
 import { cut, extractSection } from "../src/shared/workContext";
 import { expandTransclusionsMarkdown, extractFootnoteDefinition } from "../src/view/editor/markdownHtml";
@@ -146,4 +147,12 @@ test("a text cut short below an item's code is not given the end of a block it d
 	const code = "- ```\n  stage\n  ```\n\n";
 	expect(cut(`${code}It rose by night`, code.length + 8)).toBe(`${code}It rose … (cut short)`);
 	expect(cut("~~~~\nIt rose by night", 13)).toBe("~~~~\nIt rose … (cut short)\n~~~~");
+});
+
+test("the columns of a script go into the table that stands below code in an item, and no second table is made", () => {
+	const text = "# WELLS\n\n1. ```sql\n   select DEPTH from WELLS\n   ```\n\n| Column | Type | Constraints | Notes |\n| --- | --- | --- | --- |\n| DEPTH | `NUMBER` | — | In metres |\n";
+	const merged = mergeSqlTablesIntoMarkdown(text, parseCreateTables("CREATE TABLE WELLS (DEPTH NUMBER, STAGE NUMBER);"));
+	expect([merged.addedTables, merged.addedColumns, merged.text.split("| Column |").length - 1]).toEqual([0, 1, 1]);
+	expect(merged.text).toContain("In metres");
+	expect(merged.text.startsWith(text.slice(0, text.indexOf("| DEPTH")))).toBe(true);
 });
