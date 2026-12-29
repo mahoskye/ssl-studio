@@ -267,7 +267,12 @@ class Chromium {
 		if (!message.id) return this.windows.get(message.sessionId ?? message.params?.sessionId)?.(message.method, message.params);
 		const call = this.waiting.get(message.id);
 		this.waiting.delete(message.id);
-		if (message.error) call?.no(new Error(message.error.message));
+		if (message.error) {
+			const why = new Error(message.error.message);
+			// A browser that ends lets its windows go first, and what is asked of one then is told that. Its end is what counts.
+			if (/^Session with given id not found/.test(why.message)) void sleep(1000).then(() => this.over ?? why).then((said) => call?.no(said));
+			else call?.no(why);
+		}
 		else call?.yes(message.result);
 	}
 	async send(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<any> {

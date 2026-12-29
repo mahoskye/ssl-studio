@@ -530,7 +530,7 @@ function whyNotWatched(e: unknown): string {
 	const { code, message } = (e ?? {}) as { code?: string; message?: string };
 	if (code === "ENOSPC") return "no file watch is left. How many one user may have is set by fs.inotify.max_user_watches.";
 	if (code === "EMFILE" && process.platform === "linux") return "no file watcher is left. How many one user may have is set by fs.inotify.max_user_instances.";
-	return (message ?? String(e)).replace(/, watch '.*'$/, "").replace(/\.?$/, ".");
+	return (message ?? String(e)).replace(/, watch( '.*')?$/, "").replace(/\.?$/, ".");
 }
 
 /** The folder git keeps its own files in, where it is not below `root`: of a folder inside a repository, or of a worktree. */

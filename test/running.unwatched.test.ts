@@ -36,6 +36,16 @@ test("where the system watches no file it is said once with its reason in Output
 	expect((await app.measure<string>("document.body.innerText")).split("Not every change in").length - 1).toBe(1);
 }));
 
+/** Windows moves no folder in which a file is being read, as each one is that was written just now. */
+const moved = async (from: string, to: string) => {
+	for (const start = Date.now(); ; await Bun.sleep(50))
+		try {
+			return renameSync(from, to);
+		} catch (e) {
+			if (process.platform !== "win32" || Date.now() - start > 10_000) throw e;
+		}
+};
+
 /** The project folder is moved away, and another one put in its place. */
 const replaced = (put: Record<string, string>) => inApp({ files: { "src/Lake.ssl": SNOW.replaceAll("SnowLine", "LakeLevel"), "src/Dry.ssl": ":RETURN 1;\n", "src/Wet.ssl": ":RETURN 1;\n" } }, async (app) => {
 	const search = async (name: string) => {
@@ -108,14 +118,14 @@ const known = async (app: RunningApp, procedures: string[]) => {
 	await app.keys("escape");
 	return { calls, callers };
 };
-/** Another name for the procedure is typed, in the open script that has it. A server that is still reading gives no box for it, and says so. */
+/** Another name for the procedure is typed, in the open script that has it. A server that is still reading gives no box for it, and says so. The box has the keyboard a moment after it is there. */
 const named = async (app: RunningApp) => {
 	await app.open("Wells/Depths.ssl");
 	await app.goTo(1, 14);
 	for (let shown = ""; shown !== "the box"; ) {
 		await app.keys("f2");
 		await app.until("the box for a new name, or why there is none", async () =>
-			Boolean((shown = await app.measure<string>(`document.querySelector(".rename-box input")?.value === "DepthOf" ? "the box" : document.querySelector(".monaco-editor-overlaymessage")?.textContent ?? ""`))));
+			Boolean((shown = await app.measure<string>(`document.activeElement?.matches(".rename-box input") && document.activeElement.value === "DepthOf" ? "the box" : document.querySelector(".monaco-editor-overlaymessage")?.textContent ?? ""`))));
 		if (shown !== "the box") await app.keys("escape");
 	}
 	await app.keys("mod+a");
@@ -201,10 +211,12 @@ test("scripts that another program writes right before their project folder is a
 	await known(app, ["DepthOf", "Dry", "Rain", "Weekly"]);
 	await app.open("Reports/Dry.ssl");
 	for (const [name, text] of [["Rain", CALLS("Rain", MORE)], ["Snow", CALLS("Snow")], ["Dry", CALLS("Dry")]] as const) writeFileSync(app.path(`src/Reports/${name}.ssl`), text);
-	renameSync(app.folder, `${app.folder}-away`);
+	await moved(app.folder, `${app.folder}-away`);
+	// Only Linux tells at once that the folder itself is gone.
+	if (process.platform !== "linux") await comesBack(app);
 	// By now all three were looked for, and were not there.
 	await app.sees("Dry.ssl, no longer on disk");
-	renameSync(`${app.folder}-away`, app.folder);
+	await moved(`${app.folder}-away`, app.folder);
 	await comesBack(app);
 	await app.seesNo("no longer on disk");
 	const now = await known(app, ["DepthOf", "Dry", "Rain", "Snow", "Weekly"]);
