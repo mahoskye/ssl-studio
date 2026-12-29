@@ -39,7 +39,7 @@ test("Health counts what is wrong in the script in front, leads to its procedure
 	await app.sees(/tab "Current File 2"[^]*\n1 error\n[^]*Findings\n2\n[^]*"unclosed_delimiter 1"[^]*"hungarian_notation 1"[^]*"PROCEDURES 2"[^]*"LevelsOf 10 lines"[^]*"Shorter 3 lines"/, side);
 	await app.click("Shorter 3 lines");
 	await app.sees("Line 3, column 1");
-	expect(await app.keyboard()).toBe("the code editor");
+	await app.keyboardOn("the code editor");
 	await app.click("hungarian_notation 1");
 	await app.sees(/tab "PROBLEMS 2"[^]*Variable 'level'/, bottom);
 	await app.seesNo("Unclosed '('", bottom);
@@ -48,7 +48,7 @@ test("Health counts what is wrong in the script in front, leads to its procedure
 	await press(app, bottom, /Variable 'level'/);
 	// The name is chosen there, so what is typed takes its place.
 	await app.sees("Line 9, column 15");
-	expect(await app.keyboard()).toBe("the code editor");
+	await app.keyboardOn("the code editor");
 	await app.keys("mod+d", "mod+d");
 	await app.type("nLevel");
 	await app.sees(/tab "Current File 1"[^]*Findings\n1\n/, side);

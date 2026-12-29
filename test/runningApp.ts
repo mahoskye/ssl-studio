@@ -781,6 +781,11 @@ export class RunningApp {
 	async keyboard(): Promise<string> {
 		return (await this.front()).keyboard;
 	}
+	/** Until this has the keyboard: some of it is given a moment after what it is in has come. */
+	async keyboardOn(what: string) {
+		let has = "";
+		await this.until(() => `the keyboard on ${what}. ${has} has it`, async () => (has = await this.keyboard()) === what);
+	}
 	/** For what no person reads off the screen: a colour, a width, where something is scrolled to. */
 	measure<T>(expression: string): Promise<T> {
 		return this.browser.evaluate<T>(expression);

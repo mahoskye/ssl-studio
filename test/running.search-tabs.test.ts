@@ -57,7 +57,7 @@ test("a file opened for a look gives its tab to the next, one that is kept or wr
 	const row = (name: string) => app.in("[data-panel=explorer]", name);
 	await app.click(await row("one.ssl"));
 	await shows(app, "one.ssl, opened for a look (selected)");
-	expect(await app.keyboard()).toBe('treeitem "one.ssl"');
+	await app.keyboardOn('treeitem "one.ssl"');
 	await app.click(await row("two.ssl"));
 	await shows(app, "two.ssl, opened for a look (selected)");
 	await app.click(await row("two.ssl"), DOUBLE);
@@ -92,7 +92,7 @@ test("a file opened for a look gives its tab to the next, one that is kept or wr
 	expect(await app.look(".explorer-open-list")).toMatch(/v1\.2 five\.ssl\n(\[\d+\] button "Close one\.ssl".*\n)?one\.ssl$/);
 	await app.click(".open-editor-row");
 	await app.sees("1 | /* v1.2 five;");
-	expect(await app.keyboard()).toBe("the code editor");
+	await app.keyboardOn("the code editor");
 	await app.click(".open-editor-row .open-editor-close");
 	await app.sees("v1.2 five.ssl is pinned. Unpin it to close it");
 	await shows(app, "v1.2 five.ssl, pinned (selected), one.ssl");

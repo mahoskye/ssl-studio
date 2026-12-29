@@ -6,8 +6,8 @@ import { DEPTHS, REPORT, WELLS } from "./runningProject";
 /** Another name for what the cursor is on, with F2 and its box. */
 const rename = async (app: RunningApp, from: string, to: string) => {
 	await app.keys("f2");
-	// The box is the editor's: what it holds is in no words of the screen.
-	await app.until(`the box for a new name holds ${from}`, async () => (await app.measure<string | undefined>(`document.querySelector(".rename-box input")?.value`)) === from);
+	// The box is the editor's: what it holds is in no words of the screen. It has the keyboard a moment after it is there.
+	await app.until(`the box for a new name holds ${from}`, async () => (await app.measure<string | undefined>(`document.activeElement?.matches(".rename-box input") ? document.activeElement.value : undefined`)) === from);
 	await app.keys("mod+a");
 	await app.type(to);
 	await app.keys("enter");

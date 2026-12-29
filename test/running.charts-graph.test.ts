@@ -47,7 +47,7 @@ test("the call graph shows who calls whom, one procedure with those that call it
 	await shows(app, [DRY]);
 	await app.keys("enter");
 	await app.sees("Line 13, column");
-	expect(await app.keyboard()).toBe("the code editor");
+	await app.keyboardOn("the code editor");
 	await app.back();
 	await app.until("the procedure has the keyboard", async () => (await app.keyboard()).startsWith('button "IsDry: procedure in src/Wells/Depths.ssl, the focus'));
 	await shows(app, [DRY]);
@@ -74,7 +74,7 @@ test("a call that is written into a script is in the graph and in its list once 
 	// Two scripts have the name Weekly.ssl: it is the one that calls.
 	await app.click("Open Weekly");
 	await app.sees("Line 3, column");
-	expect(await app.keyboard()).toBe("the code editor");
+	await app.keyboardOn("the code editor");
 	await app.sees("The weekly list of the wells", ".monaco-editor");
 }));
 

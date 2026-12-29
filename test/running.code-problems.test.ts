@@ -50,7 +50,7 @@ test("a row of Problems leads to its place, and the list is narrowed by text and
 	await app.click("For strings, '=' does prefix matching");
 	// The sign the row speaks of is chosen, with the cursor behind it.
 	await app.sees("Line 10, column 13.");
-	expect(await app.keyboard()).toBe("the code editor");
+	await app.keyboardOn("the code editor");
 	await app.click(".problems-wrap [title='Expand other project files']");
 	await app.until("the note of the other file is there", async () => (await rows(app)).length === 5);
 	await app.click("Filter Problems");

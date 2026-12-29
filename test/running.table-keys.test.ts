@@ -183,7 +183,7 @@ test("Ctrl+A marks the table as its filter and order show it, and in an open cel
 	expect(await cells(app, MARKED)).toEqual([]);
 	await app.keys("mod+a");
 	expect(await cells(app, MARKED)).toEqual(await rows(app));
-	expect(await app.keyboard()).toBe('td "G-04"');
+	await app.keyboardOn('td "G-04"');
 	await app.click(at(3, 2), RIGHT);
 	await app.click("Filter by “dry”");
 	await shows(app, "G-04|7|dry", "G-06|0.5|dry");

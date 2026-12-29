@@ -110,7 +110,7 @@ test("a question is sent with Enter and answered below it, and what a model writ
 	await app.sees(/button "Send"/, panel);
 	expect(agent.asked.length).toBe(1);
 	expect(agent.asked[0]!.split("THE QUESTION:")[1]).toStartWith(`\nWhen is a well dry?\n\nAbout this code from src/Wells/Depths.ssl, the whole script, lines 1-21:\n\`\`\`ssl\n${DEPTHS}`);
-	expect(await app.keyboard()).toBe('textbox "Question for the agent"');
+	await app.keyboardOn('textbox "Question for the agent"');
 	await app.seesNo("It is read once.", panel);
 	await app.click("Thoughts");
 	await app.sees("It is read once.", panel);

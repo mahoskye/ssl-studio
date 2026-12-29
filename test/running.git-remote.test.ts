@@ -112,7 +112,7 @@ test("a new branch is published after a question, and a tag goes to the remote w
 	await app.sees("Delete a tag");
 	await app.keys("enter");
 	await app.sees("Delete the tag release-5.1? Its commit stays. A remote that has the tag keeps it.");
-	expect(await app.keyboard()).toBe('button "Cancel"');
+	await app.keyboardOn('button "Cancel"');
 	await app.click("Delete tag");
 	await app.until("the tag is gone", () => app.git("tag") === "");
 	expect([onRemote(app, "release-5.1").endsWith(tip), app.git("rev-parse", "HEAD")]).toEqual([true, tip]);
