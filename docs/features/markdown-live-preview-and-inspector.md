@@ -331,6 +331,9 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | `2026-12-28` | Formula in a card | Matrix in one row | The card over a link or a footnote draws formulas as the page does (`REQ-07`). |
 | `2026-12-28` | Highlighted link | Signs stayed | A highlight goes round a link, an address, bold words and code, in each view (`REQ-02`). |
 | `2026-12-28` | Broken links | List at Backlinks | It goes to Outgoing, until a part is chosen or the keyboard is in a row (`REQ-13`). |
+| `2026-12-28` | Wrapped paragraphs | Torn at each line | In Read their lines flow together, and a line ended on purpose stays ended (`REQ-01`, ADR 0124). |
+| `2026-12-28` | Live to Read | Lost the place | The line at the top stays there, though the page is shorter in Read (`REQ-18`). |
+| `2026-12-28` | Find in Read | Stopped at line ends | A blank that is typed is also found where the file wraps a paragraph (`REQ-08`, ADR 0124). |
 
 ---
 

@@ -225,6 +225,18 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-28` | Mermaid read in | Refused | Steps may stand on the first line, and front matter above the chart (`REQ-11`). |
 | `2026-12-28` | Arrow at a subgraph | One more step | It is at the only step the subgraph begins or ends with; else its line is named (`REQ-11`). |
 | `2026-12-28` | Key in a new chart | Lost | Arrow keys pressed while a chart is still being laid out are taken once it is (`REQ-07`). |
+| `2026-12-28` | Way without a word | Letters were keys | One click opens its box, and any letter begins its word, `E` too (ADR 0123, `REQ-04`, `REQ-07`). |
+| `2026-12-28` | On from such a way | `E` alone | The arrow keys go on to the question's next way out, for `E` is a letter there (`REQ-07`). |
+| `2026-12-28` | Word after `Branch` | Not asked for | Each new way out of a question opens its box, with the word that it was given chosen (`REQ-04`). |
+| `2026-12-28` | A new branch | Led to the first end | It ends open. Where all other paths go through one step, that one is offered (ADR 0123, `REQ-04`). |
+| `2026-12-28` | Where paths meet | Not offered | It stands in the bar and the menu of the open step, and `C` with `Enter` takes it (`REQ-04`). |
+| `2026-12-28` | Bar of a new step | Over its question | It stands under the step or beside it, where it hides no other one (`REQ-04`). |
+| `2026-12-28` | Chart with open end | Called clean | What the chart itself shows is counted before the check of the project comes round (`REQ-12`). |
+| `2026-12-28` | Hint of connecting | Over the steps | It stands in the bar above the chart, and names the step that `Enter` leads to (`REQ-07`). |
+| `2026-12-28` | Ticket of a plan | Typed, or a notice | It is chosen from the project's tickets in the text, the menus and the Palette (`KNOB-04`). |
+| `2026-12-28` | Stages in a loop | The later one on top | They are drawn in the order of `groups` (ADR 0123, `REQ-03`). |
+| `2026-12-28` | Charts moved by hand | As they were | They stay so, and only `Auto-layout` brings that order into them (ADR 0123, `REQ-05`). |
+| `2026-12-28` | Horizontal chart | Some not drawn | One that the layout engine fails on is laid out again, a little wider (`REQ-03`). |
 
 ## 6. Verification & Traceability
 
