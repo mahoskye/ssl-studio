@@ -25,18 +25,17 @@ function unpacked(file: string): Map<string, Buffer> {
 	}
 	return found;
 }
-/** The day it is where the app runs: Bun's tests have the one in Greenwich. A test may begin on one and end on the next. */
-const day = (app: RunningApp) => app.measure<string>("new Date().toLocaleDateString('sv')");
 const paragraphs = (xml: string) => [...xml.matchAll(/<w:p[ >].*?<\/w:p>/gs)].map(([one]) => [...one.matchAll(/<w:t[^>]*>([^<]*)<|<w:br\/>/g)].map((each) => each[1] ?? "\n").join("")).filter((each) => each.trim());
 
 test("a document is exported to Word whole, with its formula and its picture, and comes back as a copy beside the first", inApp(setUp, async (app) => {
-	const days = [await day(app)];
+	// The test may begin on one day and end on the next.
+	const days = [await app.day()];
 	await app.open("round.md");
 	await app.command("Export as Word");
 	await app.sees('combobox "File name" (expanded, = "round.docx"');
 	await app.keys("enter");
 	await app.until("it is written", async () => (await app.front()).notices.join() === "Saved Word document to docs/exports/round.docx.");
-	days.push(await day(app));
+	days.push(await app.day());
 	const word = unpacked(app.path("docs/exports/round.docx"));
 	const said = paragraphs(word.get("word/document.xml")!.toString());
 	const exported = said[1]!;
@@ -69,10 +68,20 @@ const CODED = lf("# The levels", "", "```c#", "var level = 12; // ![no](mill.png
 
 test("a chart and a drawn picture that stand below code in c# and .net are pictures in Word, and the code is code", inApp({ ...setUp, files: { "docs/levels.md": CODED, "docs/staff.svg": STAFF } }, async (app) => {
 	await app.open("levels.md");
+	// While a chart is drawn, `new Image()` takes no address (cmMermaid.ts), and on a slow machine a picture of the document is read
+	// meanwhile. Here it takes none all the time.
+	await app.measure(`void (() => {
+		const none = class { set src(_) { queueMicrotask(() => this.onerror?.(new Event("error"))); } };
+		// The chart in Live, which is being drawn now, puts the browser's own back when it is done.
+		Object.defineProperty(window, "Image", { get: () => none, set() {} });
+	})()`);
 	await app.command("Export as Word");
 	await app.sees('combobox "File name" (expanded, = "levels.docx"');
 	await app.keys("enter");
 	await app.until("it is written", async () => (await app.front()).notices.join() === "Saved Word document to docs/exports/levels.docx.");
+	// Output says why a picture is left out.
+	await app.command("View: Show Output");
+	expect(await app.look("section.bottom")).not.toContain("is not a picture in the Word document");
 	const word = unpacked(app.path("docs/exports/levels.docx"));
 	const body = word.get("word/document.xml")!.toString();
 	expect(paragraphs(body).filter((each) => !/Exported/.test(each))).toEqual(["The levels", "var level = 12; // ![no](mill.png)", "stage", "Done."]);
@@ -82,6 +91,21 @@ test("a chart and a drawn picture that stand below code in c# and .net are pictu
 	expect(sizes.filter(([wide, high]) => wide === 120 && high === 60)).toHaveLength(1);
 	expect(body.match(/<w:drawing>/g)).toHaveLength(2);
 	expect(app.disk("docs/levels.md")).toBe(CODED);
+}));
+
+test("a picture that cannot be drawn for Word has its place in the document, and Output says why it is not there", inApp({ ...setUp, files: { "docs/levels.md": lf("# The levels", "", "![Staff](staff.svg)", "", "![Snow](snow.svg)", "", "Done."), "docs/staff.svg": STAFF } }, async (app) => {
+	await app.open("levels.md");
+	// As from a browser that could not draw it.
+	await app.measure("void (HTMLCanvasElement.prototype.toDataURL = () => 'data:,')");
+	await app.command("Export as Word");
+	await app.sees('combobox "File name" (expanded, = "levels.docx"');
+	await app.keys("enter");
+	await app.until("it is written", async () => (await app.front()).notices.join() === "Saved Word document to docs/exports/levels.docx.");
+	const said = paragraphs(unpacked(app.path("docs/exports/levels.docx")).get("word/document.xml")!.toString());
+	expect(said.filter((each) => /Staff|Snow|staff|snow/.test(each)).join("\n")).toMatch(/Staff[^]*staff\.svg[^]*Snow[^]*snow\.svg/);
+	await app.command("View: Show Output");
+	await app.sees("staff.svg is not a picture in the Word document: nothing was drawn.", "section.bottom");
+	await app.sees("snow.svg is not a picture in the Word document: no picture was found there.", "section.bottom");
 }));
 
 test("a document is exported as one page that needs nothing beside it, and its text is copied as the wiki has it", inApp({ ...setUp, files: { ...setUp.files, "docs/round.md": ROUND.replace("After.", "```mermaid\nflowchart TD\n  A[Read] --> B[Write]\n```\n\n<script>alert(1)</script>\n\n<b>After</b> it.") } }, async (app) => {

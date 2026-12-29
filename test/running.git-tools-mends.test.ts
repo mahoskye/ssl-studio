@@ -15,10 +15,12 @@ const CONFLICTS = ["/* Rain;", "<<<<<<< HEAD", "=======", "/* The pass;", ">>>>>
 /** Two conflicts, and the same file after another program has settled the first of them by hand, line for line. */
 const [SNOW, SNOW_SETTLED] = [["<<<<<<< HEAD", "=======", ">>>>>>> snow"], ["/* As agreed;", "/* On Monday;", "/* By all;"]].map(([a, b, c]) => `/* Snow;\n${a}\n/* Ridge;\n${b}\n/* Pass;\n${c}\n/* Between;\n<<<<<<< HEAD\n/* Here;\n=======\n/* There;\n>>>>>>> snow\n`) as [string, string];
 
-test("the words over each conflict work as soon as they are seen: at once after another one was settled, and in a file that is come back to", inApp({ files: { ...WELLS, "src/Rain.ssl": CONFLICTS, "src/Snow.ssl": SNOW } }, async (app) => {
-	/** The words over the conflicts in sight, from the top: where to press them. */
-	const words = (says: string) => app.measure<{ x: number; y: number }[]>(`[...document.querySelectorAll(".codelens-decoration > *")].filter((each) => each.textContent === ${JSON.stringify(says)} && getComputedStyle(each.parentElement).visibility !== "hidden").map((each) => each.getBoundingClientRect()).map((box) => ({ x: box.left + box.width / 2, y: box.top + box.height / 2 })).sort((a, b) => a.y - b.y)`);
-	const text = async () => (await app.look(".monaco-editor")).split("\n").slice(1).map((line) => line.replace(/^ *\d+ \| /, "").replace(/  (what is here|what comes in)$/, "")).join("\n").trim();
+/** The words over the conflicts in sight, from the top: where to press them. */
+const wordsIn = (app: RunningApp) => (says: string) => app.measure<{ x: number; y: number }[]>(`[...document.querySelectorAll(".codelens-decoration > *")].filter((each) => each.textContent === ${JSON.stringify(says)} && getComputedStyle(each.parentElement).visibility !== "hidden").map((each) => each.getBoundingClientRect()).map((box) => ({ x: box.left + box.width / 2, y: box.top + box.height / 2 })).sort((a, b) => a.y - b.y)`);
+const textIn = (app: RunningApp) => async () => (await app.look(".monaco-editor")).split("\n").slice(1).map((line) => line.replace(/^ *\d+ \| /, "").replace(/  (what is here|what comes in)$/, "")).join("\n").trim();
+
+test("the words over a conflict work as soon as they are seen, also at once after the one above it was settled", inApp({ files: { ...WELLS, "src/Rain.ssl": CONFLICTS } }, async (app) => {
+	const [words, text] = [wordsIn(app), textIn(app)];
 	await app.open("Rain.ssl");
 	await app.until("there are words over all three", async () => (await words("Accept both")).length === 3);
 	await slow(app);
@@ -28,33 +30,43 @@ test("the words over each conflict work as soon as they are seen: at once after 
 	expect((await words("Accept current")).length).toBe(2);
 	await app.click((await words("Accept incoming"))[1]!);
 	expect(await text()).toBe("/* Rain;\n<<<<<<< HEAD\n/* The mill;\n/* The weir;\n=======\n/* The quarry;\n>>>>>>> snow\n/* Between;\n/* There;\n/* Dry;");
-	// Taken back, it is in conflict again. Another file and back: the words are there before the editor has asked for them anew.
+	// Taken back, it is in conflict again.
 	await slow(app, false);
 	await app.keys("mod+z");
 	await app.until("there are words over both again", async () => (await words("Accept both")).length === 2);
+}));
+
+test("the words over a conflict are there as soon as its file is come back to", inApp({ files: { ...WELLS, "src/Rain.ssl": CONFLICTS } }, async (app) => {
+	const words = wordsIn(app);
+	await app.open("Rain.ssl");
+	await app.until("there are words over all three", async () => (await words("Accept both")).length === 3);
 	await app.open("Weekly.ssl");
+	// They are there before the editor has asked for them anew.
 	await slow(app);
 	await app.open("Rain.ssl");
 	const back = await words("Accept both");
-	expect(back.length).toBe(2);
-	await app.click(back[1]!);
+	expect(back.length).toBe(3);
+	await app.click(back[2]!);
 	await app.keys("mod+s");
-	await app.saved("src/Rain.ssl", "/* Rain;\r\n<<<<<<< HEAD\r\n/* The mill;\r\n/* The weir;\r\n=======\r\n/* The quarry;\r\n>>>>>>> snow\r\n/* Between;\r\n/* Here;\r\n/* There;\r\n/* Dry;\r\n");
-	// The words of a conflict that is settled meanwhile stand there for a moment longer. They do not take the next one.
-	await slow(app, false);
+	await app.saved("src/Rain.ssl", CONFLICTS.replace(/(<<<<<<< HEAD\r\n)(\/\* Here;\r\n)=======\r\n(\/\* There;\r\n)>>>>>>> snow\r\n/, "$2$3"));
+}));
+
+test("the words over a conflict that another program has settled meanwhile take no side of the next one, nor does the button of the mouse that opens a menu", inApp({ files: { ...WELLS, "src/Snow.ssl": SNOW } }, async (app) => {
+	const [words, text] = [wordsIn(app), textIn(app)];
 	await app.open("Snow.ssl");
 	await app.until("there are words over both", async () => (await words("Accept both")).length === 2);
 	await app.open("Weekly.ssl");
-	await app.sees("Other project files: 5 errors");
+	await app.sees("Other project files: 3 errors");
 	writeFileSync(app.path("src/Snow.ssl"), SNOW_SETTLED);
-	await app.sees("Other project files: 4 errors");
+	await app.sees("Other project files: 2 errors");
+	// The words of the settled one stand there for a moment longer.
 	await slow(app);
 	await app.open("Snow.ssl");
 	const stale = await words("Accept both");
 	expect(stale.length).toBe(2);
 	await app.click(stale[0]!);
 	expect(await text()).toBe(SNOW_SETTLED.trim());
-	// Nor does the button of the mouse that opens a menu, over the one that is still in conflict.
+	// Nor does the other button, over the one that is still in conflict.
 	await app.click(stale[1]!, RIGHT);
 	await app.keys("escape");
 	expect(await text()).toBe(SNOW_SETTLED.trim());

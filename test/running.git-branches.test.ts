@@ -45,11 +45,10 @@ const merge = async (app: RunningApp) => {
 	await app.keys("enter");
 };
 
-test("the conflicts of a script are settled with both, what comes in and what is here, and the merge is committed with just that", inApp({ files: { ...WELLS, [RAIN]: readings() }, git: true, before: apart(
+test("the conflicts of a script are settled with both, what comes in and what is here, and staged as the text is then", inApp({ files: { ...WELLS, [RAIN]: readings() }, git: true, before: apart(
 	{ [RAIN]: readings({ 3: "/* Three there;", 10: "/* Ten there;\r\n/* And a half;", 30: "/* Thirty there;" }), "AGENTS.md": "# Snow\n" },
 	{ [RAIN]: readings({ 3: "/* Three here;", 10: "/* Ten here;", 30: "/* Thirty here;" }) },
 ) }, async (app) => {
-	const [here, there] = [app.git("rev-parse", "main"), app.git("rev-parse", "WL-8-snow")];
 	await merge(app);
 	await app.sees("Three there");
 	await app.lists("Merge Changes: Rain.ssl src/v1.2 ! | Staged Changes: AGENTS.md M");
@@ -68,19 +67,15 @@ test("the conflicts of a script are settled with both, what comes in and what is
 	expect(app.disk(RAIN)).toContain("<<<<<<< HEAD");
 	await app.click("Save and stage");
 	await app.lists("Staged Changes: AGENTS.md M, Rain.ssl src/v1.2 M");
-	// It was the last one: the keyboard is at the message, which is there, and nothing is committed before it is asked for.
-	await app.until("the keyboard is at the message", async () => (await app.keyboard()) === 'textbox "Commit message"');
-	expect([app.git("rev-parse", "HEAD"), await message(app)]).toEqual([here, "Merge branch 'WL-8-snow'"]);
-	await app.keys("mod+enter");
-	await app.lists("");
 	const settled = readings({ 3: "/* Three here;\r\n/* Three there;", 10: "/* Ten there;\r\n/* And a half;", 30: "/* Thirty here;" });
-	expect([app.git("log", "-1", "--format=%P %s"), has(app, `HEAD:${RAIN}`, settled), app.disk(RAIN) === settled, app.git("status", "--porcelain")]).toEqual([`${here} ${there} Merge branch 'WL-8-snow'`, true, true, ""]);
+	expect([has(app, `:${RAIN}`, settled), app.disk(RAIN) === settled, app.git("status", "--porcelain")]).toEqual([true, true, `M  AGENTS.md\nM  ${RAIN}`]);
 }));
 
-test("a conflict in a file with CRLF, of which git has LF as on Windows, is settled and committed with the ends that each of the two has", inApp({ files: { ...WELLS, [RAIN]: readings() }, git: true, autocrlf: true, before: apart(
+test("a conflict in a file with CRLF, of which git has LF as on Windows, is settled, and the merge is committed with just that and with the ends that each of the two has", inApp({ files: { ...WELLS, [RAIN]: readings() }, git: true, autocrlf: true, before: apart(
 	{ [RAIN]: readings({ 3: "/* Three there;", 30: "/* Thirty there;\r\n/* And a half;" }), "registry/wells.csv": "Well,Depth\r\nW-09,9\r\n" },
 	{ [RAIN]: readings({ 3: "/* Three here;", 30: "/* Thirty here;" }) },
 ) }, async (app) => {
+	const [here, there] = [app.git("rev-parse", "main"), app.git("rev-parse", "WL-8-snow")];
 	await merge(app);
 	await app.lists("Merge Changes: Rain.ssl src/v1.2 ! | Staged Changes: wells.csv registry M");
 	await app.command("Next Conflict");
@@ -91,12 +86,14 @@ test("a conflict in a file with CRLF, of which git has LF as on Windows, is sett
 	await take(app, "Accept incoming", "/* Three here;", / 2 \| \/\* Reading 2;\n +3 \| \/\* Three there;\n +4 \| \/\* Reading 4;/);
 	await app.click("Save and stage");
 	await app.lists("Staged Changes: wells.csv registry M, Rain.ssl src/v1.2 M");
+	// It was the last one: the keyboard is at the message, which is there, and nothing is committed before it is asked for.
 	await app.until("the keyboard is at the message", async () => (await app.keyboard()) === 'textbox "Commit message"');
+	expect([app.git("rev-parse", "HEAD"), await message(app)]).toEqual([here, "Merge branch 'WL-8-snow'"]);
 	await app.keys("mod+enter");
 	await app.lists("");
 	const settled = readings({ 3: "/* Three there;", 30: "/* Thirty here;\r\n/* Thirty there;\r\n/* And a half;" });
 	expect([app.disk(RAIN), app.disk("registry/wells.csv")]).toEqual([settled, "Well,Depth\r\nW-09,9\r\n"]);
-	expect([has(app, `HEAD:${RAIN}`, settled.replaceAll("\r\n", "\n")), app.git("log", "-1", "--format=%s"), app.git("status", "--porcelain")]).toEqual([true, "Merge branch 'WL-8-snow'", ""]);
+	expect([has(app, `HEAD:${RAIN}`, settled.replaceAll("\r\n", "\n")), app.git("log", "-1", "--format=%P %s"), app.git("status", "--porcelain")]).toEqual([true, `${here} ${there} Merge branch 'WL-8-snow'`, ""]);
 }));
 
 test("a table in conflict is put right by hand, a file that one side removed is asked about, and no commit is made before both are settled", inApp({ files: { ...WELLS, "registry/wells.csv": "Well,Depth\r\nW-01,1\r\n" }, git: true, before: apart(

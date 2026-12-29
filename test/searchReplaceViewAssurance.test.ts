@@ -2635,15 +2635,20 @@ describe("Cycle 3 Adversarial QA View Ratchets [REQ-03][REQ-06][REQ-15][REQ-16][
 		const { boxHistory } = await import("../src/view/panels/boxHistory");
 		await withPanel(async (draw, asked) => {
 			const tree = draw();
-			/** A box, and a key pressed in it: what it holds afterwards. */
-			const box = (fits: (props: any) => boolean) => {
+			/** Until it is so. How long a search takes to be asked for is the machine's. */
+			const until = async (what: string, holds: () => boolean) => {
+				for (const from = Date.now(); !holds(); await Bun.sleep(5)) if (Date.now() - from > 10_000) throw new Error(`Not within 10 s: ${what}`);
+			};
+			/** A box, and a key pressed in it: what it holds afterwards, once that has been searched for. */
+			const box = (fits: (props: any) => boolean, runs = true) => {
 				const [props] = drawnWith(tree, fits);
 				const el: any = { value: "", selectionStart: 0, selectionEnd: 0 };
 				const on = (extra: object) => ({ currentTarget: el, preventDefault() {}, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, ...extra });
+				const ran = () => until(`"${el.value}" is searched for, after ${asked.join(", ")}`, () => !runs || asked.at(-1) === el.value);
 				return {
-					type: async (text: string) => ((el.value = text), props.onInput(on({})), flush(), await Bun.sleep(400)),
+					type: async (text: string) => ((el.value = text), props.onInput(on({})), flush(), await ran()),
 					leave: () => (props.onBlur(on({})), flush()),
-					key: async (key: string) => (props.onKeyDown(on({ key })), flush(), await Bun.sleep(150), el.value),
+					key: async (key: string) => (props.onKeyDown(on({ key })), flush(), await ran(), el.value),
 				};
 			};
 			const search = box((props) => props.id === "search-input");
@@ -2658,11 +2663,11 @@ describe("Cycle 3 Adversarial QA View Ratchets [REQ-03][REQ-06][REQ-15][REQ-16][
 			expect([await search.key("ArrowUp"), await search.key("ArrowUp"), await search.key("ArrowUp")]).toEqual(["third", "second", "first"]);
 			// One that has stood for a while is kept, though the box was not left: another typed over it was the end of it.
 			await search.type("fourth");
-			await Bun.sleep(2000);
+			await until("the search is kept", () => boxHistory("search.history").older("") === "fourth");
 			await search.type("fifth");
 			expect(await search.key("ArrowUp")).toBe("fourth");
 
-			const replace = box((props) => "data-replace-input" in props);
+			const replace = box((props) => "data-replace-input" in props, false);
 			for (const text of ["Gauge", "Station", ""]) (await replace.type(text), replace.leave());
 			expect([await replace.key("ArrowUp"), await replace.key("ArrowUp"), await replace.key("ArrowDown"), await replace.key("ArrowDown")]).toEqual(["Station", "Gauge", "Station", ""]);
 		});

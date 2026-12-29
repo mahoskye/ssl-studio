@@ -3,7 +3,7 @@
 //   bun scripts/test.ts               every test
 //   bun scripts/test.ts rename keys   only the files with that in their name
 //
-// Those that press the running app (test/running.*, ADR 0119) come after the others, two for each that ran at a time.
+// Those that press the running app (test/running.*, ADR 0119) come after the others, two for each that ran at a time, and one on a Mac.
 //
 // Every test runs on every system, or the run fails: one left out says nothing of what it is there for.
 //
@@ -74,8 +74,10 @@ async function browser() {
 const cores = availableParallelism();
 const atOnce = Number(process.env.SSL_STUDIO_TESTS_AT_ONCE) || (process.platform === "win32" ? Math.ceil(cores / 2) : cores);
 // The app and its browser wait for most of the time: two on one core took a seventh longer than on a core each, and a run needs
-// 0.45 GB of memory. While the others run, which use a core each, there is no room for them.
-const appsAtOnce = Math.min(12, 2 * atOnce);
+// 0.45 GB of memory. While the others run, which use a core each, there is no room for them. On a Mac they do not wait: the ones
+// that GitHub lends have three cores and no graphics card, so the cores draw every window as well. With six apps at a time a test
+// took 24 s there, three times as long as elsewhere, and what waits for something that comes late had to wait too long.
+const appsAtOnce = Math.min(12, process.platform === "darwin" ? atOnce : 2 * atOnce);
 const others = files.filter((name) => !name.startsWith("running."));
 const apps = files.filter((name) => name.startsWith("running."));
 async function press() {

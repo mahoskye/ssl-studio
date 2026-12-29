@@ -80,8 +80,7 @@ test("a call that is written into a script is in the graph and in its list once 
 
 test("the impact of a procedure names all that come to it, near and far, and is put at the end of the ticket that is picked", inApp({ files: FILES }, async (app) => {
 	const ticket = "docs/tickets/WL-7.md";
-	const today = () => new Date().toLocaleDateString("sv");
-	const days = [today()];
+	const days = [await app.day()];
 	await app.keys("mod+shift+g");
 	await app.sees("6 procedures, 4 calls");
 	await app.click("DepthOf: procedure in src/Wells/Depths.ssl, table WELLS");
@@ -92,7 +91,7 @@ test("the impact of a procedure names all that come to it, near and far, and is 
 	await app.keys("enter");
 	await app.sees("Appended note to WL-7.");
 	await app.until("the ticket has the keyboard", async () => (await app.keyboard()) === "the document editor");
-	days.push(today());
+	days.push(await app.day());
 	const row = (hop: number, role: string, name: string, file: string) => `| ${hop} | ${role} | \`${name}\` (${file}) |\n`;
 	const [, day] = /^## .* \((.*)\)$/m.exec(app.disk(ticket))!;
 	expect(days).toContain(day!);

@@ -23,6 +23,8 @@ const ROOT = resolve(import.meta.dir, "..");
 const PATIENCE = Number(process.env.SSL_STUDIO_PATIENCE) || 20_000;
 /** Whether the keys are a Mac's. SSL_STUDIO_AS_MAC=1 lets the page take itself for one on a Mac, which shows wrong keys without one. */
 export const MAC = process.platform === "darwin" || process.env.SSL_STUDIO_AS_MAC === "1";
+/** How many times slower the page is than this machine. SSL_STUDIO_SLOW_PAGE=6 shows here what fails on a Mac that GitHub lends. */
+const SLOW = Number(process.env.SSL_STUDIO_SLOW_PAGE) || 1;
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 /** Clears a folder away. Windows lets go of the files of a program that has ended a moment later. */
 async function clear(folder: string) {
@@ -64,18 +66,34 @@ export const built = () =>
 	}));
 /** The app's source as Bun has read it once, for the next start: a third of what a start of the host costs. */
 const READ = join(tmpdir(), "ssl-studio-transpiled");
-/** Whether the process that wrote its number there has ended. */
-function gone(file: string): boolean {
-	if (!existsSync(file)) return false;
+/** Whether the process with that number has ended. */
+function ended(pid: number): boolean {
 	try {
-		return !process.kill(Number(readFileSync(file, "utf8")), 0);
+		return !process.kill(pid, 0);
 	} catch (why) {
 		return (why as { code?: string }).code === "ESRCH";
 	}
 }
+/** Whether the process that wrote its number there has ended. */
+const gone = (file: string) => existsSync(file) && ended(Number(readFileSync(file, "utf8")));
+/**
+ * Clears away the folders of runs that were killed: each has the number of the process that made it in its name. Elsewhere such a
+ * run clears up after itself (runningHost.ts). Windows ends what a killed program has started together with it, and nobody is left.
+ */
+const swept = () => {
+	for (const name of readdirSync(tmpdir())) {
+		const by = /^ssl-studio-(?:browser|running)-(\d+)-\w+$/.exec(name)?.[1];
+		if (!by || !ended(Number(by))) continue;
+		try {
+			rmSync(join(tmpdir(), name), { recursive: true, force: true });
+		} catch {
+			// Somebody holds it still. The next run finds it again.
+		}
+	}
+};
 /** Clears away what is a day old: pages that nothing has used since, and what a stopped run has left of its browser and its projects, or of a failure. */
 function clearOld(pages: string, but: string) {
-	const kinds: [string, RegExp][] = [[pages, /^ssl-studio-page-[0-9a-f]{16}(\.|$)/], [READ, /./], [tmpdir(), /^ssl-studio-(browser|running)-\w+(\.png)?$/]];
+	const kinds: [string, RegExp][] = [[pages, /^ssl-studio-page-[0-9a-f]{16}(\.|$)/], [READ, /./], [tmpdir(), /^ssl-studio-(browser|running)-[\w-]+(\.png)?$/]];
 	for (const [folder, kind] of kinds)
 		for (const name of existsSync(folder) ? readdirSync(folder) : []) {
 			if (!kind.test(name) || name === but || Date.now() - (statSync(join(folder, name), { throwIfNoEntry: false })?.mtimeMs ?? Infinity) < 24 * 3_600_000) continue;
@@ -330,6 +348,7 @@ class Chromium {
 			window.size(width, height),
 			// The desktop of whoever runs the tests can be a dark one.
 			window.theme("light"),
+			...(SLOW > 1 ? [send("Emulation.setCPUThrottlingRate", { rate: SLOW })] : []),
 			...(mac && process.platform !== "darwin" ? [send("Emulation.setUserAgentOverride", { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36", platform: "MacIntel" })] : []),
 			this.send("Browser.grantPermissions", { permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] }),
 			// What the app exports from a browser is a download: it lands in the test's own folder, to be read.
@@ -346,6 +365,13 @@ class Chromium {
 		this.keeper ||= (await this.send("Target.createTarget", { url: `${url}favicon.svg`, background: true })).targetId;
 	}
 }
+
+/** With "/" in every path. Which separator the window shows is the system's, and is asked of `look()` where it matters. */
+const slashed = (text: string) => text.replaceAll("\\", "/");
+/** Whether a text has these words. */
+const has = (text: string, words: string | RegExp) => (typeof words === "string" ? slashed(text).includes(slashed(words)) : words.test(text) || words.test(slashed(text)));
+/** Whether a file could not be read because somebody has it at this moment, as Windows says of one that is just being replaced. */
+const isHeld = (why: unknown) => ["EBUSY", "EPERM", "EACCES"].includes((why as { code?: string } | null)?.code ?? "");
 
 export type SetUp = {
 	/** The project: its files by path, or a folder of this repository to copy. */
@@ -367,7 +393,8 @@ export type SetUp = {
 	mac?: boolean;
 };
 
-type How = { button?: "left" | "right"; count?: number; modifiers?: number; pause?: number };
+/** `dim` presses a button that is greyed out too. Otherwise a press waits until it is not, as a person does. */
+type How = { button?: "left" | "right"; count?: number; modifiers?: number; pause?: number; dim?: boolean };
 export const RIGHT: How = { button: "right" };
 export const DOUBLE: How = { count: 2 };
 export const SHIFT: How = { modifiers: 8 };
@@ -405,13 +432,15 @@ export class RunningApp {
 	private chromium?: Promise<Chromium>;
 	private url = "";
 	private readonly mac: boolean;
+	private static first = 0;
 	private constructor(readonly base: string, readonly folder: string, private readonly folders: string[], private readonly page: string, private readonly setUp: SetUp) {
 		this.mac = setUp.mac ?? MAC;
 	}
 
 	static async start(setUp: SetUp): Promise<RunningApp> {
 		const page = await built();
-		const base = realpathSync(mkdtempSync(join(tmpdir(), "ssl-studio-running-")));
+		if (!RunningApp.first++) swept();
+		const base = realpathSync(mkdtempSync(join(tmpdir(), `ssl-studio-running-${process.pid}-`)));
 		const folder = join(base, "work", "wells");
 		const others = Object.entries(setUp.beside ?? {}).map(([name, files]) => [join(base, "work", name), files] as const);
 		const app = new RunningApp(base, folder, [folder, ...others.map(([path]) => path)], page, setUp);
@@ -579,13 +608,14 @@ export class RunningApp {
 		return process.platform === "win32" ? text.replaceAll("\r\n", "\n") : text;
 	}
 	/** Where to press: the words on a thing (whole, else in part), a selector that begins with `.`, `#`, `[` or `name[`, or a place. */
-	private async at(what: string | Point): Promise<Point> {
+	private async at(what: string | Point, dimToo = true): Promise<Point> {
 		if (typeof what !== "string") return what;
-		return this.found(() =>
-			/^([.#[]|[a-z]+\[)/.test(what)
-				? this.browser.evaluate<any>(`(() => { const all = [...document.querySelectorAll(${JSON.stringify(what)})], el = all.find((it) => it.getClientRects().length); if (!el) return { error: ${JSON.stringify(`Nothing in sight fits ${what}.`)} }; el.scrollIntoView({ block: "nearest" }); const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`)
-				: this.browser.page<any>("find", what),
-		);
+		return this.found(async () => {
+			const at = await (/^([.#[]|[a-z]+\[)/.test(what)
+				? this.browser.evaluate<any>(`(() => { const all = [...document.querySelectorAll(${JSON.stringify(what)})], el = all.find((it) => it.getClientRects().length); if (!el) return { error: ${JSON.stringify(`Nothing in sight fits ${what}.`)} }; el.scrollIntoView({ block: "nearest" }); const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, dim: el.matches(":disabled") }; })()`)
+				: this.browser.page<any>("find", what));
+			return at.dim && !dimToo ? { error: `Greyed out: ${at.says ?? what}` } : at;
+		});
 	}
 	/** Asks until there is an answer that is no error. */
 	private async found<T>(ask: () => Promise<T | { error: string }>): Promise<T> {
@@ -609,8 +639,8 @@ export class RunningApp {
 	async in(within: string, words: string, which?: number): Promise<string> {
 		const { number } = await this.found<{ number: string }>(async () => {
 			const things = [...(await this.look(within)).matchAll(/^\[(\d+)\] [\w-]+ "(.*?)"(?: \{(.*?)\})?(?= \(|$)/gm)].map(([, number, name, title]) => ({ number: number!, name: name!, title }));
-			const whole = things.filter(({ name, title }) => name === words || title === words);
-			const fit = whole.length ? whole : things.filter(({ name }) => name.startsWith(words));
+			const whole = things.filter(({ name, title }) => [name, title].some((each) => each !== undefined && slashed(each) === slashed(words)));
+			const fit = whole.length ? whole : things.filter(({ name }) => slashed(name).startsWith(slashed(words)));
 			if (which ? fit[which - 1] : fit.length === 1) return fit[(which ?? 1) - 1]!;
 			return { error: `${fit.length} things in ${within} say "${words}"${which ? `, and number ${which} is asked for` : fit.length ? `: ${fit.map(({ name }) => name).join(", ")}. Say which` : ""}.` };
 		});
@@ -640,7 +670,9 @@ export class RunningApp {
 		);
 	}
 	async click(what: string | Point, how: How = {}) {
-		await this.browser.click(await this.at(what), how);
+		// On a Mac the browser makes the menu's button of a press with Ctrl.
+		if (this.mac && (how.modifiers ?? 0) & 2) how = { ...how, button: "right" };
+		await this.browser.click(await this.at(what, how.dim ?? false), how);
 		await this.browser.settle(1500);
 	}
 	async hover(what: string | Point) {
@@ -745,8 +777,21 @@ export class RunningApp {
 	measure<T>(expression: string): Promise<T> {
 		return this.browser.evaluate<T>(expression);
 	}
+	/** The day it is for the app. `bun test` itself counts in UTC, where it is another one for some hours of each day. */
+	day() {
+		return this.measure<string>("new Date().toLocaleDateString('sv')");
+	}
 	async until(what: string | (() => string), holds: () => boolean | Promise<boolean>, most = PATIENCE) {
-		for (const from = Date.now(); !(await holds()); await this.next()) {
+		const does = async () => {
+			try {
+				return await holds();
+			} catch (why) {
+				// It says what it says in a moment.
+				if (isHeld(why)) return false;
+				throw why;
+			}
+		};
+		for (const from = Date.now(); !(await does()); await this.next()) {
 			if (this.host && (this.host.exitCode !== null || this.host.signalCode)) throw new Error(`The app's host has ended (${this.host.signalCode ?? `code ${this.host.exitCode}`}), and nothing more comes. ${this.hostSaid()}`);
 			if (Date.now() - from > most) throw new Error(`Not within ${most / 1000} s: ${typeof what === "string" ? what : what()}\n${await this.told()}`);
 		}
@@ -757,31 +802,27 @@ export class RunningApp {
 	}
 	/** Until the keyboard is there, nothing stands in front, and these notices are there and no other. */
 	comesTo(keyboard: string, ...notices: string[]) {
-		const wanted = notices.sort().join("\n");
+		const wanted = slashed(notices.sort().join("\n"));
 		return this.until(`the keyboard on ${keyboard}, and said: ${wanted || "nothing"}`, async () => {
 			const now = await this.front();
-			return now.keyboard === keyboard && !now.dialogs.length && now.notices.sort().join("\n") === wanted;
+			return now.keyboard === keyboard && !now.dialogs.length && slashed(now.notices.sort().join("\n")) === wanted;
 		});
 	}
-	/** Until the words are on the screen, or in a part of it. */
+	/** Until the words are on the screen, or in a part of it. A path has "/" in them, whatever the system writes. */
 	async sees(words: string | RegExp, within?: string) {
-		await this.until(`on the screen: ${words}`, async () => {
-			const text = await this.look(within);
-			return typeof words === "string" ? text.includes(words) : words.test(text);
-		});
+		await this.until(`on the screen: ${words}`, async () => has(await this.look(within), words));
 	}
 	async seesNo(words: string | RegExp, within?: string) {
-		await this.until(`gone from the screen: ${words}`, async () => {
-			const text = await this.look(within);
-			return !(typeof words === "string" ? text.includes(words) : words.test(text));
-		});
+		await this.until(`gone from the screen: ${words}`, async () => !has(await this.look(within), words));
 	}
-	/** What stands in the window, for whoever reads why a test failed. */
-	async told(): Promise<string> {
+	/** What stands in the window, for whoever reads why a test failed. The words come first: a busy machine takes seconds for the picture, or never draws it. */
+	async told(most = 10_000): Promise<string> {
+		const [front, look] = [await this.front(), await this.look()];
 		const file = join(tmpdir(), `ssl-studio-running-${basename(this.base).slice(-6)}.png`);
-		writeFileSync(file, await this.browser.shot());
-		const front = await this.front();
-		return `Keyboard: ${front.keyboard}. In front: ${front.dialogs.join(" | ") || "nothing"}. Notices: ${front.notices.join(" | ") || "none"}. Thrown: ${this.thrown.join(" | ") || "nothing"}\nPicture: ${file}\n${(await this.look()).slice(0, 9000)}`;
+		const picture = await Promise.race([this.browser.shot().then((shot) => (writeFileSync(file, shot), file)), sleep(most).then(() => `none within ${most / 1000} s`)]);
+		// Which one GitHub has is written nowhere else, and versions differ in when they let go of a greyed-out button.
+		const { product } = await this.browser.send("Browser.getVersion").catch(() => ({ product: "a browser that does not say its version" }));
+		return `In ${product}. Keyboard: ${front.keyboard}. In front: ${front.dialogs.join(" | ") || "nothing"}. Notices: ${front.notices.join(" | ") || "none"}. Thrown: ${this.thrown.join(" | ") || "nothing"}\nPicture: ${picture}\n${look.slice(0, 9000)}`;
 	}
 
 	// ------------------------------------------------------------ what is on the disk
@@ -826,15 +867,26 @@ const LAST_WORD = Number(process.env.SSL_STUDIO_LAST_WORD) || 112_000;
 /** Does the work, and fails with what was asked of the app last where that has not come to an end. */
 async function within(app: RunningApp, begun: number, work: (app: RunningApp) => Promise<void>) {
 	let last = "nothing yet";
+	// Where the time went: one step that does not end, or a machine on which every step takes long.
+	const start = Date.now() - begun;
+	const steps = new Map<string, { times: number; took: number }>();
+	const spent = () => `Its start took ${Math.round(start / 1000)} s${[...steps].filter(([, { times }]) => times).sort(([, a], [, b]) => b.took - a.took).slice(0, 6).map(([name, { times, took }]) => `, ${name} ${(took / 1000).toFixed(1)} s in ${times}`).join("")}.`;
+	const timed = (name: string, done: unknown) => {
+		if (!(done instanceof Promise)) return done;
+		const from = Date.now();
+		const step = steps.get(name) ?? { times: 0, took: 0 };
+		steps.set(name, step);
+		return done.finally(() => (step.times++, (step.took += Date.now() - from)));
+	};
 	const watched = new Proxy(app, {
 		get: (it, name) => {
 			const value = Reflect.get(it, name, it);
 			if (typeof value !== "function") return value;
-			return (...asked: unknown[]) => ((last = `${String(name)}(${asked.map((one) => (typeof one === "string" ? JSON.stringify(one) : typeof one === "function" ? "…" : String(one instanceof RegExp ? one : JSON.stringify(one)))).join(", ").slice(0, 300)})`), value.apply(it, asked));
+			return (...asked: unknown[]) => ((last = `${String(name)}(${asked.map((one) => (typeof one === "string" ? JSON.stringify(one) : typeof one === "function" ? "…" : String(one instanceof RegExp ? one : JSON.stringify(one)))).join(", ").slice(0, 300)})`), timed(String(name), value.apply(it, asked)));
 		},
 	});
 	let clock: Timer | undefined;
-	const say = async (no: (why: Error) => void) => no(new Error(`The time of this test is nearly up, and it is still at ${last}.\n${await Promise.race([app.told(), sleep(5000).then(() => "The page does not answer.")])}`));
+	const say = async (no: (why: Error) => void) => no(new Error(`The time of this test is nearly up, and it is still at ${last}. ${spent()}\n${await Promise.race([app.told(2500), sleep(6000).then(() => "The page does not answer.")])}`));
 	try {
 		await Promise.race([work(watched), new Promise<never>((_, no) => (clock = setTimeout(say, Math.max(0, LAST_WORD - (Date.now() - begun)), no)))]);
 	} finally {
