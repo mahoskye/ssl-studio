@@ -50,7 +50,10 @@ describe("the text git holds, with a part of the changes in it", () => {
 	test("[REQ-27] the changes of a text before do not fit the one after it", () => {
 		const changes = changesOf(before, after);
 		expect(fitTexts(changes, before, after)).toBe(true);
-		expect(fitTexts(changes, withChanges(before, after, [changes[0]!]), after)).toBe(true);
+		// One that was staged is none any more, also where the rest still stands in the same lines.
+		expect(fitTexts(changes, withChanges(before, after, [changes[0]!]), after)).toBe(false);
+		expect(fitTexts([{ from: 2, fromEnd: 3, to: 2, toEnd: 3 }], "a\nb\n", "a\nB\n")).toBe(true);
+		expect(fitTexts([{ from: 1, fromEnd: 2, to: 1, toEnd: 2 }, { from: 2, fromEnd: 3, to: 2, toEnd: 3 }], "A\nb\n", "A\nB\n")).toBe(false);
 		expect(fitTexts(changes, withChanges(before, after, [changes[1]!]), after)).toBe(false);
 		expect(fitTexts([], before, after)).toBe(false);
 	});

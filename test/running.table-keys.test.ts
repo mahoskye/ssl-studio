@@ -245,6 +245,8 @@ test("cells moved into another file go back in both files or in neither: when on
 	await app.open("gauges.csv");
 	await app.keys("mod+s");
 	await app.saved("gauges.csv", LEVELS.replace("G-03,1.1", ","));
+	// The app hears of it a moment after it is on the disk, and asks before it closes a file that is not saved.
+	await app.seesNo("unsaved changes");
 	await app.keys("mod+w");
 	await shows(app, ...MOVED);
 	await app.keys("mod+z");
@@ -269,7 +271,11 @@ test("cells moved into another file go back in both files or in neither: when on
 	await app.saved("old.csv", "Gauge,Level\nW-01,0.4\n");
 	await app.open("wells.csv");
 	await shows(app, "|12", "W-02|");
-	await app.keys("mod+s", "right", "mod+x");
+	await app.keys("mod+s");
+	// Before it marks a folder, too.
+	await app.saved("../store/wells.csv", "Well,Depth\n,12\nW-02\n");
+	await app.seesNo("unsaved changes");
+	await app.keys("right", "mod+x");
 	await app.click("store", RIGHT);
 	await app.click("Mark as Read-Only");
 	await app.open("old.csv");

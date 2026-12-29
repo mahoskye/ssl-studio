@@ -407,21 +407,38 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		return run;
 	};
 
+	type FilesOfRepository = { folder: ManagedWorkspaceFolder; git: Git; paths: string[] };
+	/**
+	 * The files that a step of git's is for, by the folder whose repository has them. A step names its repository
+	 * (`resolveRepoTarget`, `resolveGitForPath`) or its files, and nothing is ever done in another repository than the one that
+	 * is named: files of one within it are refused all together here, whether that one is open or not.
+	 */
+	const byRepository = async (files: readonly { folder: ManagedWorkspaceFolder; git: Git; full: string }[], unstage = false): Promise<FilesOfRepository[]> => {
+		const grouped = new Map<string, FilesOfRepository>();
+		for (const { folder, git, full } of files) {
+			const key = fileKey(folder.path);
+			if (!grouped.has(key)) grouped.set(key, { folder, git, paths: [] });
+			grouped.get(key)!.paths.push(full);
+		}
+		for (const { git, paths } of grouped.values()) {
+			const other = await git.repositoryWith(paths, unstage);
+			if (other) throw new Error(`“${basename(other.path)}” is in “${basename(other.folder)}”, a repository of its own${need().findFolderByRoot(other.folder) ? "" : " that is not open in this project"}. Nothing was done.`);
+		}
+		return [...grouped.values()];
+	};
 	/** A file is written over by git, or goes: its text as it was is kept in its local history first. */
-	const writtenOver = async (path: string, what: string, step: (git: Git, full: string, followed: boolean, guard: () => void) => Promise<void>): Promise<void> => {
+	const writtenOver = async (path: string, repoRoot: string | undefined, what: string, step: (git: Git, full: string, followed: boolean, guard: () => void) => Promise<void>): Promise<void> => {
 		const ws = need();
 		const full = ws.assertWritable(path, "discard");
 		rejectRoot(ws, full, "discard");
-		const owner = ws.ownerOf(full);
-		const g = requireGitForFolder(ws, owner);
+		const { folder: owner, git: g } = await resolveGitForPath(ws, full, repoRoot);
+		await byRepository([{ folder: owner, git: g, full }]);
 		const blocker = await findReadOnlyBlockerForRepo(ws, g, owner);
 		if (blocker) throw new Error(readOnlyRepoMessage(blocker, what));
 		await ws.alone(
 			full,
 			async () => {
-				if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(owner.path)) {
-					throw new Error("Workspace closed or changed.");
-				}
+				assertStillOpen(ws, owner);
 				ws.assertWritable(full, "discard");
 				rejectRoot(ws, full, "discard");
 				const blockerInside = await findReadOnlyBlockerForRepo(ws, g, owner);
@@ -434,9 +451,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				} catch (e: any) {
 					if (followed && e?.code !== "ENOENT") throw new Error(copyNotKept(basename(full), String(e?.message ?? e)));
 				}
-				if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(owner.path)) {
-					throw new Error("Workspace closed or changed.");
-				}
+				assertStillOpen(ws, owner);
 				ws.assertWritable(full, "discard");
 				let keptSnapshot = false;
 				if (text !== null) {
@@ -513,6 +528,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		host.emitPeer("agentThreadsChanged", { workspaceId: store.workspaceId, action, ...(threadId ? { threadId } : {}) });
 	};
 	class GitMutationGuardError extends Error {}
+	/** Before each step in a folder, also in the middle of one: another window may have taken the folder out of the project. */
+	const assertStillOpen = (ws: WorkspaceCollection, folder: ManagedWorkspaceFolder): void => {
+		if (disposed || workspace !== ws || ws.closed) throw new GitMutationGuardError("Workspace closed or changed.");
+		if (!ws.findFolderByRoot(folder.path)) throw new GitMutationGuardError(`“${folder.name}” is not in this project any more.`);
+	};
 	let selftestWriteSeq = 0;
 	let selftestQuitTimer: ReturnType<typeof setTimeout> | undefined;
 	const writeSelftestReport = async (path: string, report: object) => {
@@ -640,7 +660,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const primary = ws.primary;
 			return { ws, folder: primary, git: requireGitForFolder(ws, primary) };
 		}
-		const direct = ws.findFolderByRoot(repoRoot) ?? ws.findOwner(repoRoot);
+		const direct = ws.findFolderByRoot(repoRoot);
 		if (direct) return { ws, folder: direct, git: requireGitForFolder(ws, direct) };
 		const targetKey = fileKey(resolve(repoRoot));
 		const targetRealKey = fileKey(realPathBestEffort(repoRoot));
@@ -662,7 +682,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				return { ws, folder, git: g };
 			}
 		}
-		throw new Error(`outside the workspace: ${repoRoot}`);
+		// Also where it lies in a folder that is open: the repository of that one is another, and nobody has named it.
+		throw new Error(`“${basename(repoRoot)}” is not in this project any more. Nothing was done.`);
 	};
 	/** A step that changes which commit the folder stands on: not in a read-only folder, and the other windows hear of it. */
 	const changeBranches = async <R extends GitActionResult & { conflict?: boolean }>(repoRoot: string | undefined, what: string, step: (git: Git, guard: () => void) => Promise<R>, locked = false): Promise<GitActionResult & Partial<R>> => {
@@ -671,7 +692,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		const blocker = locked ? undefined : await findReadOnlyBlockerForRepo(ws, git, folder);
 		if (blocker) return { ok: false, message: readOnlyRepoMessage(blocker, what) } as GitActionResult & Partial<R>;
 		try {
-			const res = await step(git, () => (locked ? assertRepoOpenSync(ws, folder) : assertRepoMutableSync(ws, git, folder, what)));
+			const res = await step(git, () => (locked ? assertStillOpen(ws, folder) : assertRepoMutableSync(ws, git, folder, what)));
 			if (res.ok || res.conflict) emitPeerGitChanged(ws, { repoRoot: folder.path, diskChanged: true });
 			return res;
 		} catch (e: any) {
@@ -692,15 +713,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		targetGit: Git,
 		targetFolder: ManagedWorkspaceFolder,
 	): Promise<ManagedWorkspaceFolder | null> => {
-		if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(targetFolder.path)) {
-			throw new Error("Workspace closed or changed.");
-		}
+		assertStillOpen(ws, targetFolder);
 		const enclosing = ws.readOnlyOwner(targetFolder.path);
 		if (enclosing) return enclosing;
 		const top = await targetGit.repository();
-		if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(targetFolder.path)) {
-			throw new Error("Workspace closed or changed.");
-		}
+		assertStillOpen(ws, targetFolder);
 		const realTop = top ? realPathBestEffort(top) : null;
 		if (top) {
 			const topBlocker = ws.readOnlyOwner(top);
@@ -776,23 +793,44 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		targetFolder: ManagedWorkspaceFolder,
 		action: string,
 	): void => {
-		assertRepoOpenSync(ws, targetFolder);
+		assertStillOpen(ws, targetFolder);
 		const blocker = findReadOnlyBlockerForRepoSync(ws, targetGit, targetFolder);
 		if (blocker) throw new GitMutationGuardError(readOnlyRepoMessage(blocker, action));
 	};
-	const assertRepoOpenSync = (ws: WorkspaceCollection, targetFolder: ManagedWorkspaceFolder): void => {
-		if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(targetFolder.path)) {
-			throw new GitMutationGuardError("Workspace closed or changed.");
-		}
-	};
 	const readOnlyRepoMessage = (blocker: ManagedWorkspaceFolder, action: string) =>
 		`"${blocker.name}" is marked read-only. Unlock the folder to ${action}.`;
-	/** Validates a path inside the workspace, or (for staged rename `from` paths in a subdir repo) inside its enclosing git repo. */
+	/**
+	 * The folder of a file and its git; of a file that was renamed (a staged `from`) also above the folders that are open, in the
+	 * repository around them. A step on a row names the repository in whose list the row stands, by a folder of it
+	 * (`repoRoot`), and it is that one's: a folder within may be open as well, and have a repository of its own that follows
+	 * the file too. Where none is named it is the innermost folder's.
+	 */
 	const resolveGitForPath = async (
 		ws: WorkspaceCollection,
 		path: string,
+		repoRoot?: string,
 	): Promise<{ folder: ManagedWorkspaceFolder; git: Git; full: string }> => {
-		const owner = ws.findOwner(path);
+		const has = (folder: ManagedWorkspaceFolder): string | undefined => {
+			try {
+				return folder.files.inside(path);
+			} catch {
+				return undefined;
+			}
+		};
+		const named = repoRoot ? await resolveRepoTarget(repoRoot) : undefined;
+		const here = named && has(named.folder);
+		if (here) return { folder: named.folder, git: named.git, full: here };
+		if (named) {
+			// Several folders of the project may lie in one repository, and its list has the files of all of them.
+			const top = await named.git.repository();
+			for (const folder of [...ws.folders]) {
+				const full = has(folder);
+				if (!full || !top) continue;
+				const git = requireGitForFolder(ws, folder);
+				if ((await git.repository(true).catch(() => null)) === top) return { folder, git, full };
+			}
+		}
+		const owner = named ? null : ws.findOwner(path);
 		if (owner) {
 			return { folder: owner, git: requireGitForFolder(ws, owner), full: owner.files.inside(path) };
 		}
@@ -802,6 +840,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const g = requireGitForFolder(ws, folder);
 			let matched = false;
 			try {
+				if (named && (await g.repository()) !== (await named.git.repository())) continue;
 				matched = await g.isStagedRenameSource(path);
 			} catch {
 				// Broken or live-removed folder must not abort rename-source lookup across remaining folders (C3-P2-1).
@@ -989,10 +1028,14 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			if (!isStale()) host.emit("fileChanged", { path: changed });
 		}, () => {
 			if (!isStale()) host.emit("gitChanged", { outside: true });
-		}, (folder, why) => {
+		}, () => {
+			if (!isStale()) host.emit("unwatched", { folders: nextWs.unwatched });
+		}, (folders) => {
 			if (isStale()) return;
-			host.emit("output", { channel: "studio", level: "warn", text: `Not every change in ${folder} is told of by the system: ${why}${process.platform === "linux" ? ". How much one user may watch is set by fs.inotify.max_user_watches and fs.inotify.max_user_instances" : ""}.` });
-			host.emit("unwatched", { folders: nextWs.unwatched });
+			for (const path of folders) host.emit("folderReplaced", { path });
+			// Told to forget the folder and to read it again, the language server forgets the open scripts in it, and while it reads
+			// it renames in the files that it has read so far. One that starts knows all afterwards, and until then it refuses.
+			void api.lspRestart().catch((e) => console.error(`The language server was not started anew for a folder that was replaced: ${e?.message ?? e}`));
 		});
 
 		const snapshot = nextWs.toWorkspace();
@@ -1503,9 +1546,9 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		read: async (path) => need().read(path),
 		watchAgain: async () => {
 			const ws = need();
-			if (!ws.unwatched.length) return;
-			ws.watchAgain();
-			if (!ws.unwatched.length) host.emit("unwatched", { folders: [] });
+			const late = ws.unwatched.length > 0;
+			await ws.watchAgain();
+			if (late && workspace === ws && !ws.unwatched.length) host.emit("unwatched", { folders: [] });
 		},
 		sizes: async (paths) => {
 			const ws = need();
@@ -1772,14 +1815,14 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			}
 			return liveOut;
 		},
-		gitBase: async (path, from) => {
+		gitBase: async (path, from, repoRoot) => {
 			const ws = need();
-			const { git, full } = await resolveGitForPath(ws, path);
+			const { git, full } = await resolveGitForPath(ws, path, repoRoot);
 			return git.base(full, from);
 		},
-		gitLog: async (path, limit) => {
+		gitLog: async (path, limit, repoRoot) => {
 			if (disposed || !workspace || workspace.closed) return [];
-			const { git, full } = await resolveGitForPath(workspace, path);
+			const { git, full } = await resolveGitForPath(workspace, path, repoRoot);
 			return git.log(full, limit);
 		},
 		gitTicketLog: async (ticketKey, limit, repoRoot) => {
@@ -1816,10 +1859,10 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				throw e;
 			}
 		},
-		gitShow: async (path, sha, repoPath) => {
+		gitShow: async (path, sha, repoPath, repoRoot) => {
 			if (disposed || !workspace || workspace.closed) return null;
-			const { git, full } = await resolveGitForPath(workspace, path);
-			return git.show(full, sha, repoPath);
+			const { git, full } = await resolveGitForPath(workspace, path, repoRoot);
+			return git.show(full, sha, repoPath ?? undefined);
 		},
 		gitDiff: async (options) => {
 			if (disposed || !workspace || workspace.closed) return "";
@@ -1874,14 +1917,15 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const { git } = await resolveRepoTarget(repoRoot);
 			return git.ownChanges(of);
 		},
-		gitCommitFile: async (path, sha, repoPath, since) => {
+		gitCommitFile: async (path, sha, repoPath, since, repoRoot) => {
 			if (disposed || !workspace || workspace.closed) return { before: null, after: null };
-			const { git, full } = await resolveGitForPath(workspace, path);
-			return git.commitFile(full, sha, repoPath, since);
+			const { git, full } = await resolveGitForPath(workspace, path, repoRoot);
+			// What the page leaves out before another argument comes as null.
+			return git.commitFile(full, sha, repoPath ?? undefined, since ?? undefined);
 		},
-		gitBlameLine: async (path, line) => {
+		gitBlameLine: async (path, line, repoRoot) => {
 			if (disposed || !workspace || workspace.closed) return null;
-			const { git, full } = await resolveGitForPath(workspace, path);
+			const { git, full } = await resolveGitForPath(workspace, path, repoRoot);
 			return git.blameLine(full, line);
 		},
 		gitBranches: async (repoRoot) => {
@@ -1914,7 +1958,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				if (blocker) return { ok: false, message: readOnlyRepoMessage(blocker, "modify the Git stash") };
 			}
 			try {
-				for (const path of options?.paths ?? []) ws.assertWritable(path);
+				await byRepository((options?.paths ?? []).map((path) => ({ folder, git, full: ws.assertWritable(path) })));
 				const res = await git.stash(action, message, guard, options);
 				const mutated =
 					action === "push"
@@ -1942,7 +1986,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const through = step === "fetch" || (step === "pull" && options?.locked === true);
 			const blocker = through ? undefined : await findReadOnlyBlockerForRepo(ws, git, folder);
 			if (blocker) return { ok: false, message: readOnlyRepoMessage(blocker, what) };
-			const guard = () => (through ? assertRepoOpenSync(ws, folder) : assertRepoMutableSync(ws, git, folder, what));
+			const guard = () => (through ? assertStillOpen(ws, folder) : assertRepoMutableSync(ws, git, folder, what));
 			try {
 				const res = step === "fetch" ? await git.fetch(guard) : step === "pull" ? await git.pull(options, guard) : await git.push(options, guard);
 				// A pull that stopped at a conflict has changed the files too.
@@ -1974,64 +2018,44 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			emitPeerGitChanged(ws, { repoRoot: folder.path });
 			return out;
 		},
-		gitStage: async (paths) => {
+		gitStage: async (paths, repoRoot) => {
 			const ws = need();
-			const grouped = new Map<string, { folder: ManagedWorkspaceFolder; git: Git; paths: string[] }>();
-			for (const p of paths) {
-				const full = ws.assertWritable(p);
-				rejectRoot(ws, full, "stage");
-				const owner = ws.ownerOf(full);
-				const k = fileKey(owner.path);
-				let bucket = grouped.get(k);
-				if (!bucket) {
-					bucket = { folder: owner, git: requireGitForFolder(ws, owner), paths: [] };
-					grouped.set(k, bucket);
-				}
-				bucket.paths.push(full);
-			}
-			for (const bucket of grouped.values()) {
-				if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(bucket.folder.path)) {
-					throw new Error("Workspace closed or changed.");
-				}
+			for (const path of paths) rejectRoot(ws, ws.assertWritable(path), "stage");
+			const files: Awaited<ReturnType<typeof resolveGitForPath>>[] = [];
+			for (const path of paths) files.push(await resolveGitForPath(ws, path, repoRoot));
+			for (const bucket of await byRepository(files)) {
+				assertStillOpen(ws, bucket.folder);
 				const blocker = await findReadOnlyBlockerForRepo(ws, bucket.git, bucket.folder);
 				if (blocker) throw new Error(readOnlyRepoMessage(blocker, "stage changes"));
 				await bucket.git.stage(bucket.paths, () => assertRepoMutableSync(ws, bucket.git, bucket.folder, "stage changes"));
 				emitPeerGitChanged(ws, { repoRoot: bucket.folder.path });
 			}
 		},
-		gitUnstage: async (paths) => {
+		gitUnstage: async (paths, repoRoot) => {
 			const ws = need();
-			const grouped = new Map<string, { folder: ManagedWorkspaceFolder; git: Git; paths: string[] }>();
+			const files: Awaited<ReturnType<typeof resolveGitForPath>>[] = [];
 			for (const p of paths) {
 				if (disposed || workspace !== ws || ws.closed) throw new Error("Workspace closed or changed.");
-				const resolved = await resolveGitForPath(ws, p);
+				const resolved = await resolveGitForPath(ws, p, repoRoot);
 				rejectRoot(ws, resolved.full, "unstage");
 				if (ws.isInside(resolved.full)) ws.assertWritable(resolved.full);
-				const k = fileKey(resolved.folder.path);
-				let bucket = grouped.get(k);
-				if (!bucket) {
-					bucket = { folder: resolved.folder, git: resolved.git, paths: [] };
-					grouped.set(k, bucket);
-				}
-				bucket.paths.push(resolved.full);
+				files.push(resolved);
 			}
-			for (const bucket of grouped.values()) {
-				if (disposed || workspace !== ws || ws.closed || !ws.findFolderByRoot(bucket.folder.path)) {
-					throw new Error("Workspace closed or changed.");
-				}
+			for (const bucket of await byRepository(files, true)) {
+				assertStillOpen(ws, bucket.folder);
 				const blocker = await findReadOnlyBlockerForRepo(ws, bucket.git, bucket.folder);
 				if (blocker) throw new Error(readOnlyRepoMessage(blocker, "unstage changes"));
 				await bucket.git.unstage(bucket.paths, () => assertRepoMutableSync(ws, bucket.git, bucket.folder, "unstage changes"));
 				emitPeerGitChanged(ws, { repoRoot: bucket.folder.path });
 			}
 		},
-		gitStageParts: async (path, parts) => {
+		gitStageParts: async (path, parts, repoRoot) => {
 			const ws = need();
 			const what = parts.unstage ? "unstage changes" : "stage changes";
 			const full = ws.assertWritable(path);
 			rejectRoot(ws, full, parts.unstage ? "unstage" : "stage");
-			const owner = ws.ownerOf(full);
-			const g = requireGitForFolder(ws, owner);
+			const { folder: owner, git: g } = await resolveGitForPath(ws, full, repoRoot);
+			await byRepository([{ folder: owner, git: g, full }]);
 			const blocker = await findReadOnlyBlockerForRepo(ws, g, owner);
 			if (blocker) throw new Error(readOnlyRepoMessage(blocker, what));
 			await g.stageParts(full, parts, () => assertRepoMutableSync(ws, g, owner, what));
@@ -2047,17 +2071,17 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		},
 		// A discard and a trash wait for a save of the file that is under way, and the saves asked for after them
 		// wait in turn: thrown away in the middle of a save, the file would have come back.
-		gitDiscard: (path) =>
-			writtenOver(path, "discard changes", async (git, full, followed, guard) => {
+		gitDiscard: (path, repoRoot) =>
+			writtenOver(path, repoRoot, "discard changes", async (git, full, followed, guard) => {
 				if (followed) return git.discard(full, guard);
 				guard();
 				await host.trash(full);
 			}),
-		gitSides: async (path) => {
-			const { git, full } = await resolveGitForPath(need(), path);
+		gitSides: async (path, repoRoot) => {
+			const { git, full } = await resolveGitForPath(need(), path, repoRoot);
 			return git.sides(full);
 		},
-		gitTakeSide: (path, side) => writtenOver(path, "settle a conflict", (git, full, _followed, guard) => git.takeSide(full, side, guard)),
+		gitTakeSide: (path, side, repoRoot) => writtenOver(path, repoRoot, "settle a conflict", (git, full, _followed, guard) => git.takeSide(full, side, guard)),
 		trash: async (path) => {
 			const ws = need();
 			const full = ws.assertWritable(path, "trash");

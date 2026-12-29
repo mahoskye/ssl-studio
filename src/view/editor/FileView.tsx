@@ -38,8 +38,8 @@ export function markdownEmbedForPath(path: string): string {
 function SidesOfConflict(props: { path: string }) {
 	const file = () => conflictWithoutMarks(props.path);
 	const [sides] = createAsyncQuery(
-		() => (file() ? ([props.path, gitVersion(), state.kindVersion] as const) : false),
-		([path]) => backend.gitSides(path),
+		() => (file() ? ([props.path, file()!.root, gitVersion(), state.kindVersion] as const) : false),
+		([path, root]) => backend.gitSides(path, root),
 	);
 	const shown = () => (sides()?.folder === "current" ? "What is in the folder now is the one from here." : sides()?.folder === "incoming" ? "What is in the folder now is the one that comes in." : sides() ? "What is in the folder now is neither of the two: stage it to keep it." : "");
 	const size = (side: "current" | "incoming") => {

@@ -3852,7 +3852,7 @@ export async function heldFromBefore(to: string): Promise<boolean> {
 }
 
 /** A file or folder went to the trash: its tabs close, except those holding edits nobody saved. */
-export function fileRemoved(removed: string) {
+export function fileRemoved(removed: string, how = `moved to ${OS.theBin}`) {
 	removed = canonical(removed);
 	if (isCallGraphScriptPath(removed)) scriptsChanged.fire(removed);
 	if (/\.plan\.md$/i.test(removed)) {
@@ -3869,7 +3869,7 @@ export function fileRemoved(removed: string) {
 			setState((s) => {
 				s.conflicts[path] = "gone";
 			});
-			notifyMarked("gone", [path], `${baseName(path)} was moved to ${OS.theBin}. Its unsaved edits are still open: save to put the file back.`);
+			notifyMarked("gone", [path], `${baseName(path)} was ${how}. Its unsaved edits are still open: save to put the file back.`);
 			continue;
 		}
 		// From the last group back: a group left empty goes, and those after it move up a place.
@@ -4296,7 +4296,8 @@ export const historyChanged = (() => {
 
 /**
  * Notifies Call Graph when a workspace SSL/DS script changes on disk via local save,
- * move/copy, removal, or WebSocket peer/watcher `fileChanged` (`C3-BG-Q1` Option A).
+ * move/copy, removal, or WebSocket peer/watcher `fileChanged` (`C3-BG-Q1` Option A), and
+ * with the folder's own path when a folder of the project was replaced, with all scripts in it.
  * Filters out `.ssl-studio/` scratch files, non-script docs/configs, external paths,
  * and stale events from earlier workspace epochs.
  */
@@ -4304,8 +4305,8 @@ export const scriptsChanged = (() => {
 	const listeners = new Set<(info: { path: string; epoch: number }) => void>();
 	return {
 		fire: (path: string, epoch = workspaceResetEpoch()) => {
-			if (!path || !isCallGraphScriptPath(path)) return;
 			const ws = snapshot(state).workspace;
+			if (!path || !(isCallGraphScriptPath(path) || workspaceFolders(ws).some((folder) => canonical(folder.path) === canonical(path)))) return;
 			if (!ws || epoch !== workspaceResetEpoch() || !isInsideWorkspace(path, ws)) return;
 			const payload = { path: canonical(path), epoch };
 			for (const l of listeners) l(payload);
@@ -4597,6 +4598,18 @@ function scheduleWatcherTreeRefresh(root: string | undefined, epoch = workspaceR
 }
 
 on("fileChanged", ({ path }) => fileChangedOnDisk(path, { deferTree: true }));
+/**
+ * Another folder stands in the place of one of the project, or none. Of what is in it no file is told of by itself: what was
+ * read of one is read again, as it is wanted. The language server is started anew by who tells this, and knows it from there.
+ */
+on("folderReplaced", ({ path }) => {
+	invalidateImageCache();
+	bumpPlanDocVersion();
+	scriptsChanged.fire(path);
+	void fileChangedOnDisk(path, { deferTree: true });
+	for (const own of ["settings.json", "project.toml"]) void fileChangedOnDisk(`${path}/.ssl-studio/${own}`, { deferTree: true });
+	const started = session.onReady(() => (started(), recheckPlans()));
+});
 on("historyChanged", ({ path }) => {
 	historyChanged.fire(path ? canonical(path) : "");
 });
@@ -4671,6 +4684,7 @@ export async function fileChangedOnDisk(changed: string, options?: { deferTree?:
 		scriptsChanged.fire(path, startEpoch);
 		recheckPlans();
 	};
+	const before = doc?.savedVersion;
 	let file;
 	try {
 		file = await backend.read(path);
@@ -4703,6 +4717,8 @@ export async function fileChangedOnDisk(changed: string, options?: { deferTree?:
 	) {
 		return;
 	}
+	// It was saved here while it was read: this can be the text from before that, and it is read again.
+	if (doc && docs.get(path) === doc && doc.savedVersion !== before) return fileChangedOnDisk(path, { treeAfter: true });
 	told(true);
 	// It may have been let go, or moved away, while the file was read.
 	if (!doc || docs.get(path) !== doc || doc.model.isDisposed()) return;

@@ -102,6 +102,27 @@ export function cellsMade(call: () => unknown): number {
 }
 
 /**
+ * How many characters of `text` a call goes through with `indexOf`, which is all the work of a scanner made of it. It is over in
+ * a few steps of the clock of Windows, which says nothing then. A scanner made another way is counted as Infinity: ask for the
+ * growth of that one.
+ */
+export function charactersSearched(text: string, call: (text: string) => unknown): number {
+	const { indexOf } = String.prototype;
+	let searched = 0;
+	String.prototype.indexOf = function (this: string, words: string, from = 0) {
+		const at = indexOf.call(this, words, from);
+		searched += (at < 0 ? this.length : at + words.length) - from;
+		return at;
+	};
+	try {
+		call(text);
+	} finally {
+		String.prototype.indexOf = indexOf;
+	}
+	return searched || Infinity;
+}
+
+/**
  * How many matches of a regular expression a search begins when its time is up as soon as the first one has ended: the
  * clock that the app reads is put on by an hour then. One, where the clock is looked at before the next.
  */

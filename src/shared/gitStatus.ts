@@ -28,6 +28,8 @@ export type GitFile = {
 	settled?: true;
 	/** For a list of changes (CHANGES.md): the tickets that its new lines begin with, of what is staged and of what is not. */
 	begins?: { staged: string[]; unstaged: string[] };
+	/** The folder of the project in whose repository's list it stands: each step on it is that repository's (src/view/git.ts). */
+	root?: string;
 };
 
 export type GitStatus = {

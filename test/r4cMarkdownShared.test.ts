@@ -43,7 +43,7 @@ import {
 } from "../src/shared/markdownTables";
 import { isInside, relativeTo } from "../src/shared/paths";
 import { toggled } from "./toggled";
-import { growth, LINEAR } from "./growth";
+import { charactersSearched, growth, LINEAR } from "./growth";
 
 describe("Round 4C — paths.ts containment & traversal hardening", () => {
 	test("isInside collapses . and .. segments so path traversal returns false", () => {
@@ -75,7 +75,8 @@ describe("Round 4C — htmlComments.ts linear scanner & prose protection", () =>
 		expect(isStandaloneHtmlComment(payload(100))).toBe(false);
 
 		const unclosed = (n: number) => "<!--".repeat(n);
-		expect(growth(unclosed, closedHtmlCommentSpans)).toBeLessThan(LINEAR);
+		// Once for where the first begins, and once for its end, which is nowhere.
+		expect(charactersSearched(unclosed(2000), closedHtmlCommentSpans)).toBeLessThanOrEqual(2 * unclosed(2000).length);
 		expect(closedHtmlCommentSpans(unclosed(2000))).toEqual([]);
 	});
 });

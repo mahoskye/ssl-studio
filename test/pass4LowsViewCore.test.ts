@@ -1377,6 +1377,42 @@ describe("What is said goes when it is no longer so, and what is left unsaved is
 		expect(standing()).toEqual([]);
 	});
 
+	test("what was read of a file before it was saved once more does not come back into it", async () => {
+		const files = disk({ [A]: { text: "one\n", mtime: 1 } });
+		await openAll(A);
+		typeInto(A, "x");
+		expect(await save(A)).toBe(true);
+		const { model } = documents.get(A)!;
+		const quick = rpcHandler;
+		/** The file is read for a change that was told of, and is saved again before the answer to that comes. */
+		const savedMeanwhile = async (letter: string, then = () => {}) => {
+			let come = () => {};
+			const asked = new Promise<void>((is) => {
+				rpcHandler = (method, args) => {
+					const answer = quick(method, args);
+					if (method !== "read") return answer;
+					rpcHandler = quick;
+					is();
+					return new Promise((done) => (come = () => done(answer)));
+				};
+			});
+			const seen = fileChangedOnDisk(A);
+			await asked;
+			typeInto(A, letter);
+			expect(await save(A)).toBe(true);
+			const version = model.getAlternativeVersionId();
+			then();
+			come();
+			await seen;
+			return model.getAlternativeVersionId() === version;
+		};
+		// Not put in and out again either: what was chosen, and what can be done again, would be gone.
+		expect([await savedMeanwhile("y"), model.getValue(), files[A]!.text]).toEqual([true, "yxone\n", "yxone\n"]);
+		// What another program writes meanwhile is seen all the same.
+		await savedMeanwhile("z", () => (files[A] = { text: "other\n", mtime: 50 }));
+		expect(model.getValue()).toBe("other\n");
+	});
+
 	test("that a file changed on disk is on its tab, and its notice goes when it was read; that it is gone stays", async () => {
 		const files = disk({ [A]: { text: "one\n", mtime: 1 }, [B]: { text: "two\n", mtime: 1 } });
 		await openAll(A, B);
