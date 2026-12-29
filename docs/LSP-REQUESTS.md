@@ -701,3 +701,31 @@ mahoskye/starlims-lsp#410, L27 as #411.
   the same. So a flow chart cannot tell that its code reads the wrong gauge.
 - **Wanted:** one edge, to the file of the category that is written. Where that one does not
   exist, `resolved: false`, as asked for in L29.
+
+### L34: hints that name the dispatcher's parameters (found on 2026-12-25, not filed yet)
+
+- **Now:** `ExecFunction("Rain.Gauge.Read", {sGauge, dDay})` is hinted with `sName:` and
+  `aParameters:`, the same two words on every such line, and `DoProc` with two of its own.
+  They stay whatever the least number of parameters is set to.
+- **Wanted:** where the target is known, the names of its own parameters before the values in
+  the list (`sGauge:`, `dDay:`), and no hint for the dispatcher's two. Where it is not known,
+  none.
+
+### L35: size notes in a script of tests (found on 2026-12-25, not filed yet)
+
+- **Now:** `script_size_review` tells a script with more than 12 procedures to check what it is
+  responsible for. A script of tests has one small procedure for each case, and is told so
+  as it should be growing.
+- **Wanted:** a setting for scripts to which the count of procedures does not apply, by a pattern
+  of their path, or the count left out where the procedures are short. Whether the style guide
+  wants the exception is for the guide to say first.
+
+### L36: findings for files that are not open (found on 2026-12-25, not filed yet)
+
+- **Now:** after a procedure is split off or renamed by hand, `unknown_procedure` and
+  `unknown_method` tell of the calls left behind only in files that are open. The callers in
+  closed scripts are listed nowhere. A field of a class that is gone is told of in no file.
+- **Wanted:** on request, the findings of the workspace's closed files, at least those that
+  depend on other files (`workspace/diagnostic`, or a request of its own that can be stopped
+  and answers in parts). And a finding for `Me:sField` where the class and its base have no
+  such field, silent where the base is not known.
