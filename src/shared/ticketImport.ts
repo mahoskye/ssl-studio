@@ -213,8 +213,13 @@ export type ImportedTicket = {
 	comments?: TicketComment[];
 };
 
+/** What of a ticket an export may have no column or field for. */
+export type TicketPart = Exclude<keyof ImportedTicket, "key" | "title">;
+
 export type Imported = {
 	tickets: ImportedTicket[];
+	/** What no ticket of the export has a column or a field for: it says nothing of it, while an empty one says that there is none. */
+	unsaid?: TicketPart[];
 	/** Rows or entries with no key or no title: not tickets. */
 	skipped: number;
 	/** Entries that are pull requests: a system that lists them among its issues gives them out together. */
@@ -571,6 +576,22 @@ export function ticketsFromTable(table: Table, { names = false }: ImportOptions 
 			}),
 		),
 	];
+	const columns: Record<TicketPart, readonly number[]> = {
+		status: [status],
+		type: [type],
+		release: releaseGroups.flat(),
+		priority: [priorityCol],
+		due: [dueCol],
+		tags: tagCols,
+		source: [source],
+		parent: parents,
+		related: relatedCols,
+		blocks: blocksCols,
+		blockedBy: blockedByCols,
+		description: [description],
+		acceptanceCriteria: [acceptance],
+		comments: commentCols,
+	};
 	let asTheyStand = 0;
 	const tickets: ImportedTicket[] = [];
 	let skipped = 0;
@@ -611,8 +632,28 @@ export function ticketsFromTable(table: Table, { names = false }: ImportOptions 
 			...(comments.length ? { comments } : {}),
 		});
 	}
-	return { tickets, skipped, ...(unread.length ? { unread } : {}), ...(asTheyStand ? { asTheyStand } : {}) };
+	return { tickets, skipped, unsaid: unsaidOf(columns, (at) => at >= 0), ...(unread.length ? { unread } : {}), ...(asTheyStand ? { asTheyStand } : {}) };
 }
+
+/** The parts of a ticket that are read from nothing that the export has. */
+const unsaidOf = <T>(from: Record<TicketPart, readonly T[]>, isThere: (each: T) => boolean) => (Object.keys(from) as TicketPart[]).filter((part) => !from[part].some(isThere));
+/** The fields of an API's issue that each part of a ticket is read from. */
+const FIELDS: Record<TicketPart, readonly string[]> = {
+	status: ["status", "state", "state_reason", "stateReason"],
+	type: ["issuetype", "type"],
+	release: ["fixVersions", "fixVersion", "release", "milestone", "sprint", "iterationPath", "System.IterationPath"],
+	priority: ["priority", "severity"],
+	due: ["duedate", "dueDate", "due_date", "due", "Microsoft.VSTS.Scheduling.DueDate"],
+	tags: ["labels", "tags", "components"],
+	source: ["html_url", "url", "self"],
+	parent: ["parent", "epic", "epicLink"],
+	related: ["issuelinks", "subtasks", "sub-tasks", "related"],
+	blocks: ["issuelinks"],
+	blockedBy: ["issuelinks"],
+	description: ["description", "body", "details"],
+	acceptanceCriteria: [],
+	comments: ["comment", "comments"],
+};
 
 /** A description as text: text as it is, a tree of nodes (a rich-text document) written as Markdown. */
 const flat = (value: unknown): string => (typeof value === "string" ? value : isAdf(value) ? adfToMarkdown(value) : "");
@@ -659,6 +700,7 @@ export function ticketsFromJson(value: unknown, { names = false }: ImportOptions
 	const list = Array.isArray(value) ? value : value && typeof value === "object" && Array.isArray((value as { issues?: unknown }).issues) ? (value as { issues: unknown[] }).issues : value && typeof value === "object" ? [value] : [];
 	if (!list.length) return { tickets: [], skipped: 0, problem: "It holds no issues: neither a list, nor an object with a key or a list named issues." };
 	const tickets: ImportedTicket[] = [];
+	const given = new Set<string>();
 	let skipped = 0;
 	let pulls = 0;
 	for (const entry of list) {
@@ -675,6 +717,7 @@ export function ticketsFromJson(value: unknown, { names = false }: ImportOptions
 			skipped++;
 			continue;
 		}
+		for (const name of [...Object.keys(issue), ...Object.keys(fields)]) given.add(name);
 		// Parent: prefer `fields.parent`, then Jira Server/DC `fields.epic` / `fields.epicLink` / epic custom field string matching the same key prefix.
 		const ownPrefix = /^([A-Za-z][A-Za-z0-9_]*)-/.exec(own)?.[1]?.toLowerCase() ?? "";
 		let epicFallback = keyOf(fields.epic ?? fields.epicLink);
@@ -772,14 +815,14 @@ export function ticketsFromJson(value: unknown, { names = false }: ImportOptions
 			...(comments.length ? { comments } : {}),
 		});
 	}
-	return { tickets, skipped, ...(pulls ? { pulls } : {}) };
+	return { tickets, skipped, unsaid: unsaidOf(FIELDS, (name) => given.has(name)), ...(pulls ? { pulls } : {}) };
 }
 
 /** What an import came to, in a sentence. */
-export function importSummary(counts: { made: number; updated: number; same: number; kept?: number; skipped: number; pulls?: number }): string {
+export function importSummary(counts: { made: number; updated: number; same: number; /** Changed here since they were taken in, and not there. */ own?: number; kept?: number; skipped: number; pulls?: number }): string {
 	const n = (count: number, what: string) => (count ? `${count} ${what}` : "");
-	const parts = [n(counts.made, "new"), n(counts.updated, "updated"), n(counts.same, "as they were"), n(counts.kept ?? 0, "kept as yours, where the export differs")].filter(Boolean);
-	const total = counts.made + counts.updated + counts.same + (counts.kept ?? 0);
+	const parts = [n(counts.made, "new"), n(counts.updated, "updated"), n(counts.same, "as they were"), n(counts.own ?? 0, "changed only here"), n(counts.kept ?? 0, "kept as yours, where the export differs")].filter(Boolean);
+	const total = counts.made + counts.updated + counts.same + (counts.own ?? 0) + (counts.kept ?? 0);
 	const pulls = counts.pulls ? ` ${counts.pulls} pull ${counts.pulls === 1 ? "request was" : "requests were"} passed over: a change is not a ticket.` : "";
 	if (!total) return `${counts.skipped ? `No tickets: ${counts.skipped} ${counts.skipped === 1 ? "row has" : "rows have"} no key or no title.` : "No tickets there."}${pulls}`;
 	return `${total} ${total === 1 ? "ticket" : "tickets"}: ${parts.join(", ")}.${counts.skipped ? ` ${counts.skipped} without a key or a title ${counts.skipped === 1 ? "was" : "were"} passed over.` : ""}${pulls}`;

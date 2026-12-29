@@ -10,6 +10,7 @@ import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
+import { openSearchPanel, search, SearchQuery, setSearchQuery } from "@codemirror/search";
 import { EditorSelection, EditorState, RangeSet, type Transaction } from "@codemirror/state";
 import { allAnswered } from "./late";
 
@@ -138,7 +139,7 @@ if (typeof (globalThis as any).location === "undefined") {
 }
 
 const { connect, disconnectForTest } = await import("../src/view/backend");
-const { liveBlockField, liveCallbacksFacet, refreshLiveEffect, settleFolds } = await import("../src/view/editor/cmLivePlugin");
+const { flowField, liveBlockField, liveCallbacksFacet, readOnlyModeFacet, refreshLiveEffect, settleFolds } = await import("../src/view/editor/cmLivePlugin");
 const { pressBecomes, renderedKeepsStyle, RENDERED_PURIFY_CONFIG, styleWithoutFetches } = await import("../src/view/editor/cmLiveShared");
 const { hydrateImagesInElement, invalidateImageCache, pictureDrawnAgain, rehydrateImages } = await import("../src/view/editor/imageResolve");
 const { setState } = await import("../src/view/state");
@@ -910,5 +911,30 @@ describe("rendered Markdown: media does not start by itself, and a style fetches
 		expect(shared).toContain('renderedSanitizer.addHook("uponSanitizeAttribute", (_node, data) => renderedKeepsStyle(data));');
 		// Never on the one every other caller shares, as for the checkbox rule.
 		expect(shared).not.toContain("DOMPurify.addHook(");
+	});
+});
+
+describe("the lines of a paragraph", () => {
+	const doc = "Before\n![The staff](staff.svg)\nafter\nit";
+	const flows = (read: boolean) => {
+		const state = EditorState.create({ doc, extensions: [markdown({ base: markdownLanguage }), liveCallbacksFacet.of({ filePath: () => "/w/docs/note.md" } as any), readOnlyModeFacet.of(read), liveBlockField, flowField] });
+		const found: string[] = [];
+		state.field(flowField).between(0, doc.length, (from, to) => void found.push(doc.slice(from - 5, to + 2)));
+		return found;
+	};
+	test("are as they are written in Live, and flow together in Read but for a picture that stands on one", () => {
+		expect(flows(false)).toEqual([]);
+		expect(flows(true)).toEqual(["after\nit"]);
+	});
+	test("flow together over a picture that is shown as text, as when its name is looked for", () => {
+		const view: any = {
+			state: EditorState.create({ doc, extensions: [markdown({ base: markdownLanguage }), search(), liveCallbacksFacet.of({ filePath: () => "/w/docs/note.md" } as any), readOnlyModeFacet.of(true), liveBlockField, flowField] }),
+			dispatch: (...specs: any[]) => (view.state = view.state.update(...specs).state),
+		};
+		const flowing = () => (view.state.field(flowField) as RangeSet<any>).size;
+		expect(flowing()).toBe(1);
+		view.dispatch({ effects: setSearchQuery.of(new SearchQuery({ search: "staff.svg" })) });
+		openSearchPanel(view);
+		expect(flowing()).toBe(3);
 	});
 });

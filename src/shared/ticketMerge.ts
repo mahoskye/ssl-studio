@@ -4,7 +4,7 @@ import { marked } from "marked";
 import { addToFrontMatterList, bodyOffset, frontMatter, many, one, withFrontMatter } from "./frontMatter";
 import { closedFences } from "./catalog";
 import { PROMPTS, toneOf } from "./projectDocs";
-import { criteriaOf, type ImportedTicket, type TicketComment } from "./ticketImport";
+import { criteriaOf, type ImportedTicket, type TicketComment, type TicketPart } from "./ticketImport";
 
 export type TicketMerge = {
 	text: string;
@@ -247,7 +247,16 @@ function askedAnew(text: string): string {
 	return toneOf(status) === "done" ? `${status}, and what it asks has changed` : "";
 }
 
-export function mergedTicket(was: string, ticket: ImportedTicket): TicketMerge {
+/** The ticket with what is asked under a heading of its own, before the first one of its level. */
+function withAsked(text: string, said: string): string {
+	const first = section(text, /^## /);
+	const at = first ? text.lastIndexOf("\n", first.from - 2) + 1 : text.length;
+	const rest = text.slice(at);
+	return `${text.slice(0, at).trimEnd()}\n\n## What is asked\n\n${said}\n${rest ? `\n${rest}` : ""}`;
+}
+
+/** `changedThere`: what the ticket holds is what the export has changed since it was last taken in (`changedSince`). */
+export function mergedTicket(was: string, ticket: ImportedTicket, changedThere = false): TicketMerge {
 	const { values } = frontMatter(was);
 	const changes: string[] = [];
 	const unset: string[] = [];
@@ -284,9 +293,16 @@ export function mergedTicket(was: string, ticket: ImportedTicket): TicketMerge {
 		const have = new Set(many(values[field]).map((key) => key.toLowerCase()));
 		for (const key of keys ?? []) if (!have.has(key.toLowerCase())) kept(field, addToFrontMatterList(now, field, key), `${field}: + ${key}`);
 	}
-	// Under its own heading only: a ticket that was laid out another way keeps its words.
+	// Under its own heading only: a ticket that was laid out another way keeps its words. That others are asked for now is
+	// told all the same, and they come in beside those.
 	const said = ticket.description.trim();
 	const asked = said ? section(now, ASKED) : null;
+	const isBeside = Boolean(said) && !asked && changedThere && !asWords(now).includes(asWords(said));
+	if (isBeside) {
+		now = withAsked(now, said);
+		changes.push('description, under a new "What is asked"');
+		fieldsOnly = false;
+	}
 	if (asked && asWords(now.slice(asked.from, asked.to)) !== asWords(said)) {
 		const blank = now.slice(asked.from, asked.to).includes(PROMPTS.ticket);
 		const rest = now.slice(asked.to);
@@ -312,7 +328,7 @@ export function mergedTicket(was: string, ticket: ImportedTicket): TicketMerge {
 	// Said where this brings it about: a state that finishes the ticket, or a criterion that is new or changed.
 	const tells = changes.some((change) => /^status: | criteri(?:on|a) (?:new|changed)$/.test(change));
 	// Finished here before: one that comes in finished, with other words for what was asked, was finished by them.
-	const anew = changes.includes("description") && askedAnew(was) ? askedAnew(now) : "";
+	const anew = (isBeside || changes.includes("description")) && askedAnew(was) ? askedAnew(now) : "";
 	return { text: now, changes, fieldsOnly, unset, unclosed, leftOpen: (tells ? leftOpen(now) : "") || anew };
 }
 
@@ -329,21 +345,63 @@ export function signOf(text: string): string {
 
 const PARTS = ["title", "status", "type", "release", "priority", "due", "tags", "source", "parent", "related", "blocks", "blockedBy", "description", "acceptanceCriteria", "comments"] as const;
 
-/** The signs of what an export said of a ticket, part by part, to be kept until the next one is read. */
-/** `before`: the sign of the whole ticket as it was here before the export was taken into it. */
-export type TicketSigns = Partial<Record<(typeof PARTS)[number] | "before", string>>;
-export const signsOf = (ticket: ImportedTicket): TicketSigns => Object.fromEntries(PARTS.map((part) => [part, signOf(JSON.stringify(ticket[part] ?? null))]));
+/**
+ * The signs of what an export said of a ticket, part by part, to be kept until the next one is read.
+ * `before`: the sign of the whole ticket as it was here before the export was taken into it. `asked`: that of the
+ * description's words alone, which its section in the ticket is held against.
+ */
+export type TicketSigns = Partial<Record<(typeof PARTS)[number] | "before" | "asked", string>>;
+export const signsOf = (ticket: ImportedTicket): TicketSigns => ({
+	...Object.fromEntries(PARTS.map((part) => [part, signOf(JSON.stringify(ticket[part] ?? null))])),
+	...(ticket.description.trim() ? { asked: signOf(asWords(ticket.description)) } : {}),
+});
+
+/**
+ * What is known of a ticket once this export was taken in. `unsaid`: the parts that it has no column for. Of them it says
+ * nothing, and what an earlier one said stays known.
+ */
+export const signsAfter = (last: TicketSigns | undefined, ticket: ImportedTicket, unsaid: readonly TicketPart[] = []): TicketSigns => {
+	const now = signsOf(ticket);
+	const asked = now.asked ?? last?.asked;
+	return { ...now, ...Object.fromEntries(unsaid.map((part) => [part, last?.[part] ?? now[part]])), ...(asked ? { asked } : {}) };
+};
+
+/** The ticket with those of its parts alone that say what they said when it was last taken in, or with the others. */
+function partsOf(ticket: ImportedTicket, last: TicketSigns, which: "same" | "changed"): ImportedTicket {
+	const now = signsOf(ticket);
+	const left: ImportedTicket = { key: ticket.key, title: "", related: [], description: "" };
+	for (const part of PARTS) if ((last[part] === now[part]) === (which === "same") && ticket[part] !== undefined) Object.assign(left, { [part]: ticket[part] });
+	return left;
+}
 
 /**
  * What of a ticket has changed in the other system since it was last taken in: the parts that say what they said then
  * are left out. A ticket worked on here differs from every later export, and there is nothing in that to settle: taken
  * for a change there, it set finished work back to "To Do".
  */
-export function changedSince(ticket: ImportedTicket, last: TicketSigns | undefined): ImportedTicket {
-	if (!last) return ticket;
-	const now = signsOf(ticket);
-	const same = (part: (typeof PARTS)[number]) => last[part] === now[part];
-	const left: ImportedTicket = { key: ticket.key, title: same("title") ? "" : ticket.title, related: same("related") ? [] : ticket.related, description: same("description") ? "" : ticket.description };
-	for (const part of PARTS) if (!(part in left) && !same(part) && ticket[part] !== undefined) Object.assign(left, { [part]: ticket[part] });
-	return left;
+export const changedSince = (ticket: ImportedTicket, last: TicketSigns | undefined): ImportedTicket => (last ? partsOf(ticket, last, "changed") : ticket);
+
+/**
+ * What has changed in a ticket on this side since it was last taken in, in a few words: "status Done", "2 of 3 ticked".
+ * Notes and links that only this side has are no part of an export and are not named. Of a ticket of which no import is
+ * remembered nobody can tell which side changed it, and nothing is said.
+ */
+export function changedHere(was: string, ticket: ImportedTicket, last: TicketSigns | undefined): string[] {
+	if (!last) return [];
+	const { values } = frontMatter(was);
+	const said = mergedTicket(was, partsOf(ticket, last, "same")).changes.map((change) => {
+		const field = /^([a-z-]+): /.exec(change)?.[1];
+		if (field) return /^(?:status|type|release|priority|due)$/.test(field) ? `${field} ${one(values[field]) || "none"}` : field;
+		return change.replace(/^.*criteri(?:on|a) \w+$/, "criteria").replace(/^.*new comments?$/, "comments");
+	});
+	const text = was.replace(/\r\n/g, "\n");
+	const asked = section(text, ASKED);
+	// Changed on both sides. Taking the export's puts its words in the place of these.
+	if (asked && last.asked && last.description !== signsOf(ticket).description && signOf(asWords(text.slice(asked.from, asked.to))) !== last.asked) said.push("description");
+	const place = section(text, DONE);
+	const items = place ? tickable(text.slice(place.from, place.to)).filter((item) => !UNASKED.test(item.words)) : [];
+	// They come in open, whatever the export says of them.
+	const ticked = items.filter((item) => !item.raw.startsWith("[ ]", 2)).length;
+	if (ticked) said.push(`${ticked} of ${items.length} ticked`);
+	return [...new Set(said)];
 }

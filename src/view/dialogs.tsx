@@ -60,6 +60,8 @@ export type QuickPickSingleOptions<T = string> = {
 	find?: (text: string) => Promise<QuickPickOption<T>[]>;
 	/** What is typed as a row of its own, where it may be taken as it is: below the others, or above them with `first`. */
 	typed?: (text: string) => (QuickPickOption<T> & { first?: boolean }) | null;
+	/** What belongs to the list and cannot be chosen, in a quiet line below it. */
+	note?: string;
 };
 
 export type QuickPickManyOptions<T = string> = {
@@ -237,6 +239,7 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 					aria-controls={listId}
 					aria-autocomplete="list"
 					aria-activedescendant={filtered().length ? `${listId}-${selected()}` : undefined}
+					aria-describedby={req.note ? `${listId}-note` : undefined}
 					autocomplete="off"
 					spellcheck="false"
 					placeholder={req.placeholder}
@@ -321,6 +324,11 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 			<Show when={!filtered().length}>
 				<div class="quick-status" role="status">
 					{req.empty}
+				</div>
+			</Show>
+			<Show when={req.note}>
+				<div class="quick-status quick-below" id={`${listId}-note`}>
+					{req.note}
 				</div>
 			</Show>
 		</Modal>

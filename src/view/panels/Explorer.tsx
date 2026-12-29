@@ -102,9 +102,10 @@ import { othersOf } from "../../shared/tabOrder";
 import { displayName } from "../state";
 import { showPanel } from "./registry";
 import { findInFolder } from "./Search";
-import { catalogsKeptFor, followRename, generateSchemaDocFromSql, renameTicket, trashTicket } from "../projectDocs";
+import { catalogsKeptFor, followRename, generateSchemaDocFromSql, picturesFolderNamed, renameTicket, trashTicket } from "../projectDocs";
 import { docs } from "../project";
 import { isCatalog } from "../../shared/projectDocs";
+import { picturesSaid } from "../../shared/importedDocs";
 import { buildDocNameIndex, lookupInIndex } from "../../shared/namedLinks";
 import { docsGoverningFile, ticketWork } from "../../shared/workContext";
 import { gitKindMapForAll, gitStatus } from "../git";
@@ -1485,15 +1486,6 @@ function isExternalFileDrag(e: DragEvent): boolean {
 	return Boolean(types && [...types].includes("Files"));
 }
 
-/** Resolves the workspace attachments folder for external `.docx` drops (`attachmentsFolder` setting or `<docs>/attachments`). */
-export function resolveDropAttachmentsDir(root: string, attachmentsFolder?: string, projectDocs?: string): string {
-	const configuredAttach = attachmentsFolder?.trim();
-	const docsRel = (projectDocs ?? "docs").replace(/^[./\\]+|[\\/]+$/g, "").replace(/\\/g, "/");
-	return configuredAttach
-		? resolvePath(root, configuredAttach.replace(/\\/g, "/").replace(/^\/+/, ""))
-		: joinPath(root, ...(docsRel && docsRel !== "." ? docsRel.split("/") : ["docs"]), "attachments");
-}
-
 export async function importExternalFiles(files: File[], into: string): Promise<void> {
 	const owner = folderForPath(into);
 	const root = owner?.path ?? state.workspace?.root;
@@ -1506,13 +1498,7 @@ export async function importExternalFiles(files: File[], into: string): Promise<
 		return;
 	}
 	const opCtx = captureExplorerOpContext();
-	const primary = primaryFolder();
-	const inPrimary = Boolean(primary && sameExplorerPath(root, primary.path));
-	const attachmentsDir = resolveDropAttachmentsDir(
-		root,
-		state.settings.attachmentsFolder,
-		inPrimary ? state.project?.docs : undefined,
-	);
+	const attachmentsDir = picturesFolderNamed(into);
 	const dropTargetValid = (destPath?: string) =>
 		isExplorerOpCurrent(opCtx) &&
 		isInsideWorkspace(into) &&
@@ -1554,7 +1540,9 @@ export async function importExternalFiles(files: File[], into: string): Promise<
 
 	const imported: string[] = [];
 	const errors: string[] = [];
-	let extractedImages = 0;
+	const pictures: string[] = [];
+	/** What of a Word document could not be brought in as it was, by the page that was made of it. */
+	const lost: string[] = [];
 
 	for (const file of files) {
 		if (!dropTargetValid()) return;
@@ -1584,7 +1572,8 @@ export async function importExternalFiles(files: File[], into: string): Promise<
 					attachmentsDir,
 				});
 				imported.push(res.path);
-				extractedImages += res.images.length;
+				pictures.push(...res.images);
+				if (res.warnings?.length) lost.push(`${baseName(res.path)}: ${res.warnings.join(" ")}`);
 			} else if (/\.html?$/i.test(safeName)) {
 				const stem = safeName.replace(/\.html?$/i, "") || "imported";
 				const dest = await reserveAvailableDest(`${stem}.md`);
@@ -1635,17 +1624,18 @@ export async function importExternalFiles(files: File[], into: string): Promise<
 		expandAncestorsOf(imported[0]!, into);
 		void changed(...imported);
 		for (const p of imported) historyChanged.fire(canonical(p));
-		const imgNote = extractedImages ? ` (${extractedImages} ${extractedImages === 1 ? "image" : "images"} extracted)` : "";
+		const withPictures = picturesSaid(pictures, (path) => relativeTo(root, path));
 		if (imported.length === 1) {
 			const rel = relativeTo(root, imported[0]!).replace(/\\/g, "/");
-			notify(`Imported ${rel}${imgNote}.`);
+			notify(`Imported ${rel}${withPictures}.`);
 			if (!imageType(imported[0]!)) void openFile(imported[0]!, { keep: true });
 			else tree?.focus(explorerPathKey(imported[0]!));
 		} else {
-			notify(`Imported ${imported.length} files into ${baseName(into)}${imgNote}.`);
+			notify(`Imported ${imported.length} files into ${baseName(into)}${withPictures}.`);
 			tree?.focus(explorerPathKey(imported[0]!));
 		}
 	}
+	for (const each of lost) notify(each);
 	if (errors.length) notify(`Could not import: ${errors.join("; ")}`, "error");
 }
 

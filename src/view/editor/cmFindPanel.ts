@@ -5,6 +5,7 @@ import { EditorSelection, StateEffect, type EditorState, type TransactionSpec } 
 import { EditorView, runScopeHandlers, type Panel, type ViewUpdate } from "@codemirror/view";
 import { displayKey } from "../keys";
 import { ICON } from "../icons";
+import { asTyped, wasTyped } from "./cmFindOverLines";
 import { fromOutside, openBox, searchBegunField, searchBegunHere } from "./cmBoxState";
 import "./findBar.css";
 
@@ -78,19 +79,19 @@ export function cmFindPanel(view: EditorView): Panel {
 	count.setAttribute("role", "status");
 	const replace = field("replace", "Replace with…");
 
-	/** The query as the bar has it now. */
+	/** Looks for what the bar has now. Gives the query that finds it in this view, or nothing where it is looked for already. */
 	const commit = (): SearchQuery | null => {
-		const query = new SearchQuery({
+		const query = wasTyped(new SearchQuery({
 			search: find.value,
 			replace: replace.value,
 			caseSensitive: caseBtn.ariaPressed === "true",
 			wholeWord: wordBtn.ariaPressed === "true",
 			regexp: regexBtn.ariaPressed === "true",
 			literal: true,
-		});
-		if (query.eq(getSearchQuery(view.state))) return null;
+		}));
+		if (query.eq(asTyped(getSearchQuery(view.state)))) return null;
 		view.dispatch({ effects: setSearchQuery.of(query) });
-		return query;
+		return getSearchQuery(view.state);
 	};
 	/** What was selected where the search was begun, or gone on with by hand, and whether that is in a drawn table or callout. */
 	let begun = view.state.selection.main;
@@ -174,7 +175,8 @@ export function cmFindPanel(view: EditorView): Panel {
 	dom.append(first, close, second);
 	showSecond(false);
 
-	const take = (query: SearchQuery) => {
+	const take = (inUse: SearchQuery) => {
+		const query = asTyped(inUse);
 		if (find.value !== query.search) find.value = query.search;
 		if (replace.value !== query.replace) replace.value = query.replace;
 		fit(find);

@@ -61,10 +61,13 @@ describe("in the view", () => {
 	const asked: { title: string; labels: string[] }[] = [];
 	const imports: { sourcePath: string; destDir: string; attachmentsDir?: string }[] = [];
 	const inProject = ["/ws/docs/interfaces/README.md", "/ws/docs/interfaces/rider.docx", "/ws/docs/rules.md"];
+	const inFiles: string[] = [];
 	beforeEach(() => {
 		resetAll();
 		asked.length = 0;
 		imports.length = 0;
+		inFiles.splice(0, Infinity, ...inProject);
+		localStorage.clear();
 		setState((s) => {
 			s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] };
 			s.project = { path: "/ws/.ssl-studio/project.toml", code: "src", docs: "docs" } as any;
@@ -76,7 +79,7 @@ describe("in the view", () => {
 			if (method === "importDocFile") return imports.push(args[0] as any), { path: `${(args[0] as any).destDir}/rider.md`, images: [], kind: "docx" };
 			if (method === "linksTo") return [];
 			if (method === "docs" || method === "namesIn" || method === "search") return [];
-			if (method === "files") return inProject;
+			if (method === "files") return inFiles;
 			if (method === "browse") return { path: args[0], there: false, entries: [] };
 			return undefined;
 		};
@@ -84,7 +87,7 @@ describe("in the view", () => {
 	/** Takes the choice with this label from the list of folders. */
 	const taking = (label: string | null) => {
 		dialogs.quickPick = ({ title, items }) => {
-			asked.push({ title: title ?? "", labels: items.map((each) => each.label) });
+			asked.push({ title: title ?? "", labels: items.map((each) => [each.label, / pages?/.test(each.description ?? "") ? each.description : ""].join(" ").trim()) });
 			return items.find((each) => each.label === label)?.value ?? null;
 		};
 	};
@@ -93,12 +96,12 @@ describe("in the view", () => {
 		taking("Beside rider.docx");
 		await importLegacyDoc(undefined, "/ws/docs/interfaces/rider.docx");
 		expect(asked[0]!.title).toBe("Where does the Markdown of rider.docx go?");
-		expect(asked[0]!.labels[0]).toBe("Beside rider.docx");
-		expect(asked[0]!.labels.at(-1)).toBe("Another folder…");
+		// The folder that it lies in holds a page too, and is offered once.
+		expect(asked[0]!.labels).toEqual(["Beside rider.docx", "docs 1 page", "Another folder…"]);
 		expect(imports.map((each) => [each.sourcePath, each.destDir])).toEqual([["/ws/docs/interfaces/rider.docx", "/ws/docs/interfaces"]]);
 	});
 
-	test("The pictures of a Word file go to the attachments of the folder of the workspace that its Markdown goes to", async () => {
+	test("The folder for attachments that the settings name is one of the folder of the workspace that the Markdown goes to, and else the pages there say it", async () => {
 		setState((s) => {
 			s.workspace!.folders = [...s.workspace!.folders!, { path: "/snow", name: "snow" } as any];
 		});
@@ -108,23 +111,48 @@ describe("in the view", () => {
 			await importLegacyDoc(undefined, source);
 			return [imports.at(-1)!.destDir, imports.at(-1)!.attachmentsDir];
 		};
-		expect(await goesTo("Beside courses.docx", "/snow/docs/field/courses.docx")).toEqual(["/snow/docs/field", "/snow/docs/attachments"]);
-		expect(await goesTo("Beside rider.docx", "/ws/docs/interfaces/rider.docx")).toEqual(["/ws/docs/interfaces", "/ws/docs/attachments"]);
-		// A file of the one that is imported into the other: it is where the Markdown goes that counts.
-		expect(await goesTo("Docs", "/snow/docs/field/courses.docx")).toEqual(["/ws/docs", "/ws/docs/attachments"]);
-		// The project may keep its documents in a folder of another name. What another folder of the workspace calls its own is not known.
-		setState((s) => {
-			s.project = { path: "/ws/.ssl-studio/project.toml", code: "src", docs: "papers" } as any;
-		});
-		flush();
-		expect(await goesTo("Docs", "/snow/docs/field/courses.docx")).toEqual(["/ws/papers", "/ws/papers/attachments"]);
-		expect(await goesTo("Beside courses.docx", "/snow/docs/field/courses.docx")).toEqual(["/snow/docs/field", "/snow/docs/attachments"]);
-		// The folder for attachments that the settings name is one of each folder of the workspace.
+		expect(await goesTo("Beside courses.docx", "/snow/docs/field/courses.docx")).toEqual(["/snow/docs/field", undefined]);
 		setState((s) => {
 			s.settings.attachmentsFolder = "docs\\pictures";
 		});
 		flush();
 		expect(await goesTo("Beside courses.docx", "/snow/docs/field/courses.docx")).toEqual(["/snow/docs/field", "/snow/docs/pictures"]);
+		expect(await goesTo("Beside rider.docx", "/ws/docs/interfaces/rider.docx")).toEqual(["/ws/docs/interfaces", "/ws/docs/pictures"]);
+		// A file of the one that is imported into the other: it is where the Markdown goes that counts.
+		expect(await goesTo("docs", "/snow/docs/field/courses.docx")).toEqual(["/ws/docs", "/ws/docs/pictures"]);
+	});
+
+	test("The folders that are offered are those that hold the project's pages, and the one that was taken last is on top the next time", async () => {
+		const { answers } = first;
+		inFiles.push("/ws/docs/handbook/wells.md", "/ws/docs/handbook/rain.md", "/ws/docs/handbook/tides.md", "/ws/docs/tickets/GW-1.md", "/ws/docs/tickets/GW-2.md");
+		first.answers = (method, args) => (method === "importDocFile" ? { ...(answers!(method, args) as object), images: ["/ws/docs/images/rider-image1.png"] } : answers!(method, args));
+		taking("docs");
+		await importLegacyDoc(undefined, "/elsewhere/rider.docx");
+		expect(asked[0]).toEqual({ title: "Where does the Markdown of rider.docx go?", labels: ["docs/handbook 3 pages", "docs 1 page", "docs/interfaces 1 page", "Another folder…"] });
+		expect(imports.at(-1)!.destDir).toBe("/ws/docs");
+		expect(state.messages.map((each) => each.text)).toContain("Imported docs/rider.md from DOCX, with 1 picture in docs/images.");
+		// One that is brought in where nobody was asked says nothing of where the next one goes.
+		await importLegacyDoc("specs", "/elsewhere/tides.docx");
+		expect(imports.at(-1)!.destDir).toBe("/ws/docs/specs");
+		taking(null);
+		await importLegacyDoc(undefined, "/elsewhere/soundings.docx");
+		expect(asked[1]!.labels.slice(0, 2)).toEqual(["docs 1 page", "docs/handbook 3 pages"]);
+	});
+
+	test("The app's own folders are offered where the project has them, and no list is shown with nothing in it to choose", async () => {
+		const there = ["/ws/docs/specs", "/ws/schema/database"];
+		const { answers } = first;
+		first.answers = (method, args) => (method === "browse" ? { path: args[0], there: there.includes(String(args[0])), entries: [] } : answers!(method, args));
+		inFiles.length = 0;
+		taking(null);
+		await importLegacyDoc(undefined, "/elsewhere/rider.docx");
+		expect(asked.map((each) => each.labels)).toEqual([["docs/specs No page yet", "schema/database No page yet", "Another folder…"]]);
+		there.length = 0;
+		const browsed: string[] = [];
+		dialogs.ask = (title) => (browsed.push(title), null);
+		await importLegacyDoc(undefined, "/elsewhere/rider.docx");
+		expect(asked).toHaveLength(1);
+		expect(browsed).toEqual(["Where does the Markdown of rider.docx go?"]);
 	});
 
 	test("The Word files and pages of the project are offered first, the one that came last on top, and what was exported is not", async () => {
@@ -139,12 +167,12 @@ describe("in the view", () => {
 		dialogs.ask = (title) => (browsed.push(title), null);
 		dialogs.quickPick = ({ title, items }) => {
 			asked.push({ title: title ?? "", labels: items.map((each) => each.label) });
-			return asked.length === 1 ? items[0]!.value : (items.find((each) => each.label === "Docs")?.value ?? null);
+			return asked.length === 1 ? items[0]!.value : (items.find((each) => each.label === "Another folder…")?.value ?? null);
 		};
 		await importLegacyDoc();
 		expect(asked[0]).toEqual({ title: "Import a document", labels: ["rounds.docx", "station.html", "rider.docx", "Another file…"] });
-		expect(imports.map((each) => each.sourcePath)).toEqual(["/ws/_inbox/rounds.docx"]);
-		expect(browsed).toEqual([]);
+		expect(asked[1]!.title).toBe("Where does the Markdown of rounds.docx go?");
+		expect(browsed.splice(0)).toEqual(["Where does the Markdown of rounds.docx go?"]);
 
 		// Any other file is browsed for, and so it is at once where there is none to offer.
 		taking("Another file…");
@@ -168,7 +196,7 @@ describe("in the view", () => {
 	test("A file from outside the project has no beside", async () => {
 		taking(null);
 		await importLegacyDoc(undefined, "/elsewhere/rider.docx");
-		expect(asked[0]!.labels[0]).toBe("Docs");
+		expect(asked[0]!.labels.join("; ")).toBe("docs 1 page; docs/interfaces 1 page; Another folder…");
 		expect(imports).toEqual([]);
 	});
 

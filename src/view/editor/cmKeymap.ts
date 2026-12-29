@@ -36,6 +36,7 @@ import { foldAll, foldCode, foldKeymap, syntaxTree, unfoldAll, unfoldCode } from
 import { closeSearchPanel, findNext, findPrevious, getSearchQuery, gotoLine, openSearchPanel, search, searchKeymap, SearchCursor, searchPanelOpen, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
 import { alongWithTheBox, apartFromTheBox, besideTheCursor, boxesFollowed, boxesWhole, boxNotNibbled, boxOver, staysAsText, writesBeside } from "./cmFollowBoxes";
 import { fromOutside, inTheBoxField, inTheTextField, keepDrawn, keptDrawnField, searchBegunHere } from "./cmBoxState";
+import { findsOverLines } from "./cmFindOverLines";
 import { cmFindPanel, isForTheBar, openFind } from "./cmFindPanel";
 import { overHiddenMarks } from "./cmLineEnds";
 import { Compartment, EditorSelection, Prec, type ChangeSpec, type Extension, type SelectionRange, type Text } from "@codemirror/state";
@@ -286,6 +287,7 @@ export const cmSearchTop: Extension = [
 	// What is chosen is looked for as it stands. Else a line's end was written `\n` in the box and `\t` in a path was a
 	// tab, until a switch was pressed: then nothing was found.
 	search({ top: true, literal: true, createPanel: cmFindPanel }),
+	findsOverLines,
 	findEndsInTheCell,
 	boxesFollowed,
 	// The filters run from the last one up: what is left of a change once its words have their room is what is judged.
