@@ -233,11 +233,17 @@ test("keys that come before the chart is drawn anew are not lost: an arrow goes 
 
 test("a search result in a plan on one line chooses its step in the chart, or its arrow", inApp({ files: { [PLAN]: JSON.stringify(JSON.parse(LEVELS)) } }, async (app) => {
 	await app.chart(PLAN);
-	for (const [words, is] of [["In red", "Mark it, step"], ['"label":"no"', 'Way out of "Is it dry?" to "Write its line", labelled no'], ["Write its", "Write its line, step"]] as const) {
+	for (const [words, is, named] of [
+		["In red", "Mark it, step", "Step › Mark it"],
+		['"label":"no"', 'Way out of "Is it dry?" to "Write its line", labelled no', "Edge › Is it dry? -> Write its line"],
+		["Write its", "Write its line, step", "Step › Write its line"],
+	] as const) {
 		await app.keys("mod+shift+f", "mod+a");
 		await app.type(words);
 		await app.sees("1 result in 1 file");
 		await app.sees(words, "[aria-label='Search results']");
+		// The list names the step it is in, too, though the whole plan is one line.
+		await app.until(`the result is named ${named}`, async () => (await app.measure<string>(`document.querySelector(".search-results .hit")?.title ?? "nothing"`)).endsWith(`\n${named}`));
 		await app.click(await app.in("[aria-label='Search results']", "1 "));
 		await chosen(app, is);
 	}

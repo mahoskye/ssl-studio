@@ -30970,6 +30970,17 @@ export const breaks: readonly Break[] = [
 		test: "test/running.search.test.ts",
 		name: "the names of procedures come after the results and move none of them",
 	},
+	{
+		task: "find",
+		what: "A result in a plan that stands on one line is not named by the step it is in",
+		spec: "search-and-replace",
+		id: "REQ-09",
+		file: "src/view/panels/Search.tsx",
+		find: "nameAt(line.line, column)",
+		replace: "nameAt(line.line, 1)",
+		test: "test/running.charts.test.ts",
+		name: "a search result in a plan on one line chooses its step in the chart, or its arrow",
+	},
 ];
 
 /** A file's text with the break in it. */

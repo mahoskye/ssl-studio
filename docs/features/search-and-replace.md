@@ -127,7 +127,7 @@ confirmed product decisions (`Q1`–`Q6`).
   to zero-width hover/focus action overlays. `places` computes the names
   of places, shown at the right of the first line in each (ADR 0134), asynchronously for Markdown headings (`formatPlaceTrail` with
   `dropRootTitle: true`), CSV/TSV (`Row Key · Column`), `.plan.json`
-  (`planLineBreadcrumb` / `nodeLines`), and up to 60 SSL/DS files via
+  (`heldAt` / `planLineBreadcrumb`), and up to 60 SSL/DS files via
   `session.scratchSymbols`. Clicking opens a preview tab; double-click/Enter
   keeps the tab; `F4`/`Shift+F4` steps via `stepSearchResult`, auto-expanding
   collapsed parents; `Delete` dismisses a line, file, or folder.
@@ -322,6 +322,7 @@ Append-only log of changes from the initial living spec.
 | `2026-12-28` | First match typed | Not listed | An open file that belongs to what was searched is looked through after the last key (`REQ-10`). |
 | `2026-12-28` | Match dismissed | Was back at once | The next one has the keyboard, and a second press does not bring the first back (`REQ-11`). |
 | `2026-12-29` | Names of places | Pushed rows down | They stand within the rows, and nothing moves when they come (`REQ-09`, ADR 0134). |
+| `2026-12-29` | Plan on one line | Always End › End | A result is named by the step or the arrow it is in (`REQ-09`). |
 
 ---
 

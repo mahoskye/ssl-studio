@@ -44,7 +44,7 @@ import { workspaceTags } from "../../shared/tags";
 import { codeMatchesRef, descendantTickets, scriptsForTicket, ticketForFile, ticketWork } from "../../shared/workContext";
 import { recall, remember } from "../graph/canvas";
 import { boxHistory } from "./boxHistory";
-import { nodeLines, parsePlan } from "../plan/model";
+import { heldAt, parsePlan } from "../plan/model";
 import { docs } from "../project";
 import { ticketAtHand } from "../projectDocs";
 import { followMatches, matchesDue, matchesNow, placeOfMatch, type ListedHit, type Search as Followed } from "../searchReplacePlaces";
@@ -1464,27 +1464,25 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 					if (!text) return out;
 					const parsed = parsePlan(text);
 					if (!parsed.plan) return out;
-					const nLines = nodeLines(text, parsed.plan);
+					const held = heldAt(text, parsed.plan);
 					const groupById = new Map(parsed.plan.groups.map((g) => [g.id, g.name]));
 					const nodeById = new Map(parsed.plan.nodes.map((n) => [n.id, n]));
-					const lineToNodeId = new Map<number, string>();
-					for (const [id, ln] of nLines) lineToNodeId.set(ln, id);
+					const short = (words: string, most: number) => {
+						const clean = words.replace(/\s+/g, " ").trim();
+						return clean.length > most ? `${clean.slice(0, most - 1)}…` : clean;
+					};
+					const nameAt = (line: number, column: number) => {
+						const at = held(line, column);
+						if (!at) return planLineBreadcrumb(text, line);
+						if ("edge" in at) return `Edge › ${[at.edge.from, at.edge.to].map((id) => short(nodeById.get(id)?.text || id, 28)).join(" -> ")}`;
+						const { group, kind, text: says, id } = at.node;
+						const stage = group ? groupById.get(group) : undefined;
+						return `${stage || (kind === "decision" ? "Decision" : kind === "call" ? "Call" : kind === "start" ? "Start" : kind === "end" ? "End" : "Step")} › ${short(says, 38) || id}`;
+					};
 					for (const line of lines) {
-						const directId = lineToNodeId.get(line.line);
-						if (directId) {
-							const n = nodeById.get(directId);
-							if (n) {
-								const stage = n.group ? groupById.get(n.group) : undefined;
-								const kindLabel =
-									n.kind === "decision" ? "Decision" : n.kind === "call" ? "Call" : n.kind === "start" ? "Start" : n.kind === "end" ? "End" : "Step";
-								const cleanTxt = n.text.replace(/\s+/g, " ").trim() || directId;
-								const shortTxt = cleanTxt.length > 38 ? `${cleanTxt.slice(0, 37)}…` : cleanTxt;
-								say(line, `${stage || kindLabel} › ${shortTxt}`);
-								continue;
-							}
-						}
-						const crumb = planLineBreadcrumb(text, line.line);
-						if (crumb) say(line, crumb);
+						// A plan can stand on one line, whole, and what is found in it lies in several steps: the first is the one a click goes to.
+						const names = [...new Set(line.matches.map(({ column }) => nameAt(line.line, column)).filter(Boolean))];
+						if (names.length) say(line, names.length > 1 ? `${names[0]} +${names.length - 1}` : names[0]!);
 					}
 					return out;
 				}
