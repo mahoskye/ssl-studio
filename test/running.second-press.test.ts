@@ -218,7 +218,7 @@ test("Enter in the words of a shape leads to the chart, where one Ctrl+Z takes t
 	await app.type("15");
 	await app.keys("enter", "up");
 	await app.until("it goes on from there", () => app.measure<boolean>(`document.querySelector("[type=number]").value === "16"`));
-	expect(await app.keyboard()).toBe(box);
+	await app.keyboardOn(box);
 }));
 
 test("Enter goes on when it is held down while the blank before it is let go of", inApp({ files: WELLS }, async (app) => {
