@@ -30906,6 +30906,17 @@ export const breaks: readonly Break[] = [
 	},
 	{
 		task: "data-source",
+		what: "The run button moves down when the procedures of the script are listed",
+		spec: "debugger-and-datasource-runner",
+		id: "REQ-16",
+		file: "src/view/panels/Debug.tsx",
+		find: '<Show when={targetKind() === "script"}>',
+		replace: '<Show when={targetKind() === "script" && procedures().length > 0}>',
+		test: "test/running.debug-start.test.ts",
+		name: "the run button stays where it is when the procedures of a script are listed",
+	},
+	{
+		task: "data-source",
 		what: "The run button runs the whole script when the language server has not listed its procedures yet",
 		spec: "debugger-and-datasource-runner",
 		id: "REQ-16",
