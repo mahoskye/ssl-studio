@@ -6,9 +6,9 @@ import { reader } from "./markdownBlocks";
  * The parser without what it says about the words of a line, which is most of its time. HTML is words here: the app
  * draws the Markdown in a `<details>` itself, and code in one is code, with an empty line before it or without.
  */
-const blocksOnly = reader.configure({
-	remove: ["Escape", "Entity", "InlineCode", "HTMLTag", "Emphasis", "HardBreak", "Link", "Image", "Strikethrough", "Autolink", "HTMLBlock"],
-});
+const withoutWords = () => reader.configure({ remove: ["Escape", "Entity", "InlineCode", "HTMLTag", "Emphasis", "HardBreak", "Link", "Image", "Strikethrough", "Autolink", "HTMLBlock"] });
+/** Made when it is first asked: this file and the one it has the parser from can each be the first that is loaded. */
+let blocksOnly: ReturnType<typeof withoutWords> | undefined;
 
 /** A block of code between fences. Lines are counted from 0. */
 export type CodeBlock = {
@@ -48,6 +48,7 @@ export function codeBlocks(text: string): readonly CodeBlock[] {
 			for (let next = text.indexOf("\n", counted); next >= 0 && next < at; next = text.indexOf("\n", counted)) [counted, line] = [next + 1, line + 1];
 			return line;
 		};
+		blocksOnly ??= withoutWords();
 		blocksOnly.parse(text.slice(begins)).iterate({
 			enter: ({ name, node, from: at, to: end }) => {
 				if (name !== "FencedCode") return;
@@ -55,12 +56,13 @@ export function codeBlocks(text: string): readonly CodeBlock[] {
 				const from = lineStart(begins + at);
 				const to = lineEnd(begins + end);
 				const first = lineOf(from);
-				const last = lineOf(to);
 				const closed = marks.length > 1;
+				let [last, next] = [first, text.indexOf("\n", from)];
+				for (; next >= 0 && next < to; next = text.indexOf("\n", next + 1)) last++;
 				const code = Array.from({ length: last - first - (closed ? 1 : 0) }, () => "");
 				for (const part of node.getChildren("CodeText")) {
 					// A part is the words of one line, or of several that lie next to each other, or only the end of a line.
-					let row = text.slice(from, begins + part.from).split("\n").length - 2;
+					let row = lineOf(begins + part.from) - first - 1;
 					for (const words of text.slice(begins + part.from, begins + part.to).split("\n")) {
 						if (row >= 0 && row < code.length) code[row] += words.replace(/\r$/, "");
 						row++;

@@ -33,8 +33,8 @@
 
 ## Consequences
 
-- To read a document takes about a tenth of a millisecond for each kilobyte,
-  where the old scan took next to nothing. The last document read is kept, so
+- To read a document of a hundred kilobytes takes about five milliseconds, where
+  the old scan took next to nothing. The last document read is kept, so
   asking again about the same text costs nothing.
 - Replies of the agent keep the scan in `markdownFences.ts`: they are read while
   they come in, and a block that is cut short there has rules of its own.

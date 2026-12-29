@@ -3,6 +3,8 @@
 // INDEX.md between two marker comments. The list is written from the
 // documents; everything else in the file is the person's and is left as it is.
 
+import { codeBlocks } from "./markdownCode";
+
 export const CATALOG_FILE = "INDEX.md";
 export const CATALOG_START = "<!-- catalog -->";
 export const CATALOG_END = "<!-- /catalog -->";
@@ -73,9 +75,8 @@ export const closedFences = (text: string): [number, number][] => fences(text).c
 
 /** A text with a line after it that ends the fence it leaves open. What comes under it in a document is not code then. */
 export function withFenceClosed(text: string): string {
-	const { open } = fences(text);
-	const mark = open < 0 ? null : /^\s{0,3}(`{3,}|~{3,})/.exec(text.slice(open));
-	return mark ? `${text.trimEnd()}\n${mark[1]}` : text;
+	const open = codeBlocks(text).find(({ closed, within }) => !closed && !within);
+	return open ? `${text.trimEnd()}\n${open.mark}` : text;
 }
 
 /**
@@ -86,31 +87,10 @@ export function withFenceClosed(text: string): string {
  * open fence, where the next update passed it over again, and the catalog was never up to date.
  */
 function fences(text: string): { closed: [number, number][]; open: number } {
-	const ranges: [number, number][] = [];
-	let open = "";
-	/** The fence stands in a list's item: it may be closed further in, and ends with the item when it is not. */
-	let inItem = false;
-	let from = 0;
-	let offset = 0;
-	for (const raw of text.split("\n")) {
-		const line = raw.replace(/\r$/, "");
-		if (open && inItem && /^\S/.test(line)) open = "";
-		const item = open ? null : /^\s*(?:(?:[-*+]|\d+[.)])\s+)+(?=`{3}|~{3})/.exec(line)?.[0];
-		const mark = (open && inItem ? /^\s*(`{3,}|~{3,})(.*)$/ : /^\s{0,3}(`{3,}|~{3,})(.*)$/).exec(item ? line.slice(item.length) : line);
-		if (mark && !open) {
-			// A backtick fence's opening line holds no further backtick: "```sql``` is a tag" is a span of code, not a fence.
-			if (!(mark[1]![0] === "`" && mark[2]!.includes("`"))) {
-				open = mark[1]!;
-				from = offset;
-				inItem = Boolean(item);
-			}
-		} else if (mark && mark[1]![0] === open[0] && mark[1]!.length >= open.length && !mark[2]!.trim()) {
-			ranges.push([from, offset + raw.length]);
-			open = "";
-		}
-		offset += raw.length + 1;
-	}
-	return { closed: ranges, open: open && !inItem ? from : -1 };
+	const blocks = codeBlocks(text);
+	// One in an item or a quote ends with that.
+	const open = blocks.find(({ closed, within }) => !closed && !within);
+	return { closed: blocks.filter((block) => block !== open).map(({ from, to }) => [from, to]), open: open ? open.from : -1 };
 }
 
 /**

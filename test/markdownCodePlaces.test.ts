@@ -2,11 +2,15 @@ import { expect, test } from "bun:test";
 import { inflateRawSync } from "node:zlib";
 import { markdownToDocx } from "../src/bun/docx";
 import { demoteMarkdownHeadings, markdownToJira, parseTestRunDocument, transformMarkdownFootnotes } from "../src/shared/docExport";
+import { hasCatalogPlace, withFenceClosed } from "../src/shared/catalog";
 import { findCodeCitations, refreshCitationExcerpt } from "../src/shared/codeCitations";
 import { rewriteHeadingReferences } from "../src/shared/docLinks";
-import { markdownStats, nextFootnoteNumber } from "../src/shared/markdownEdit";
+import { documentHeadings, markdownStats, nextFootnoteNumber } from "../src/shared/markdownEdit";
+import { wordRuns } from "../src/shared/markdownWords";
+import { namePlaces } from "../src/shared/namedLinks";
 import type { DocFile } from "../src/shared/protocol";
 import { extractSchemaColumns, extractSchemaPreview } from "../src/shared/schemaIndex";
+import { extractTags } from "../src/shared/tags";
 import { extractSection } from "../src/shared/workContext";
 
 const lf = (...lines: string[]) => lines.join("\n");
@@ -96,4 +100,21 @@ test("lines of a script quoted in an item are compared and renewed without the r
 	const [citation] = findCodeCitations(text);
 	expect(citation!.snippet).toBe("old := 1;");
 	expect(refreshCitationExcerpt(text, citation!, "level := 2;\n\tstage := 3;\n")).toBe("- a\n  - See [the level](level.ssl#L1-L2).\n\n    ```ssl\n    level := 2;\n    \tstage := 3;\n    ```\n\nafter\n");
+});
+
+/** Code below an item in an item, code in a quote, and code in an item that nobody ended. */
+const SET_IN = "- a\n  - b\n\n    ```sql\n    #weir\n    [[mill]]\n    ```\n\n> ```\n> #stage\n> ```\n\n- ```\n  #open\n\n   # Mill\n\nAfter #rain [[round]]\n";
+
+test("tags, names of documents and words to mark are none in code that is set in, in a quote or never ended", () => {
+	expect(extractTags(SET_IN)).toEqual(["rain"]);
+	expect(namePlaces(SET_IN).length).toBe(1);
+	expect(wordRuns(SET_IN).map(([from, to]) => SET_IN.slice(from, to))).toEqual(["a", "b", "After #rain [[round]]"]);
+	expect(documentHeadings(SET_IN)).toEqual([]);
+});
+
+test("the list of a catalog has its place below an item's code, and code that nobody ends is ended", () => {
+	expect(hasCatalogPlace("- ```\n  x\n\n<!-- catalog -->\n<!-- /catalog -->\n")).toBe(true);
+	expect(hasCatalogPlace("> ```\n> x\n\n- a\n  - ```\n    <!-- catalog -->\n    ```\n")).toBe(false);
+	expect(withFenceClosed("a\n~~~~ sql\nselect 1\n")).toBe("a\n~~~~ sql\nselect 1\n~~~~");
+	expect(withFenceClosed("- ```\n  x")).toBe("- ```\n  x");
 });

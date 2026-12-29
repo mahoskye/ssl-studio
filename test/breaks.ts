@@ -22425,6 +22425,17 @@ export const breaks: readonly Break[] = [
 	},
 	{
 		task: "write",
+		what: "A sign for a tag in the code of a quote or an item is a tag of the project",
+		spec: "working-documents-tickets-and-exports",
+		id: "REQ-20",
+		file: "src/shared/catalog.ts",
+		find: "blocks.filter((block) => block !== open)",
+		replace: "blocks.filter((block) => block !== open && !block.within)",
+		test: "test/markdownCodePlaces.test.ts",
+		name: "tags, names of documents and words to mark are none in code that is set in, in a quote or never ended",
+	},
+	{
+		task: "write",
 		what: "A comment in the code of an item ends the section that the agent is told",
 		spec: "working-documents-tickets-and-exports",
 		id: "REQ-20",
