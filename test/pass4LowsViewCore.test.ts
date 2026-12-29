@@ -1530,8 +1530,12 @@ describe("What is said goes when it is no longer so, and what is left unsaved is
 	});
 
 	test("that the language server is not running is said until it is", () => {
-		notifyServerDown("The language server is not running.");
-		expect(standing()).toEqual(["The language server is not running."]);
+		notifyServerDown("format SSL files");
+		expect(standing()).toEqual(["The language server is not running; restart it to format SSL files."]);
+		setState((s) => {
+			s.lsp = { state: "starting" };
+		});
+		expect(standing()).toEqual(["The language server is starting. When it runs, ask again to format SSL files."]);
 		setState((s) => {
 			s.lsp = { state: "running" };
 		});

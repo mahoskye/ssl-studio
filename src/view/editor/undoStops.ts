@@ -25,6 +25,25 @@ export function emptyOwnIndents(model: monaco.editor.ITextModel, cursorLines: re
 	model.pushEditOperations(null, left.map((line) => ({ range: { startLineNumber: line, startColumn: 1, endLineNumber: line, endColumn: model.getLineMaxColumn(line) }, text: "" })), () => null);
 }
 
+/** What stands at the start of a line, by the grammar: 1 is a comment and 2 a string, going on from the line above. */
+type Tokenized = { tokenization?: { getTokenTypeIfInsertingCharacter(line: number, column: number, character: string): number } };
+
+/**
+ * The text of a model as a save writes it: without the indentation that the editor has just put on a line and nobody has
+ * written after. The model keeps it, so the cursor stays where it is and the next letter comes where it belongs. No other
+ * line is touched, nor one within a comment or a string.
+ */
+export function textToSave(model: monaco.editor.ITextModel): string {
+	const text = model.getValue();
+	const own = ((model as OwnIndents)._trimAutoWhitespaceLines ?? []).filter(
+		(line) => line <= model.getLineCount() && /^[ \t]+$/.test(model.getLineContent(line)) && ![1, 2].includes((model as Tokenized).tokenization?.getTokenTypeIfInsertingCharacter(line, 1, "x") ?? 0),
+	);
+	if (!own.length) return text;
+	const lines = text.split("\n");
+	for (const line of own) lines[line - 1] = lines[line - 1]!.replace(/^[ \t]+/, "");
+	return lines.join("\n");
+}
+
 export function installUndoStops(editor: monaco.editor.IStandaloneCodeEditor, unsaved: () => boolean): monaco.IDisposable {
 	return editor.onDidChangeCursorSelection((e) => {
 		const model = editor.getModel();

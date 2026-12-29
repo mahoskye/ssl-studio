@@ -617,8 +617,8 @@ export class RunningApp {
 	}
 	/** To a line of the open file, and to a place in it. */
 	async goTo(line: number, column = 1) {
-		// On a Mac Cmd+G is the app's key for it, and Ctrl+G that of the code editor, as in VS Code.
-		await this.keys(`${this.mac && (await this.keyboard()) !== "the code editor" ? "meta" : "ctrl"}+g`);
+		// With the Ctrl key on a Mac too (ADR 0133).
+		await this.keys("ctrl+g");
 		await this.until("a line is asked for", async () => (await this.keyboard()).startsWith("combobox"));
 		await this.type(`${line}:${column}`);
 		await this.keys("enter");

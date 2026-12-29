@@ -103,7 +103,7 @@ const putInPlace = async (folder: string, files: Record<string, string>) => {
 const inGraph = async (app: RunningApp) => [...(await app.look(".graph")).matchAll(/\] button "(\w+): procedure in [\w./]+?\.ssl/g)].map(([, name]) => name).sort().join();
 /** What the language server knows of the depths: every call in the graph, where a call leads, and who calls. */
 const known = async (app: RunningApp, procedures: string[], reports = "Reports") => {
-	await app.keys("mod+shift+g");
+	await app.keys("ctrl+shift+g");
 	// The graph is read again by itself, and waits until the server has read all.
 	let calls: string | undefined;
 	await app.until(`drawn are ${procedures}`, async () => (await inGraph(app)) === procedures.join() && Boolean((calls = /\d+ procedures, \d+ calls/.exec(await app.look())?.[0])));

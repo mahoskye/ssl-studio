@@ -202,7 +202,7 @@ and crash recovery.
   Per confirmed `C3-Q1` (Option A) and `C3-13`, `displayKeyForPlatform` renders
   cross-platform `"ctrl+..."` shell and Markdown shortcuts as `Cmd+...` on macOS
   (keeping `MAC_PHYSICAL_CTRL_KEYS` such as `Ctrl+-`, `Ctrl+Tab`, `Ctrl+PageUp`,
-  ``Ctrl+` `` as `Ctrl+...` and leaving pure `displayKey` unchanged), and every
+  ``Ctrl+` ``, `Ctrl+G` and `Ctrl+Shift+G` (ADR 0133) as `Ctrl+...` and leaving pure `displayKey` unchanged), and every
   chrome shortcut hint (`App`, `StatusBar`, `CenterTabStrip`, `EditorGroup`,
   `FilterBox`, `contextMenu`) reflects live user keymap overrides and platform.
   `CenterTabStrip` and `EditorGroup` provide roving tabindex (`0` on focused

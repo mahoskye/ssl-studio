@@ -41,6 +41,15 @@ async function host() {
 		(await import("../src/bun/workspace")).WorkspaceFiles.watchWith = (() => {
 			throw Object.assign(new Error("ENOSPC: no space left on device, watch"), { code: "ENOSPC" });
 		}) as never;
+	// As where it takes long until the language server is started: until the test puts `lsp-may-start` in the base folder.
+	if (process.env.SSL_STUDIO_HOLDS_LSP) {
+		const { LspProcess } = await import("../src/bun/lsp");
+		const start = LspProcess.prototype.start;
+		LspProcess.prototype.start = async function () {
+			while (!existsSync(join(process.env.SSL_STUDIO_RUNNING!, "lsp-may-start"))) await Bun.sleep(20);
+			start.call(this);
+		};
+	}
 	const [port, page, ...folders] = given;
 	const { server, backend, stop } = startWebHost({ port: Number(port), dist: page!, folder: folders.length > 1 ? folders : folders[0]! });
 	/** What the page asked for that is not answered yet: the app is closed once what it wrote last is on the disk. */

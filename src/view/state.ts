@@ -63,6 +63,7 @@ import { trackDoc, trackJson, trackToml, trackXml } from "./docCheck";
 import { recall, remember } from "./graph/canvas";
 import { packPlaces, packTabs, packViews, placesKey, unpackPlaces, unpackTabs, unpackViews, viewsKey, type FilePlace } from "./editor/sessionTabs";
 import { writeAnew } from "./editor/writeAnew";
+import { textToSave } from "./editor/undoStops";
 import { movedAcross, othersOf, placed, previewed, rightOf, withPin } from "../shared/tabOrder";
 import { applyRecentPathDelete, applyRecentPathRename, mergeRecentPath } from "../shared/menuBar";
 import {
@@ -284,9 +285,12 @@ function notifyMarked(as: "changed" | "gone", paths: readonly string[], text: st
 	if (as === "changed") leavesInTime(nextMessage - 1);
 }
 
-/** For a notice that the language server is not running: so until it runs. */
-export function notifyServerDown(text: string) {
-	notify(text, "error", undefined, () => (state.lsp.state === "running" ? null : text));
+/** That the language server is needed `to` do something and does not run, or is on its way: said until it runs. */
+export function notifyServerDown(to: string) {
+	const starts = () => state.lsp.state === "starting" || state.lsp.state === "restarting";
+	const text = () => (starts() ? `The language server is starting. When it runs, ask again to ${to}.` : `The language server is not running; restart it to ${to}.`);
+	const [first, kind] = untrack(() => [text(), starts() ? "info" : "error"] as const);
+	notify(first, kind, undefined, () => (state.lsp.state === "running" ? null : text()));
 }
 
 /** The number of the notice just given, for whoever may have to take it back. */
@@ -4110,7 +4114,7 @@ export async function save(
 			return false;
 		}
 		const version = doc.model.getAlternativeVersionId();
-		const text = named ? tableTextToWrite(path, doc.model.getValue(), doc.savedText) : doc.model.getValue();
+		const text = named ? tableTextToWrite(path, textToSave(doc.model), doc.savedText) : textToSave(doc.model);
 		// What is written over is kept as any other overwriting here keeps it.
 		if (onDisk) await backend.historyKeep(target).catch(() => {});
 		if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
@@ -4224,7 +4228,7 @@ export async function save(
 	doc.model.pushStackElement();
 	const version = doc.model.getAlternativeVersionId();
 	// A table Excel wrote keeps its bare LF inside cells: the model made every line end of it CRLF when it was opened.
-	const text = tableTextToWrite(path, doc.model.getValue(), doc.savedText);
+	const text = tableTextToWrite(path, textToSave(doc.model), doc.savedText);
 	options.writes?.(text);
 	// "It was read as text": a file that holds a zero byte the user typed is still theirs to save.
 	let result: { mtime: number; encoding?: string };

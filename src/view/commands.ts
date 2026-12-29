@@ -1134,7 +1134,7 @@ async function formatActiveDocument() {
 	const languageId = doc.model.getLanguageId();
 	if (languageId === "ssl") {
 		if (state.lsp.state !== "running") {
-			return notifyServerDown("The language server is not running; restart it to format SSL files.");
+			return notifyServerDown("format SSL files");
 		}
 		const editor = activeEditor();
 		if (!editor) return;
@@ -1195,7 +1195,7 @@ export async function fixAllActiveSslDocument() {
 	if (isPathReadOnly(path)) return notify("Cannot edit a file inside a read-only workspace folder.", "error");
 	if (doc.model.getLanguageId() !== "ssl") return notify("SSL: Fix All applies only to SSL files.");
 	if (state.lsp.state !== "running") {
-		return notifyServerDown("The language server is not running; restart it to run SSL Quick Fixes.");
+		return notifyServerDown("run SSL Quick Fixes");
 	}
 	const model = doc.model;
 	const version = model.getVersionId();
