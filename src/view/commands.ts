@@ -135,6 +135,7 @@ import {
 	nextTab,
 	mentionDone,
 	notify,
+	lspStarts,
 	notifyServerDown,
 	openFile,
 	openFolder,
@@ -1478,15 +1479,14 @@ async function copyForDesigner() {
 		notify("Could not reach the clipboard.", "error");
 		return;
 	}
-	if (formatted) {
-		notify(`Copied the ${what}, formatted, for Designer.`);
-	} else if (isSslModel && !lspRunning) {
-		notify(`Copied the ${what} for Designer (unformatted — language server is not running).`);
-	} else if (isSslModel) {
-		notify(`Copied the ${what} for Designer (unformatted — formatter did not answer).`);
-	} else {
-		notify(`Copied the ${what} for Designer (unformatted).`);
-	}
+	notify(copiedForDesigner(what, formatted, !isSslModel || lspRunning, isSslModel));
+}
+
+/** What a copy for Designer says of itself: whether it is formatted, and if not why. `asked`: the server ran, and was asked. */
+export function copiedForDesigner(what: string, formatted: boolean, asked: boolean, isSsl = true): string {
+	if (formatted) return `Copied the ${what}, formatted, for Designer.`;
+	const why = !isSsl ? "" : asked ? " — formatter did not answer" : lspStarts() ? " — the language server is starting; copy again when it runs" : " — language server is not running";
+	return `Copied the ${what} for Designer (unformatted${why}).`;
 }
 
 async function upsertMarkdownToc() {

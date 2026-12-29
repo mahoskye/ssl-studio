@@ -285,11 +285,13 @@ function notifyMarked(as: "changed" | "gone", paths: readonly string[], text: st
 	if (as === "changed") leavesInTime(nextMessage - 1);
 }
 
+/** The language server is on its way: it needs a wait, and no restart. */
+export const lspStarts = () => state.lsp.state === "starting" || state.lsp.state === "restarting";
+
 /** That the language server is needed `to` do something and does not run, or is on its way: said until it runs. */
 export function notifyServerDown(to: string) {
-	const starts = () => state.lsp.state === "starting" || state.lsp.state === "restarting";
-	const text = () => (starts() ? `The language server is starting. When it runs, ask again to ${to}.` : `The language server is not running; restart it to ${to}.`);
-	const [first, kind] = untrack(() => [text(), starts() ? "info" : "error"] as const);
+	const text = () => (lspStarts() ? `The language server is starting. When it runs, ask again to ${to}.` : `The language server is not running; restart it to ${to}.`);
+	const [first, kind] = untrack(() => [text(), lspStarts() ? "info" : "error"] as const);
 	notify(first, kind, undefined, () => (state.lsp.state === "running" ? null : text()));
 }
 
@@ -2947,7 +2949,8 @@ setFormattingHost({
 	},
 	formatSsl: async (code, path) => {
 		if (snapshot(state).lsp.state !== "running") {
-			return { ok: false, error: "Start or restart the language server to format SSL code.", lspOffline: true };
+			if (untrack(lspStarts)) return { ok: false, error: "The language server is starting. When it runs, ask again to format SSL code.", lspOffline: "starting" };
+			return { ok: false, error: "Start or restart the language server to format SSL code.", lspOffline: "not running" };
 		}
 		try {
 			const ws = snapshot(state).workspace;
