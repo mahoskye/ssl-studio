@@ -381,6 +381,17 @@ export const breaks: readonly Break[] = [
 		name: "what is typed while another folder is being opened is kept for the folder that is left, and the folder opens",
 	},
 	{
+		task: "restore",
+		what: "After a crash the files that were open are not",
+		spec: "code-editor-lsp-and-formatting",
+		id: "REQ-20",
+		file: "src/bun/backend.ts",
+		find: "await kept.keepTabs(key, tabs);",
+		replace: "void tabs;",
+		test: "test/running.search-tabs.test.ts",
+		name: "after a crash the tabs are those of the moment before it, and the unsaved text is in them",
+	},
+	{
 		task: "close",
 		what: "The app opens with the saved text, not the unsaved one",
 		spec: "code-editor-lsp-and-formatting",

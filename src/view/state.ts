@@ -61,7 +61,7 @@ import { recheckPlans, trackPlan } from "./plan/check";
 import { trackColumns } from "./columnCheck";
 import { trackDoc, trackJson, trackToml, trackXml } from "./docCheck";
 import { recall, remember } from "./graph/canvas";
-import { packPlaces, packTabs, packViews, placesKey, tabsKey, unpackPlaces, unpackTabs, unpackViews, viewsKey, type FilePlace } from "./editor/sessionTabs";
+import { packPlaces, packTabs, packViews, placesKey, unpackPlaces, unpackTabs, unpackViews, viewsKey, type FilePlace } from "./editor/sessionTabs";
 import { writeAnew } from "./editor/writeAnew";
 import { movedAcross, othersOf, placed, previewed, rightOf, withPin } from "../shared/tabOrder";
 import { applyRecentPathDelete, applyRecentPathRename, mergeRecentPath } from "../shared/menuBar";
@@ -1598,7 +1598,7 @@ export function rememberTabs() {
 	if (!key || !tabsReadyNow) return;
 	// A document with no file yet has its place among the tabs too: it comes back there if it has text that was
 	// kept (ADR 0042), and one left empty has nothing to come back with and is passed over (restoreTabs).
-	remember(tabsKey(key), packTabs(cur.groups, cur.activeGroup));
+	backend.tabsKeep(key, packTabs(cur.groups, cur.activeGroup)).catch((e) => log(`which files are open could not be kept: ${e instanceof Error ? e.message : String(e)}`));
 }
 
 // --- the place each file was left at ------------------------------------------------------
@@ -1738,7 +1738,9 @@ export async function restoreTabs() {
 	try {
 		// What was unsaved when the folder was left, before any of its files is read: a file that is opened below
 		// opens with the text it was left with.
+		const wereOpen = root && !skipTabs ? recallTabs(root) : null;
 		if (root && !(await recallUnsaved(root, isCurrent))) return;
+		const saved = unpackTabs(await wereOpen);
 		if (!isCurrent()) return;
 		// The panels first: they are there at once, and the files take a moment to read.
 		const views = root ? unpackViews(recall(viewsKey(root)), LEFT_VIEWS, BOTTOM_VIEWS) : {};
@@ -1760,7 +1762,6 @@ export async function restoreTabs() {
 				run: () => void openKeptPending(root, () => workspaceResetEpoch() === btnEpoch && workspaceKey(snapshot(state).workspace) === root),
 			});
 		}
-		const saved = root && !skipTabs ? unpackTabs(recall(tabsKey(root))) : null;
 		if (root && !saved && !skipTabs) await openKeptPending(root, isCurrent);
 		if (!root || !saved || !isCurrent()) return;
 		const read: string[][] = [];
@@ -1823,8 +1824,8 @@ export async function restoreTabs() {
 			s.groups = used.length ? used : groups.slice(0, 1);
 			s.activeGroup = Math.max(0, used.findIndex((group) => group === inUse));
 		});
-		// Unsaved text of a file that had no tab among those (the tabs are remembered by the window, the text by the
-		// app: one may be there without the other) gets a tab of its own.
+		// Unsaved text of a file that had no tab among those (a crash may have come between the two, and a list of
+		// tabs may not read: one may be there without the other) gets a tab of its own.
 		await openKeptPending(root, isCurrent);
 	} finally {
 		if (isCurrent()) {
@@ -1854,6 +1855,13 @@ export async function restoreTabs() {
 		}
 	}
 }
+
+/** Which files were open there. Where it cannot be read the folder opens with none, but for those with unsaved text. */
+const recallTabs = (root: string) =>
+	backend.tabsKept(root).catch((e) => {
+		log(`which files were open in ${baseName(root)} could not be read: ${e instanceof Error ? e.message : String(e)}`);
+		return null;
+	});
 
 /**
  * Asks the backend for the unsaved text it kept for this folder, and puts it where a file that is opened finds it

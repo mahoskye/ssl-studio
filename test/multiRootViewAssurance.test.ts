@@ -1648,6 +1648,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 		const debugLoads: string[] = [];
 		let globalSettingsCalls = 0;
 
+		const keptTabs = new Map<string, string>();
 		await withMockBackendWs(
 			(method, args) => {
 				if (method === "read") return { text: "// ssl file\n", mtime: 100 };
@@ -1660,6 +1661,8 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 				if (method === "recent") return [];
 				if (method === "lspState") return { state: "stopped" };
 				if (method === "unsavedKept") return [];
+				if (method === "tabsKeep") keptTabs.set(String(args[0]), String(args[1]));
+				if (method === "tabsKept") return keptTabs.get(String(args[0])) ?? null;
 				if (method === "unsavedKeep") return undefined;
 				if (method === "unsavedCount") return undefined;
 				if (method === "debugPersistedLoad") {
@@ -1737,12 +1740,10 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — View & Solid 2.0.3 Live Mounts
 						workspaceFile: savedWsFile,
 						name: "saved-remote",
 					};
-					const { recall } = await import("../src/view/graph/canvas");
-					const { tabsKey } = await import("../src/view/editor/sessionTabs");
 					await (st.handleRemoteWorkspaceChange as any)(savedRemoteWs, "mutation");
 					flush();
-					const savedTabsRaw = recall(tabsKey(savedWsFile));
-					expect(savedTabsRaw).not.toBeNull();
+					for (let i = 0; i < 250 && !keptTabs.has(savedWsFile); i++) await Bun.sleep(20);
+					const savedTabsRaw = keptTabs.get(savedWsFile);
 					expect(savedTabsRaw!).toContain("keep1.ssl");
 					expect(savedTabsRaw!).toContain("keep2.ssl");
 
@@ -2741,6 +2742,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-1, C3-2, C3-6, C3-7, C3-8, C3
 		let resolveSlowRead: ((v: { text: string; mtime: number }) => void) | null = null;
 		let deferReadPath: string | null = null;
 		let deferSettingsB = false;
+		const keptTabs = new Map<string, string>();
 		let resolveSlowSettingsB: ((v: any) => void) | null = null;
 		const saveSettingsCalls: any[] = [];
 		const warnings: string[] = [];
@@ -2781,6 +2783,8 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-1, C3-2, C3-6, C3-7, C3-8, C3
 					if (method === "recent") return [];
 					if (method === "lspState") return { state: "stopped" };
 					if (method === "unsavedKept") return [];
+					if (method === "tabsKeep") keptTabs.set(String(args[0]), String(args[1]));
+					if (method === "tabsKept") return keptTabs.get(String(args[0])) ?? null;
 					if (method === "unsavedKeep") return undefined;
 					if (method === "unsavedCount") return undefined;
 					if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
@@ -2790,8 +2794,6 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-1, C3-2, C3-6, C3-7, C3-8, C3
 				async () => {
 					const st = await import("../src/view/state");
 					const appMod = await import("../src/view/shellEffects");
-					const { remember } = await import("../src/view/graph/canvas");
-					const { tabsKey } = await import("../src/view/editor/sessionTabs");
 					try {
 						// (a) openFile(fileB) mid-flight when workspace switches [A, B] -> [A, C] (same Primary rootA)
 						// MUST NOT open tab for fileB and MUST dispose its Monaco model.
@@ -2843,7 +2845,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-1, C3-2, C3-6, C3-7, C3-8, C3
 
 						// (c) Overlapping restoreTabs on same-Primary [A, B] -> [A, C] reset:
 						// earlier restoreTabs awaiting read(fileB) resolves AFTER reset -> MUST NOT open fileB!
-						remember(tabsKey(rootA), JSON.stringify({ groups: [{ tabs: [fileB], active: fileB }], activeGroup: 0 }));
+						keptTabs.set(rootA, JSON.stringify({ groups: [{ tabs: [fileB], active: fileB }], activeGroup: 0 }));
 						st.setState((s) => {
 							s.workspace = wsAB;
 							s.groups = [{ tabs: [], active: null }];
@@ -2852,7 +2854,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-1, C3-2, C3-6, C3-7, C3-8, C3
 						deferReadPath = fileB;
 						const staleRestore = st.restoreTabs();
 						await Bun.sleep(15);
-						remember(tabsKey(rootA), JSON.stringify({ groups: [{ tabs: [fileC], active: fileC }], activeGroup: 0 }));
+						keptTabs.set(rootA, JSON.stringify({ groups: [{ tabs: [fileC], active: fileC }], activeGroup: 0 }));
 						deferReadPath = null;
 						await st.handleRemoteWorkspaceChange(wsAC, "reset");
 						resolveSlowRead!({ text: "// stale restore B\n", mtime: 10 });

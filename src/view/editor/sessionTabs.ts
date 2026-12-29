@@ -1,12 +1,9 @@
 // The tabs that were open in a folder, kept so that the folder opens next time
-// as it was left. Only which files and which one was in front: unsaved text is
-// not kept here but by the app itself, outside the window's storage (ADR 0042).
+// as it was left: which files, and which one was in front. The app keeps them,
+// beside the unsaved text and outside the window's storage (ADR 0042, ADR 0132).
 
 export type TabGroup = { tabs: string[]; active: string | null; pinned?: string[] };
 export type TabSession = { groups: TabGroup[]; activeGroup: number };
-
-/** Where a folder's tabs are kept, among the choices a view remembers. */
-export const tabsKey = (root: string) => `tabs:${root}`;
 
 export function packTabs(groups: readonly TabGroup[], activeGroup: number): string {
 	return JSON.stringify({ groups: groups.map((g) => ({ tabs: [...g.tabs], active: g.active, ...(g.pinned?.length ? { pinned: [...g.pinned] } : {}) })), activeGroup });

@@ -1,6 +1,8 @@
 // The everyday task `close` (docs/qa/README.md) and what goes with it, in the running app: tabs, split editors, Open
 // Editors, and closing with text that is not saved.
 import { expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { DOUBLE, inApp, RIGHT, type RunningApp } from "./runningApp";
 
 /** The tabs of each group, in order: "one.ssl | two.ssl (selected)". What is said of a tab beside its name stays. */
@@ -124,4 +126,35 @@ test("the app comes back as it was closed: both groups with their tabs, the pinn
 	await app.keys("mod+s");
 	await app.saved("../stations/Rain.ssl", "/* Rain;\r\n/* Snow;\r\n/* Wind; and frost;");
 	await shows(app, before.replaceAll(", unsaved changes", ""));
+}));
+
+test("after a crash the tabs are those of the moment before it, and the unsaved text is in them", inApp({
+	files: { "one.ssl": "/* one;\n", "two.ssl": "/* two;\n", "three.ssl": "/* three;\n" },
+}, async (app) => {
+	/** Whether the app has written these words down among its own files: what it is still to write a crash may take. */
+	const kept = (name: RegExp, words: string) => app.until(`the app has kept ${words}`, () => {
+		const own = join(app.base, "home");
+		return readdirSync(own, { recursive: true, encoding: "utf8" }).some((path) => name.test(basename(path)) && readFileSync(join(own, path), "utf8").includes(words));
+	});
+	for (const name of ["one.ssl", "two.ssl"]) await app.open(name);
+	await app.sees("1 | /* two;");
+	await app.type("/* Rain;");
+	await app.click(await app.in(TABS, "one.ssl"), RIGHT);
+	await app.click("Pin");
+	await kept(/^f-.*\.json$/, "/* Rain;");
+	await app.click(await app.in(TABS, "two.ssl"));
+	await app.keys("mod+\\");
+	await app.open("three.ssl");
+	const before = "one.ssl, pinned, two.ssl, unsaved changes (selected) | two.ssl, unsaved changes, three.ssl (selected)";
+	await shows(app, before);
+	await kept(/^tabs\.json$/, "three.ssl");
+	await app.killed();
+	await shows(app, before);
+	await app.sees("1 | /* Rain;/* two;");
+	expect(app.disk("two.ssl")).toBe("/* two;\n");
+	// Of one that was closed nothing is left.
+	await app.keys("mod+w");
+	await shows(app, "one.ssl, pinned, two.ssl, unsaved changes (selected) | two.ssl, unsaved changes (selected)");
+	await app.killed();
+	await shows(app, "one.ssl, pinned, two.ssl, unsaved changes (selected) | two.ssl, unsaved changes (selected)");
 }));
