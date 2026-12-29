@@ -43,6 +43,7 @@ test("a second press takes no folder, writes in no cell and opens no list again,
 	await app.click('[aria-label^="Source control"]');
 	await goOn(app, "Click to switch local branch");
 	await pressAt(app, "Enter");
+	await app.until("the list of branches is there", async () => /^combobox/.test(await app.keyboard()));
 	await app.type("snow");
 	at = await pressAt(app, "Enter");
 	await app.until("the branch is another one", () => app.git("branch", "--show-current") === "snow");
@@ -95,6 +96,7 @@ test("a quick hand loses no key that it means: into the file that was gone to, d
 	await app.click('[aria-label^="Source control"]');
 	await goOn(app, "Click to switch local branch");
 	await pressAt(app, "Enter");
+	await app.until("the list of branches is there", async () => /^combobox/.test(await app.keyboard()));
 	await app.type("snow");
 	await pressAt(app, "Enter");
 	await has(app, 'button "snow"');

@@ -625,12 +625,21 @@ export class RunningApp {
 	/** Where to press: the words on a thing (whole, else in part), a selector that begins with `.`, `#`, `[` or `name[`, or a place. */
 	private async at(what: string | Point, dimToo = true): Promise<Point> {
 		if (typeof what !== "string") return what;
-		return this.found(async () => {
+		const now = () => this.found<Point>(async () => {
 			const at = await (/^([.#[]|[a-z]+\[)/.test(what)
 				? this.browser.evaluate<any>(`(() => { const all = [...document.querySelectorAll(${JSON.stringify(what)})], el = all.find((it) => it.getClientRects().length); if (!el) return { error: ${JSON.stringify(`Nothing in sight fits ${what}.`)} }; el.scrollIntoView({ block: "nearest" }); const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, dim: el.matches(":disabled") }; })()`)
 				: this.browser.page<any>("find", what));
 			return at.dim && !dimToo ? { error: `Greyed out: ${at.says ?? what}` } : at;
 		});
+		// While the window is still being drawn a thing moves on, and a press would go to what comes to its place.
+		let at = await now();
+		for (const from = Date.now(); Date.now() - from < 1500; ) {
+			await sleep(30);
+			const was = at;
+			at = await now();
+			if (at.x === was.x && at.y === was.y) break;
+		}
+		return at;
 	}
 	/** Asks until there is an answer that is no error. */
 	private async found<T>(ask: () => Promise<T | { error: string }>): Promise<T> {
@@ -840,9 +849,15 @@ export class RunningApp {
 		const [front, look] = [await this.front(), await this.look()];
 		const file = join(tmpdir(), `ssl-studio-running-${basename(this.base).slice(-6)}.png`);
 		const picture = await Promise.race([this.browser.shot().then((shot) => (writeFileSync(file, shot), file)), sleep(most).then(() => `none within ${most / 1000} s`)]);
+		// A notice leaves after ten seconds, and what it said is often why nothing came.
+		const bell = await this.measure<string>(`(async () => {
+			if (!document.querySelector(".notice-list")) document.querySelector(".status-bell")?.click();
+			await new Promise((done) => setTimeout(done, 200));
+			return [...document.querySelectorAll(".notice-list .toast, .notice-list-rows > *")].map((each) => each.innerText.replace(/\\s+/g, " ").trim()).filter((each, at, all) => each && all.indexOf(each) === at).join(" | ");
+		})()`).catch((why) => `not to be read (${why})`);
 		// Which one GitHub has is written nowhere else, and versions differ in when they let go of a greyed-out button.
 		const { product } = await this.browser.send("Browser.getVersion").catch(() => ({ product: "a browser that does not say its version" }));
-		return `In ${product}. Keyboard: ${front.keyboard}. In front: ${front.dialogs.join(" | ") || "nothing"}. Notices: ${front.notices.join(" | ") || "none"}. Thrown: ${this.thrown.join(" | ") || "nothing"}\nPicture: ${picture}\n${look.slice(0, 9000)}`;
+		return `In ${product}. Keyboard: ${front.keyboard}. In front: ${front.dialogs.join(" | ") || "nothing"}. Notices: ${front.notices.join(" | ") || "none"}. Behind the bell: ${bell || "none"}. Thrown: ${this.thrown.join(" | ") || "nothing"}\nPicture: ${picture}\n${look.slice(0, 9000)}`;
 	}
 
 	// ------------------------------------------------------------ what is on the disk

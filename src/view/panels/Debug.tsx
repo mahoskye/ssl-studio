@@ -1,7 +1,7 @@
 // VS Code-style Run & Debug sidebar panel (ADR 0032 & ADR 0055):
 // target/procedure/backend picker, auto-discovered parameters & SQL fixtures,
 // live/trace-replay stepping toolbar, Variables tree, Watch, Call Stack, and Breakpoints.
-import { createEffect, createMemo, createSignal, For, Show, snapshot, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, flush, For, Show, snapshot, untrack } from "solid-js";
 import {
 	extractSqlPlaceholders,
 	type DebugBackendKind,
@@ -16,6 +16,7 @@ import { splitAtLine } from "../../shared/sqlDataSource";
 import { backend } from "../backend";
 import { openSettings } from "../commands";
 import {
+	registerProcedureKnown,
 	autoDebugBackend,
 	cachedDataSourceSqlStartLine,
 	clearSessionAuthSecret,
@@ -510,6 +511,9 @@ function VariableTreeNodes(props: {
 	);
 }
 
+/** How long a run waits for the procedures of its script. */
+const PROCEDURES_MS = 10_000;
+
 export function DebugPanel() {
 	const [allFixtures, setAllFixtures] = createSignal<string[]>([]);
 	const [fixturesLoaded, setFixturesLoaded] = createSignal(false);
@@ -909,8 +913,44 @@ export function DebugPanel() {
 		setSelectedFixtures(next.length === all.length ? null : next);
 	};
 
+	/**
+	 * Which procedure is run is chosen from the language server's list, which comes a moment after the script. A run that
+	 * was asked for before that used to be one of the whole script, and nothing said so.
+	 */
+	let waiting = false;
+	const procedureKnown = async (): Promise<boolean> => {
+		if (waiting) return false;
+		const p = targetPath();
+		if (!p || targetKind() !== "script") return true;
+		const canonP = canonical(p);
+		const chosen = () => {
+			const cur = snapshot(debug);
+			return cur.selectedProcedurePath === canonP && (cur.selectedProcedure !== "" || cur.selectedProcedureTopLevelPath === canonP);
+		};
+		const comes = () => state.lsp.state === "running" || state.lsp.state === "starting";
+		waiting = true;
+		try {
+			for (const from = Date.now(); untrack(() => !symbolsReady() && comes()) && !chosen(); await new Promise((done) => setTimeout(done, 30))) {
+				if (untrack(targetPath) !== p) return false;
+				if (Date.now() - from > PROCEDURES_MS) {
+					notify(`The language server has not listed the procedures of ${baseName(p)} yet, so the whole script is run.`);
+					break;
+				}
+			}
+			// The choice, and the parameters that go with it, follow from the list.
+			flush();
+			return untrack(targetPath) === p;
+		} finally {
+			waiting = false;
+		}
+	};
+	createEffect(
+		() => root(),
+		() => registerProcedureKnown(procedureKnown),
+	);
+
 	const handleLaunch = async () => {
-		if (isDebugLaunchPending()) return;
+		if (isDebugLaunchPending() || !(await procedureKnown())) return;
 		flushActiveDebugMarks();
 		const p = targetPath();
 		const kind = targetKind();

@@ -126,3 +126,11 @@ None open.
 - **A search result in a plan that is written on one line is listed under "End › End",**
   whichever step it is in. It leads to the right step.
   *Seen by: test in the app, 2026-12-28.*
+- **"Debug: Run / Debug current file" runs the whole script while Run and Debug was never
+  open.** The panel chooses the first procedure of a script that has nothing outside its
+  procedures, and the command only takes over what the panel chose.
+  *Seen by: the code, 2026-12-29.*
+- **Letters typed before the list of branches is there are lost.** The list opens once git has
+  named the branches, a few tenths of a second on a slow Windows machine. Enter then takes the
+  branch one is on, and nothing is switched.
+  *Seen by: test in the app on Windows, 2026-12-29.*

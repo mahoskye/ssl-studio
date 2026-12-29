@@ -184,8 +184,13 @@ function inPage() {
 		/** What a person sees, in words: the same again is the same beginning. */
 		face: () => {
 			const marks = [...document.querySelectorAll(`${PRESS}, input, select, textarea`)].filter((el) => drawn(el) || (row(el) && drawn(row(el)!))).map((el) => `${el.hasAttribute("data-row") ? "" : says(el)} ${["aria-expanded", "aria-selected", "aria-checked", "aria-pressed", "aria-current"].map((name) => el.getAttribute(name)?.[0] ?? "-").join("")} ${off(el) ? "off" : ""} ${el.matches("input, select, textarea") ? `${(el as HTMLInputElement).value}${(el as HTMLInputElement).checked ?? ""}` : ""}`);
-			// What a shell writes, and when, is its own.
-			const text = [...document.querySelectorAll<HTMLElement>(".xterm")].reduce((all, shell) => all.replace(shell.innerText, () => ""), document.body.innerText);
+			// The names of parameters are put between the words of a script when the language server has them, sooner or later.
+			const without = document.head.appendChild(document.createElement("style"));
+			without.textContent = ".view-line [class*=dyn-rule] { display: none !important; }";
+			const whole = document.body.innerText;
+			// What a shell writes, and when, is its own. So are the lines of Output, but not whether there are any.
+			const text = [...document.querySelectorAll<HTMLElement>(".xterm, .output-text, .output-time")].reduce((all, own) => all.replace(own.innerText, () => ""), whole) + (document.querySelector(".output-text") ? "\nOutput has lines" : "");
+			without.remove();
 			return `${steady(text)}\n${marks.join("\n")}`;
 		},
 		/** Where to press: made visible, with its row under the mouse where it shows only then. */
@@ -411,6 +416,8 @@ export class Hand {
 /** Presses Enter or the blank, and gives the time at which that was: one more is pressed soon after it, however long the app takes for the first. */
 export async function pressAt(app: RunningApp, key: "Enter" | " ", at = Date.now()): Promise<number> {
 	const hand = new Hand(app);
+	// A press of a time to come is one of now for newer browsers: that time is waited for.
+	await Bun.sleep(Math.max(0, at - Date.now()));
 	await hand.send("keyDown", key, { at });
 	await hand.send("keyUp", key, { at });
 	await app["browser"].settle(1500);

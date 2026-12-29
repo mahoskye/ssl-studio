@@ -1231,6 +1231,7 @@ export function GitPanel() {
 		if (!stageFirst || stops()) return;
 		if (committing.has(key)) return notify("The commit is being made.");
 		isCommitting(key, true);
+		let underWay = true;
 		try {
 			if (!(await stageFirst()) || stops()) return;
 			// Staged for this commit just now, or asked about: what stands in its way by now is said.
@@ -1238,13 +1239,15 @@ export function GitPanel() {
 			const amend = amendOf(root)?.sha;
 			const made = await commit(submitted.trim(), root, amend, stops);
 			if (isStale()) return;
+			// Refused, there is none under way: with other words it is made at once, and does not wait for the list.
+			if (!made) isCommitting(key, (underWay = false));
 			if (made && amend) endAmend(root);
 			if (made && messageForRepo(root) === submitted) setMessageForRepo(root, "");
 			// Until the list is without what was committed, a second press would be for the same files.
 			await refreshGit();
 		} finally {
 			// In another project nothing is under way, or another commit is.
-			if (!isStale()) isCommitting(key, false);
+			if (underWay && !isStale()) isCommitting(key, false);
 		}
 	};
 	const stageAll = () => stageAllFiles(changes());

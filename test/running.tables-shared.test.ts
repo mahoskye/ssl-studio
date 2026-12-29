@@ -2,7 +2,7 @@
 // Whatever is chosen, marked, cut or asked for in it is still about the row it was about.
 import { expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
-import { cell, inApp, RIGHT, type RunningApp, SHIFT } from "./runningApp";
+import { cell, inApp, NEW_LINE, RIGHT, type RunningApp, SHIFT } from "./runningApp";
 
 const HEAD = "Well,Name,Depth";
 const ROWS = ["W-01,Mill,1", "W-02,Quarry,2", "W-03,Ferry,3", "W-04,Weir,4", "W-05,Lock,5"];
@@ -133,7 +133,7 @@ test("ticked rows are pasted into a table without the names of the columns, and 
 	await app.open("new.csv");
 	await app.sees("Nothing is in this file yet.");
 	await app.keys("mod+v", "mod+s");
-	await app.saved("registry/new.csv", lines(HEAD, ROWS[1]!));
+	await app.saved("registry/new.csv", lines(HEAD, ROWS[1]!).replaceAll("\n", NEW_LINE));
 
 	await app.open("wells.csv");
 	await writes(app, ROWS);

@@ -135,6 +135,15 @@ const knownDataSourceSqlStartLine = new Map<string, number>();
 /** Caches last ready LSP document symbols per workspace path across DebugPanel unmount/remount, tab close, and rename/delete. */
 const cachedDebugSymbolsByPath = new Map<string, readonly unknown[]>();
 
+/** Run and Debug, while it is open: waits until it knows which procedure of a script is run. False when that is no longer wanted. */
+let procedureKnown: (() => Promise<boolean>) | null = null;
+export function registerProcedureKnown(fn: () => Promise<boolean>): () => void {
+	procedureKnown = fn;
+	return () => {
+		if (procedureKnown === fn) procedureKnown = null;
+	};
+}
+
 export function registerDebugMarksFlusher(fn: () => void) {
 	debugMarksFlusher = fn;
 }
@@ -2079,6 +2088,7 @@ export async function launchDebug(opts: {
 }
 
 export async function runActiveFileInDebugger() {
+	if (procedureKnown && !(await procedureKnown())) return;
 	const cur = snapshot(debug);
 	const pinned = cur.pinnedTarget && isInsideWorkspace(cur.pinnedTarget) ? cur.pinnedTarget : null;
 	const candidate = pinned || activePath();
