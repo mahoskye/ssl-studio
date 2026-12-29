@@ -26,6 +26,9 @@ None open.
 
 ## P3
 
+- **F2 once opened no box for the new name.** The cursor was in the editor, nothing
+  was said, and the same test passed when it was run again.
+  *Seen by: a test in the running app on macOS, 2026-12-29.*
 - **Opening a document puts the terminal away.** The bottom panel is remembered for
   code and for documents apart ([ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md)),
   so `README.md` after a script closes it. Once, a command meant for the shell was

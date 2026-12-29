@@ -786,6 +786,12 @@ export function DebugPanel() {
 		return out;
 	});
 
+	const serverComes = () => state.lsp.state === "running" || state.lsp.state === "starting";
+	/** The language server has yet to say which procedures there are. */
+	const readsProcedures = createMemo(() => procedures().length === 0 && !symbolsReady() && serverComes());
+	/** A procedure that was chosen before, while there is no list it could be in. */
+	const unlistedProcedure = createMemo(() => (procedures().length === 0 ? debug.selectedProcedure : ""));
+
 	// Top-level `:PARAMETERS` symbols (standard in STARLIMS server scripts and SSL-mode `.ds` files).
 	const topLevelParams = createMemo(() => {
 		const out: string[] = [];
@@ -836,8 +842,8 @@ export function DebugPanel() {
 
 	// Sync native <select> value after procedure options update so the UI never displays a stale item.
 	createEffect(
-		() => [procedures(), debug.selectedProcedure] as const,
-		([, sel]) => {
+		() => [debug.selectedProcedure, procedures(), readsProcedures(), unlistedProcedure()] as const,
+		([sel]) => {
 			if (procSelectEl && procSelectEl.value !== sel) {
 				procSelectEl.value = sel;
 			}
@@ -927,10 +933,9 @@ export function DebugPanel() {
 			const cur = snapshot(debug);
 			return cur.selectedProcedurePath === canonP && (cur.selectedProcedure !== "" || cur.selectedProcedureTopLevelPath === canonP);
 		};
-		const comes = () => state.lsp.state === "running" || state.lsp.state === "starting";
 		waiting = true;
 		try {
-			for (const from = Date.now(); untrack(() => !symbolsReady() && comes()) && !chosen(); await new Promise((done) => setTimeout(done, 30))) {
+			for (const from = Date.now(); untrack(() => !symbolsReady() && serverComes()) && !chosen(); await new Promise((done) => setTimeout(done, 30))) {
 				if (untrack(targetPath) !== p) return false;
 				if (Date.now() - from > PROCEDURES_MS) {
 					notify(`The language server has not listed the procedures of ${baseName(p)} yet, so the whole script is run.`);
@@ -1144,7 +1149,8 @@ export function DebugPanel() {
 						</div>
 					</div>
 
-					<Show when={targetKind() === "script" && procedures().length > 0}>
+					{/* There for every script from the start: a row that came with the list pushed the run button away from under the mouse. */}
+					<Show when={targetKind() === "script"}>
 						<div class="debug-field-row">
 							<label class="debug-field-label" for="debug-proc-select">Procedure</label>
 							<select
@@ -1163,7 +1169,10 @@ export function DebugPanel() {
 									});
 								}}
 							>
-								<option value="">(Top-level script)</option>
+								<Show when={!readsProcedures() || unlistedProcedure()} fallback={<option value="">Reading the procedures…</option>}>
+									<option value="">(Top-level script)</option>
+								</Show>
+								<Show when={unlistedProcedure()}>{(name) => <option value={name()}>{name()}</option>}</Show>
 								<For each={procedures()} keyed={(pr) => `${pr.name}@${pr.line}`}>
 									{(pr) => <option value={pr().name}>{pr().name} (L{pr().line})</option>}
 								</For>
