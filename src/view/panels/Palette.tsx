@@ -1717,7 +1717,7 @@ export function Palette() {
 																	<div class="plan-inspector">
 																		<section class="plan-prop-section plan-step-section" aria-label={heading()}>
 																			<div class="plan-step-head">
-																				<Icon name={iconName()} class={`plan-sel-icon ${displayKind()}`} />
+																				<Icon name={iconName()} class={`plan-sel-icon of-${displayKind()}`} />
 																				<span class="plan-prop-title">{heading()}</span>
 																				<Show when={several() > 1}>
 																					<span class="hint" title="The fields here are those of this one. Delete, the arrow keys with Shift and “Set stage group…” go for all that are selected.">

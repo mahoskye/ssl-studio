@@ -870,11 +870,12 @@ export function checkRefs(plan: Plan, known: (ref: string) => boolean): Finding[
 
 // --- between the chart and its text ------------------------------------------------
 
+/** From its first bracket to behind its last one. What has a line to itself has the whole line, with the blanks before it and the comma after it. */
+type ScannedEntry = { startLine: number; column: number; endLine: number; endColumn: number };
 type ScannedPlanJson = {
 	topFields: Map<string, number>;
-	nodes: { id: string; idLine: number; startLine: number; endLine: number }[];
-	edges: { from: string; to: string; line: number; startLine: number; endLine: number }[];
-	nodesRange: { startLine: number; endLine: number } | null;
+	nodes: ({ id: string; idLine: number } & ScannedEntry)[];
+	edges: ({ from: string; to: string; line: number } & ScannedEntry)[];
 };
 
 type JsonFrame = {
@@ -883,6 +884,7 @@ type JsonFrame = {
 	expectKey?: boolean;
 	pendingKey?: string;
 	startLine: number;
+	column?: number;
 	nodeId?: string;
 	nodeIdLine?: number;
 	edgeFrom?: string;
@@ -890,18 +892,20 @@ type JsonFrame = {
 	edgeFromLine?: number;
 };
 
+const LINE_ENDS = /[ \t\r,]*(?:\n|$)/y;
 /** Structural JSON scanner tracking brace/bracket depth and line numbers regardless of indentation or field order. */
 function scanPlanJson(text: string): ScannedPlanJson {
 	const topFields = new Map<string, number>();
 	const nodes: ScannedPlanJson["nodes"] = [];
 	const edges: ScannedPlanJson["edges"] = [];
-	let nodesRange: ScannedPlanJson["nodesRange"] = null;
 	let seenNodesArray = false;
 	let seenEdgesArray = false;
 	const stack: JsonFrame[] = [];
 
 	let i = 0;
 	let line = 1;
+	/** Where the line begins that `i` is in. */
+	let lineStart = 0;
 	const len = text.length;
 
 	const skipWs = () => {
@@ -909,7 +913,7 @@ function scanPlanJson(text: string): ScannedPlanJson {
 			const c = text.charCodeAt(i);
 			if (c === 10) {
 				line++;
-				i++;
+				lineStart = ++i;
 			} else if (c === 32 || c === 9 || c === 13) {
 				i++;
 			} else break;
@@ -926,14 +930,14 @@ function scanPlanJson(text: string): ScannedPlanJson {
 				// backslash escape
 				i++;
 				if (i < len) {
-					if (text.charCodeAt(i) === 10) line++;
+					if (text.charCodeAt(i) === 10) line++, (lineStart = i + 1);
 					i++;
 				}
 			} else if (c === 34) {
 				i++;
 				break;
 			} else {
-				if (c === 10) line++;
+				if (c === 10) line++, (lineStart = i + 1);
 				i++;
 			}
 		}
@@ -981,13 +985,14 @@ function scanPlanJson(text: string): ScannedPlanJson {
 		}
 
 		if (ch === "{") {
+			const column = top?.section === "nodes-array" || top?.section === "edges-array" ? (text.slice(lineStart, i).trim() ? i - lineStart + 1 : 1) : undefined;
 			i++;
 			if (!top) {
 				stack.push({ type: "object", section: "root", expectKey: true, startLine: line });
 			} else if (top.type === "array" && top.section === "nodes-array") {
-				stack.push({ type: "object", section: "node-obj", expectKey: true, startLine: line });
+				stack.push({ type: "object", section: "node-obj", expectKey: true, startLine: line, column });
 			} else if (top.type === "array" && top.section === "edges-array") {
-				stack.push({ type: "object", section: "edge-obj", expectKey: true, startLine: line });
+				stack.push({ type: "object", section: "edge-obj", expectKey: true, startLine: line, column });
 			} else {
 				if (top.type === "object") top.pendingKey = undefined;
 				stack.push({ type: "object", expectKey: true, startLine: line });
@@ -998,10 +1003,12 @@ function scanPlanJson(text: string): ScannedPlanJson {
 		if (ch === "}") {
 			i++;
 			const closed = stack.pop();
+			LINE_ENDS.lastIndex = i;
+			const entry = closed && { startLine: closed.startLine, column: closed.column ?? 1, endLine: line, endColumn: LINE_ENDS.test(text) ? Infinity : i - lineStart + 1 };
 			if (closed?.section === "node-obj" && closed.nodeId !== undefined) {
-				nodes.push({ id: closed.nodeId, idLine: closed.nodeIdLine!, startLine: closed.startLine, endLine: line });
+				nodes.push({ id: closed.nodeId, idLine: closed.nodeIdLine!, ...entry! });
 			} else if (closed?.section === "edge-obj" && closed.edgeFrom !== undefined && closed.edgeTo !== undefined) {
-				edges.push({ from: closed.edgeFrom, to: closed.edgeTo, line: closed.edgeFromLine ?? closed.startLine, startLine: closed.startLine, endLine: line });
+				edges.push({ from: closed.edgeFrom, to: closed.edgeTo, line: closed.edgeFromLine ?? closed.startLine, ...entry! });
 			}
 			continue;
 		}
@@ -1010,7 +1017,6 @@ function scanPlanJson(text: string): ScannedPlanJson {
 			i++;
 			if (top?.type === "object" && top.section === "root" && top.pendingKey === "nodes" && !seenNodesArray) {
 				seenNodesArray = true;
-				nodesRange = { startLine: line, endLine: Number.MAX_SAFE_INTEGER };
 				top.pendingKey = undefined;
 				stack.push({ type: "array", section: "nodes-array", startLine: line });
 			} else if (top?.type === "object" && top.section === "root" && top.pendingKey === "edges" && !seenEdgesArray) {
@@ -1026,10 +1032,7 @@ function scanPlanJson(text: string): ScannedPlanJson {
 
 		if (ch === "]") {
 			i++;
-			const closed = stack.pop();
-			if (closed?.section === "nodes-array" && nodesRange) {
-				nodesRange.endLine = line;
-			}
+			stack.pop();
 			continue;
 		}
 
@@ -1052,8 +1055,7 @@ function scanPlanJson(text: string): ScannedPlanJson {
 		if (top?.type === "object") top.pendingKey = undefined;
 	}
 
-	if (nodesRange && nodesRange.endLine === Number.MAX_SAFE_INTEGER) nodesRange.endLine = line;
-	return { topFields, nodes, edges, nodesRange };
+	return { topFields, nodes, edges };
 }
 
 /** Each node's 1-based line in the plan's text. */
@@ -1066,20 +1068,29 @@ export function nodeLines(text: string, plan: Plan): Map<string, number> {
 	return result;
 }
 
-/** The node whose lines hold the text cursor: the chart's selection. */
-export function nodeAtLine(text: string, plan: Plan, line: number): string | null {
-	const ids = new Set(plan.nodes.map((n) => n.id));
-	const scanned = scanPlanJson(text);
-	if (!scanned.nodesRange || line < scanned.nodesRange.startLine || line > scanned.nodesRange.endLine) return null;
-	for (const entry of scanned.nodes) {
-		if (ids.has(entry.id) && line >= entry.startLine && line <= entry.endLine) return entry.id;
-	}
-	return null;
+/**
+ * Where the text cursor stands for a node to be chosen: in its line, and where several nodes share that, at its beginning.
+ * Null where none is asked for, or it is not in the plan. After a change made in the chart the cursor is put there again: an
+ * edit of several lines leaves it at one of its ends, on another node.
+ */
+export function nodePlace(text: string, plan: Plan, id: string | null | undefined): { line: number; column: number } | null {
+	const entry = plan.nodes.some((node) => node.id === id) && scanPlanJson(text).nodes.find((each) => each.id === id);
+	return entry ? { line: entry.idLine, column: entry.idLine > entry.startLine ? 1 : entry.column } : null;
 }
 
-/** The arrow whose lines hold a line of the text. */
-export function edgeAtLine(text: string, line: number): { from: string; to: string } | null {
-	const at = scanPlanJson(text).edges.find((entry) => line >= entry.startLine && line <= entry.endLine);
+/** Of what the lines of a text hold, the one at a place, or the first one in the line. */
+const entryAt = <T extends ScannedEntry>(entries: T[], line: number, column?: number): T | undefined =>
+	entries.find((each) => line >= each.startLine && line <= each.endLine && (column === undefined || ((line > each.startLine || column >= each.column) && (line < each.endLine || column <= each.endColumn))));
+
+/** The node that holds the text cursor: the chart's selection. */
+export function nodeAtLine(text: string, plan: Plan, line: number, column?: number): string | null {
+	const ids = new Set(plan.nodes.map((n) => n.id));
+	return entryAt(scanPlanJson(text).nodes.filter((each) => ids.has(each.id)), line, column)?.id ?? null;
+}
+
+/** The arrow that holds a place of the text. */
+export function edgeAtLine(text: string, line: number, column?: number): { from: string; to: string } | null {
+	const at = entryAt(scanPlanJson(text).edges, line, column);
 	return at ? { from: at.from, to: at.to } : null;
 }
 

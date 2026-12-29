@@ -300,7 +300,7 @@ describe("PlanView.tsx — pure helpers & layout invariants", () => {
 
 		// ELK layout effect cleans up and guards stale/unmounted runs in both try & catch.
 		expect(src).toContain("onCleanup(() => ++layoutRun);");
-		expect(src).toContain("if (!key || !p) {\n\t\t\t\t++layoutRun;\n\t\t\t\treturn;\n\t\t\t}");
+		expect(src).toContain("if (!key || !p) {\n\t\t\t\tearly.length = 0;\n\t\t\t\t++layoutRun;\n\t\t\t\treturn;\n\t\t\t}");
 		expect(src).toMatch(/catch \(e: any\) \{\s*if \(run !== layoutRun\) return;/);
 
 		// Text -> Chart fit() effect watches isTextMode() and layout().

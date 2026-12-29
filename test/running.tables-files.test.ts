@@ -84,8 +84,9 @@ test("a file changed on the disk is shown as it is now, and what is typed over i
 	writeFileSync(app.path("registry/wells.csv"), OUTSIDE);
 	await app.sees("Ferry");
 	expect(await rows(app)).toEqual(["W-00|Ferry|0", "W-01|Mill|1", "W-02|Quarry|2"]);
-	expect(await at(app)).toBe("2 2");
+	expect(await at(app)).toBe("3 2");
 	// Now while a cell is open.
+	await app.keys("up");
 	await app.keys("f2");
 	await app.type(" Lane");
 	writeFileSync(app.path("registry/wells.csv"), WELLS);
@@ -100,6 +101,40 @@ test("a file changed on the disk is shown as it is now, and what is typed over i
 	await app.click("Overwrite the file on disk");
 	await app.saved("registry/wells.csv", OUTSIDE.replace("Mill", "Mill Lane"));
 	await app.until("nothing is unsaved", async () => !(await app.look("[role=tablist]")).includes("unsaved"));
+}));
+
+test("what is chosen goes along with its row when somebody else adds rows and takes some away, also behind another tab", inApp({
+	files: { "registry/wells.csv": WELLS, "registry/depths.csv": lines("Read,Depth", "2,dry", "2,dry", "5,wet"), "notes.md": "# Notes\n" },
+}, async (app) => {
+	const writes = async (name: string, text: string, shown: string) => {
+		writeFileSync(app.path(name), text);
+		await app.sees(shown);
+	};
+	await app.open("wells.csv");
+	await app.click(cell(2, 2));
+	await writes("registry/wells.csv", OUTSIDE, "Ferry");
+	expect(await at(app)).toBe("3 2");
+	await app.type("Quarry pit");
+	await app.keys("enter", "mod+s");
+	await app.saved("registry/wells.csv", OUTSIDE.replace("Quarry", "Quarry pit"));
+	// Its row is gone: the next one is chosen, or the one before where there is none.
+	await app.click(cell(2, 2));
+	await writes("registry/wells.csv", lines("Well,Name,Depth", "W-00,Ferry,0", "W-02,Quarry pit,2", "W-04,Weir,4"), "Weir");
+	expect(await at(app)).toBe("2 2");
+	await app.keys("down");
+	await writes("registry/wells.csv", lines("Well,Name,Depth", "W-00,Ferry,0", "W-02,Quarry deep,2"), "Quarry deep");
+	expect(await at(app)).toBe("2 2");
+	// Behind another tab.
+	await app.open("notes.md");
+	writeFileSync(app.path("registry/wells.csv"), lines("Well,Name,Depth", "W-00,Ferry,0", "W-01,Mill,1", "W-02,Quarry deep,2"));
+	await app.open("wells.csv");
+	await app.sees("Mill");
+	await app.until("the keyboard is in the third row", async () => (await at(app)) === "3 2");
+	// Nothing names a row here, and two say the same.
+	await app.open("depths.csv");
+	await app.click(cell(3, 2));
+	await writes("registry/depths.csv", lines("Read,Depth", "7,frozen", "2,dry", "2,dry", "5,wet"), "frozen");
+	expect(await at(app)).toBe("4 2");
 }));
 
 const RAIN = lines("Station,Day,Rain", ...Array.from({ length: 4000 }, (_, i) => `R-${i + 1},2026-01-01,${i % 7}`));

@@ -2,6 +2,9 @@
 //
 //   bun scripts/test.ts               every test
 //   bun scripts/test.ts rename keys   only the files with that in their name
+//   bun scripts/test.ts --no-walks    all but the walks, which press everything that the window shows (running.keyboard-*, ADR 0121)
+//   bun scripts/test.ts --walks       the walks alone, about a minute each; with --part 2/3 every third one, from the second
+//   ... --list                        only says which files those are
 //
 // Those that press the running app (test/running.*, ADR 0119) come after the others, two for each that ran at a time.
 //
@@ -16,6 +19,7 @@
 import { readdirSync, statSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
+import { parseArgs } from "node:util";
 
 const root = resolve(import.meta.dir, "..");
 // Bun gives a test five seconds, which one that writes 500 files does not always have beside three others on Windows.
@@ -23,14 +27,28 @@ const LONGEST = ["--timeout", "30000"];
 // Bun names the tests it left out, but not to a coding agent, which it knows by these.
 const env = { ...process.env, AGENT: "0", CLAUDECODE: "0", REPL_ID: "0" };
 
-const asked = process.argv.slice(2);
+const { values: only, positionals: asked } = parseArgs({ allowPositionals: true, options: { walks: { type: "boolean" }, "no-walks": { type: "boolean" }, part: { type: "string" }, list: { type: "boolean" } } });
+const [, which, of] = /^([1-9]\d*)\/([1-9]\d*)$/.exec(only.part ?? "1/1")?.map(Number) ?? [];
+if (!which || !of || which > of) throw new Error(`--part is a number of so many, such as 2/3, and not "${only.part}"`);
 const all = readdirSync(join(root, "test")).filter((name) => name.endsWith(".test.ts"));
-const files = all.filter((name) => !asked.length || asked.some((part) => `test/${name}`.includes(part.replaceAll("\\", "/"))));
+const files = all
+	.filter((name) => !asked.length || asked.some((part) => `test/${name}`.includes(part.replaceAll("\\", "/"))))
+	.filter((name) => !only[name.startsWith("running.keyboard-") ? "no-walks" : "walks"])
+	.sort()
+	.filter((_, i) => i % of === which - 1);
+if (only.list) {
+	console.log(files.join("\n"));
+	process.exit(0);
+}
 for (const part of asked)
 	if (!all.some((name) => `test/${name}`.includes(part.replaceAll("\\", "/")))) {
 		console.error(`No test file has "${part}" in its name.`);
 		process.exit(1);
 	}
+if (!files.length) {
+	console.error("No test file is left to run.");
+	process.exit(1);
+}
 // The largest first, so that none of them is left to run alone at the end.
 const size = new Map(files.map((name) => [name, statSync(join(root, "test", name)).size]));
 files.sort((a, b) => size.get(b)! - size.get(a)! || a.localeCompare(b));
@@ -97,6 +115,7 @@ await Promise.all(
 	}),
 );
 console.log(`${total.pass} pass, ${total.skip} left out, ${total.fail} fail in ${files.length} files, ${Math.round((performance.now() - started) / 1000)} s`);
+if (only["no-walks"]) console.log("The walks were not among them: bun scripts/test.ts --walks");
 if (failed.length) console.log(`Again, these alone: bun scripts/test.ts ${failed.join(" ")}`);
 // A test that did not run has found nothing out: it is no pass. What it needs is said where it is written.
 if (total.skip || leftOut.size) console.log(`Left out, which counts as failed:\n${[...leftOut].map((name) => `  ${name}`).join("\n")}`);

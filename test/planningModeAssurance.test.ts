@@ -26,6 +26,7 @@ import {
 	nodeAtLine,
 	nodeDocsOf,
 	nodeLines,
+	nodePlace,
 	parsePlan,
 	planTestsOf,
 	printPlan,
@@ -110,7 +111,6 @@ import {
 	formatSurvey,
 	hasCopiedSteps,
 	isAllowedContextPath,
-	lineToKeep,
 	looksCut,
 	manualPlanDrift,
 	marqueeMoved,
@@ -522,10 +522,10 @@ describe("Planning Mode — ELK Geometry, Direct Editing, Layout & Selection", (
 		const t2 = toggleSelection(t1.ids, "n2");
 		expect([...t2.ids]).toEqual(["n3"]);
 
-		// lineToKeep preserves cursor line by node id
+		// The cursor goes back to its node by the node's id.
 		const printed = printPlan(plan);
-		expect(lineToKeep(printed, plan, "n3")).toBe(nodeLines(printed, plan).get("n3")!);
-		expect(lineToKeep(printed, plan, "missing")).toBeNull();
+		expect(nodePlace(printed, plan, "n3")).toEqual({ line: nodeLines(printed, plan).get("n3")!, column: 1 });
+		expect(nodePlace(printed, plan, "missing")).toBeNull();
 
 		// Copy/paste preserves internal edges, remaps IDs, and converts duplicate Start to Step
 		const clip = copyPlanSelection(plan, new Set(["n1", "n2", "n3", "n4"]), "/ws/design/Intake.plan.json")!;

@@ -2,30 +2,16 @@
 // end of its steps. What is typed next is written where one was, or goes on where one is.
 import { expect, test } from "bun:test";
 import { inApp, type RunningApp } from "./runningApp";
-import { pressAt } from "./runningKeyboard";
+import { holdEnter, pressAt } from "./runningKeyboard";
 import { REPORT, WELLS } from "./runningProject";
 
 /** What has the keyboard, by the name a screen reader says. */
 const has = (app: RunningApp, what: string) => app.until(`the keyboard is on ${what}`, async () => (await app.keyboard()) === what);
-/** The cursor at a line and column, as with Ctrl+G. */
-const goTo = async (app: RunningApp, line: number, column: number) => {
-	await app.keys("ctrl+g");
-	await app.type(`${line}:${column}`);
-	await app.keys("enter");
-	await app.sees(`Line ${line}, column ${column}.`);
-};
 /** Pressed as a hand does it, with the button down for a moment. */
 const press = (app: RunningApp, what: string) => app.drag(what, what);
 
 /** Pressed, and let go of beside it: the button has the keyboard, and did nothing. */
 const goOn = (app: RunningApp, what: string) => app.drag(what, { x: 700, y: 12 });
-/** Enter, held a little too long. */
-const holdEnter = async (app: RunningApp) => {
-	const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
-	for (const autoRepeat of [false, true, true, true]) await app["browser"].send("Input.dispatchKeyEvent", { type: "keyDown", text: "\r", autoRepeat, ...enter });
-	await app["browser"].send("Input.dispatchKeyEvent", { type: "keyUp", ...enter });
-};
-
 /** Saves, and then this is the whole file. */
 const saveAs = async (app: RunningApp, path: string, text: string) => {
 	await app.keys("mod+s");
@@ -35,7 +21,7 @@ const saveAs = async (app: RunningApp, path: string, text: string) => {
 test("after a notice, the list of notices or the panel below is put away, what is typed next stands at the cursor", inApp({ files: WELLS }, async (app) => {
 	await app.open("Weekly.ssl");
 	await app.sees("PROCEDURE Weekly");
-	await goTo(app, 8, 1);
+	await app.goTo(8);
 	await app.command("About SSL Studio");
 	await press(app, "Copy");
 	await has(app, "the code editor");
@@ -86,7 +72,7 @@ test("after a notice, the list of notices or the panel below is put away, what i
 test("a part of the window that is put away with the keyboard in it gives it back to where it was before that, at once", inApp({ files: WELLS }, async (app) => {
 	await app.open("Weekly.ssl");
 	await app.sees("PROCEDURE Weekly");
-	await goTo(app, 8, 1);
+	await app.goTo(8);
 	const inPanelBelow = async () => {
 		if (!(await app.look()).includes("Close the bottom panel")) await app.command("View: Toggle Panel Visibility");
 		await app.click(".bottom-tabs [role=tab]");
@@ -136,7 +122,7 @@ test("in History the steps go on under the keys: at each end the other button ha
 	await app.sees("PROCEDURE Weekly");
 	let text = REPORT;
 	for (const letter of ["a", "b"]) {
-		await goTo(app, 8, 1);
+		await app.goTo(8);
 		await app.type(letter);
 		text = text.replace(/^(.*)(\taAdd)/m, `${letter}$1$2`);
 		await saveAs(app, "src/Reports/Weekly.ssl", text);
@@ -198,7 +184,7 @@ test("one press takes a filter away, also beside an empty box, and the next word
 	// The box is there and empty: it is not put away under the press, and has the keyboard after it.
 	await hide("Show Errors", "equals_vs_strict_equals");
 	await app.click("Filter Problems");
-	await app.click("Filter by Text… Ctrl+F");
+	await app.click("Filter by Text…");
 	await has(app, 'search "Filter problems by message, rule code, or file path"');
 	await press(app, '[title="Remove filter: Errors hidden"]');
 	await app.until("both are back", async () => (await rows()) === both);

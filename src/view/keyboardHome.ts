@@ -9,6 +9,8 @@ import { ICON } from "./icons";
 const CAN_TAKE = 'button, input, textarea, select, a[href], summary, [tabindex="0"], [data-row][tabindex], [data-keyboard-home=""]';
 /** What is gone into and left as a whole. A notice is one by itself, and in the list of notices the list is. */
 const SURFACE = '[role=menu], [role=dialog], [role=alertdialog], form, .toasts:not(.notice-list) > *, [data-panel], section.bottom, .sidebar, .rightbar, .tabs-row, .editor-sheet, .statusbar, nav.activity, .menubar, [data-surface]';
+/** The middle of the window, drawn anew with each thing that comes to the front there. */
+const MIDDLE = ".editor-sheet";
 /** Pressed in passing, and no place to work in: a notice, and the bars of the window, which open things. */
 const PASSING = ".toasts, .statusbar, nav.activity, .menubar";
 /** What takes a filter away and goes with it. */
@@ -19,8 +21,12 @@ const STEPS = "[data-steps]";
 const SCRIPT = ".native-edit-context, .inputarea, .cm-content, .xterm-helper-textarea";
 /** A box to write in: the blank is typed there, and Enter does what the box is for. */
 const BOX = "textarea, input:not([type=button]):not([type=submit]):not([type=checkbox]):not([type=radio]):not([type=range]), [contenteditable=true]";
-/** Nobody who has seen for so long what has the keyboard now, in ms, means what had it before. */
-const SEEN_LONG = 3000;
+/** A box in which Enter begins a new line. One in which it sends what is written says so to the browser as well. */
+const LINES = "textarea:not([enterkeyhint=send])";
+/** Enter only opens what stands there: a row of a list, or the cell of a table. In the palette it is written into the document. */
+const OPENS = "[data-row]:not(.palette-item), td";
+/** Whoever has seen for so long what has the keyboard, in ms, means that. A slip and what was on its way come sooner. */
+const SEEN_LONG = 1000;
 /** The graphics of what throws something away. The words are other ones each time, and these are the same. */
 const THROWS = [ICON.close, ICON.trash, ICON.discard, ICON["clear-all"]];
 
@@ -44,7 +50,7 @@ let greyed: { was: Place; now: Element | null } | null = null;
 /** What the keyboard was brought back to, as long as nobody went on from there. */
 let broughtTo: Element | null = null;
 /** What Enter or the blank pressed last, or what the keyboard was on when it went away, as long as nothing else was done since. `there`: what one could go to by then. */
-let meant: { place: Place; there: Set<Element>; isAtWork: () => boolean } | null = null;
+let meant: { place: Place; key?: string; there: Set<Element>; isAtWork: () => boolean } | null = null;
 /** Since when the keyboard is where it is. */
 let since = 0;
 
@@ -174,8 +180,12 @@ function goBackFrom(surface: Element): boolean {
 	const place = from.get(surface);
 	return Boolean(place) && (isIn(place!, PASSING) ? goBackFrom(place!.surface) : goBackTo(place!));
 }
-/** To a place that one comes back to. Where it is gone with what was done meanwhile, its neighbours are nothing one was at, but for the other rows of its list. */
-const goBackTo = (place: Place): boolean => give(place.element) || (drawn(place.surface) && goNear(place, false, true)) || goBackFrom(place.surface);
+/**
+ * To a place that one comes back to. Where it is gone with what was done meanwhile, its neighbours are nothing one was at, but for
+ * the other rows of its list. In the middle of the window one was at the file, and it is what is in front there now.
+ */
+const goBackTo = (place: Place): boolean =>
+	give(place.element) || (drawn(place.surface) && goNear(place, false, true)) || (place.surface.matches(MIDDLE) && !drawn(place.surface) ? (toEditor(), true) : goBackFrom(place.surface));
 
 /** After the cross of a filter: into the box that filters the same list, where one is in sight, or else into the list. */
 function goToFiltered(): boolean {
@@ -277,6 +287,7 @@ export function keepKeyboard(editor: () => void, asked = askedSince): () => void
 		leaving = null;
 		since = e.timeStamp;
 		rememberKeyboard(e.target);
+		if (e.target !== broughtTo) broughtTo = null;
 		if (greyed && e.target !== greyed.now) greyed = null;
 	};
 	// Not every browser says that what had the keyboard was taken out of the page or greyed out: that is seen here.
@@ -298,12 +309,21 @@ export function keepKeyboard(editor: () => void, asked = askedSince): () => void
 	let pressed: { key: string; on: Element | null } | null = null;
 	const stop = (e: KeyboardEvent) => (e.preventDefault(), e.stopPropagation());
 	/** Whether Enter or the blank, pressed now, was meant for what it pressed before: the keyboard was taken elsewhere since. */
-	const isTooMany = (has: HTMLElement, now: number) => {
+	const isTooMany = (has: HTMLElement, key: string, now: number) => {
 		if (!meant || has === meant.place.element || isSame(has, meant.place) || now - since > SEEN_LONG) return false;
 		const { place, there } = meant;
 		// In a script it is typed. Only where nobody led there, and what was pressed in stands yet, it would be written unseen.
 		if (has.matches(SCRIPT)) return has === broughtTo && drawn(place.surface);
+		// Words go on in a box with a blank, and it is not Enter pressed twice: it is the space before the next word.
+		if (key === " " && meant.key === "Enter" && has.matches(BOX)) return false;
 		const goneTo = surfaceOf(has);
+		const cameFromIt = has === from.get(place.surface)?.element;
+		// The same with a new line in the text that one was writing before the list or the dialog.
+		if (key === "Enter" && has.matches(LINES) && cameFromIt && !drawn(place.surface)) return false;
+		// Whoever was led to a table or a list, or is back at the row that one came from, goes on there: Enter is meant for it,
+		// and one too many has only opened something. A row that took the place of another is nothing that one went to.
+		const isNext = has === broughtTo || (!drawn(place.element) && goneTo === place.surface);
+		if (key === "Enter" && has.matches(OPENS) && (!isNext || cameFromIt)) return false;
 		// Enter in a box goes on in the same part of the window, such as from cell to cell, or from a form to what stands beside
 		// it. Where that leads out of it, or the list that the box is in went with it, all is done.
 		if (place.element.matches(BOX) && drawn(place.surface) && (goneTo === place.surface || (goneTo !== document.body && goneTo.contains(place.surface)))) return false;
@@ -328,7 +348,7 @@ export function keepKeyboard(editor: () => void, asked = askedSince): () => void
 		const has = (document.activeElement ?? document.body) as HTMLElement;
 		if (isKey) pressed = { key: e.key, on: has };
 		if (presses) {
-			if (late || isTooMany(has, e.timeStamp)) {
+			if (late || isTooMany(has, e.key, e.timeStamp)) {
 				pressed = null;
 				since = e.timeStamp;
 				// As long as the button is at its work, each press is one for it.
@@ -336,7 +356,7 @@ export function keepKeyboard(editor: () => void, asked = askedSince): () => void
 				return stop(e);
 			}
 			const isTyped = has.matches(SCRIPT) || (e.key === " " && has.matches(BOX));
-			meant = has !== document.body && !isTyped ? { place: placeOf(has), there: placesThere(), isAtWork: askedSince() } : null;
+			meant = has !== document.body && !isTyped ? { place: placeOf(has), key: e.key, there: placesThere(), isAtWork: askedSince() } : null;
 			if (meant && last?.element === has) last = meant.place;
 			return;
 		}

@@ -55,6 +55,96 @@ test("a second press takes no folder, writes in no cell and opens no list again,
 	expect(app.disk("registry/wells.csv")).toBe(WELLS["registry/wells.csv"]!);
 }));
 
+test("a quick hand loses no key that it means: into the file that was gone to, down the folders, from box to box, and once a second is over", inApp({ files: WELLS, git: true, before: (_, git) => void git("branch", "snow") }, async (app) => {
+	// A few letters and Enter open the table, and the next Enter opens its first cell.
+	await app.keys("mod+p");
+	await app.until("quick open is there", async () => (await app.keyboard()).startsWith("combobox"));
+	await app.type("wells.csv");
+	await app.sees("wells.csv", "[role=listbox]");
+	let at = await pressAt(app, "Enter");
+	await has(app, 'td "W-01"');
+	await pressAt(app, "Enter", at + 200);
+	await app.until("the cell is open", async () => /^combobox "Well, row 1/.test(await app.keyboard()));
+	await app.keys("escape");
+
+	await app.click('[data-panel="explorer"] [data-row$="docs"]');
+	await app.until("the folder has it", async () => /^treeitem "docs/.test(await app.keyboard()));
+	/** The folders that are open, by their names. */
+	let open = "";
+	const areOpen = (names: RegExp) => app.until(() => `the open folders fit ${names}. They are ${open}`, async () => names.test((open = await app.measure<string>(`[...document.querySelectorAll('[data-panel="explorer"] [data-row][aria-expanded=true]')].map((row) => row.dataset.row.split(/[\\\\/]/).at(-1)).join()`))));
+	await areOpen(/\bdocs\b/);
+	at = await pressAt(app, "Enter");
+	await areOpen(/^(?!.*\bdocs\b)/);
+	await pressAt(app, "Enter", at + 200);
+	await app.keys("down");
+	await pressAt(app, "Enter", at + 400);
+	await areOpen(/\bdocs,specs\b/);
+
+	await app.open("Depths.ssl");
+	await app.click('[aria-label^="Run and Debug"]');
+	await app.sees("Trace replay");
+	const ticked = () => app.measure<string>(`[...document.querySelectorAll('[data-panel="debug"] [type=checkbox]')].map((box) => (box.checked ? 1 : 0)).join("")`);
+	const was = await ticked();
+	await goOn(app, "Rollback writes");
+	at = await pressAt(app, " ");
+	await app.keys("tab");
+	await pressAt(app, " ", at + 200);
+	expect([was, await ticked()]).toEqual(["11", "00"]);
+
+	// The button opens its list again once one has seen for a second that it has the keyboard, and not before.
+	await app.click('[aria-label^="Source control"]');
+	await goOn(app, "Click to switch local branch");
+	await pressAt(app, "Enter");
+	await app.type("snow");
+	await pressAt(app, "Enter");
+	await has(app, 'button "snow"');
+	await pressAt(app, "Enter", Date.now() + 1100);
+	await app.until("the list is there", async () => /^combobox/.test(await app.keyboard()));
+}));
+
+test("after a command one writes on where one was: a blank and a new line are not lost, and a question is not sent by a second Enter", inApp({
+	files: WELLS, git: true, settings: { agentModel: "ollama/qwen3:14b" }, env: { SSL_STUDIO_OPENCODE: JSON.stringify([process.execPath, `${import.meta.dir}/fake-opencode.ts`]) },
+}, async (app) => {
+	const written = (box: string) => app.measure<string>(`document.querySelector(${JSON.stringify(box)}).value`);
+	/** A command by its words, and 200 ms later the next key. */
+	const commandAnd = async (key: "Enter" | " ") => {
+		const was = await app.keyboard();
+		await app.keys("mod+shift+p");
+		await app.until("the palette is open", async () => (await app.keyboard()).startsWith("combobox"));
+		await app.type("reset zoom");
+		await app.sees("Reset Zoom", "[role=dialog]");
+		const at = await pressAt(app, "Enter");
+		await has(app, was);
+		await pressAt(app, key, at + 200);
+		return at;
+	};
+	const [MESSAGE, SEARCH, QUESTION] = ["[aria-label='Commit message']", "[data-panel=search] [data-autofocus]", "[aria-label='Question for the agent']"];
+	await app.click('[aria-label^="Source control"]');
+	await app.click(MESSAGE);
+	await app.type("Rain");
+	await commandAnd(" ");
+	await app.type("and snow");
+	await commandAnd("Enter");
+	await app.type("By day");
+	expect(await written(MESSAGE)).toBe("Rain and snow\nBy day");
+
+	await app.keys("mod+shift+f");
+	await app.type("Mill");
+	await commandAnd(" ");
+	await app.type("Lane");
+	expect(await written(SEARCH)).toBe("Mill Lane");
+
+	await app.click('[aria-label^="Agent"]');
+	await app.click(QUESTION);
+	await app.type("How deep");
+	await commandAnd(" ");
+	await app.type("is W-01");
+	const at = await commandAnd("Enter");
+	expect(await written(QUESTION)).toBe("How deep is W-01");
+	await pressAt(app, "Enter", at + 400);
+	await app.until("it is sent", async () => (await written(QUESTION)) === "");
+}));
+
 test("Enter pressed twice on \"Delete snapshot…\" in the menu of a row keeps the snapshot", inApp({ files: WELLS }, async (app) => {
 	await app.open("Depths.ssl");
 	await app.sees("PROCEDURE DepthOf");

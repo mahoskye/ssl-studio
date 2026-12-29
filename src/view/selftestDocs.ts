@@ -102,8 +102,10 @@ const ensureRead = async () => {
  * the step looked for it. So a step that goes on to the keyboard or to a menu comes to the panel this way.
  */
 async function toPanel(id: PanelId): Promise<boolean> {
-	// From nowhere, so that the keyboard arriving is the panel's doing, and not where an earlier step left it.
-	if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+	// From the bar beside it, so that the keyboard arriving is the panel's doing, and not where an earlier step left it. Let go
+	// of, it would be brought back there (ADR 0121).
+	document.querySelector<HTMLElement>("nav.activity button")?.focus();
+	if (!document.activeElement?.closest("nav.activity")) return false;
 	showPanel(id);
 	return Boolean(await until(() => document.activeElement?.closest(`[data-panel="${id}"]`)));
 }

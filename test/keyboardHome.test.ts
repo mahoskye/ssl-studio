@@ -346,6 +346,16 @@ describe("the keyboard is not left on nothing", () => {
 		page.activeElement.remove();
 		await looked();
 		expect(at()).toBe("sGauge");
+		// Whatever it is called, it is known by its graphic.
+		for (const graphic of ["close", "trash", "discard", "clear-all"] as const) {
+			const [gone, throws] = [new Part("button"), new Part("button").called(graphic)];
+			throws.textContent = ICON[graphic];
+			page.body.add(new Part("div", gone, throws, new Part("button").called("Open")));
+			gone.focus();
+			gone.remove();
+			await looked();
+			expect([graphic, at()]).toEqual([graphic, "Open"]);
+		}
 	});
 
 	test("what is drawn anew has it again, and a press of it is meant", async () => {
@@ -552,6 +562,92 @@ describe("Enter and the blank are for what they were pressed on", () => {
 		expect(press("Enter")).toBe(false);
 	});
 
+	test("Enter is not lost where it only opens: in the cell or on the row that one was led to, and back at the row one came from", async () => {
+		const [cell, row] = [page.body.add(new Part("td").called("the cell")), page.body.add(new Part("div").called("[data-row]:not(.palette-item)", "the row"))];
+		// "Go to file" by a few letters, and the table has the keyboard: it is opened with the next Enter, and the blank would write over it.
+		const choose = async (key: string, to: Part) => {
+			box.focus();
+			const list = page.body.add(new Part("div", new Part("input")).called("[role=dialog]"));
+			list.children[0]!.focus();
+			press("w");
+			press("Enter");
+			list.remove();
+			to.focus();
+			await looked();
+			return press(key);
+		};
+		expect([await choose("Enter", cell), await choose(" ", cell), await choose("Enter", row), await choose(" ", row)]).toEqual([false, true, false, true]);
+		// A menu of the row is chosen from: one is back at the row, although nobody but the rule leads there.
+		press("Tab");
+		row.focus();
+		const menu = page.body.add(new Part("div", new Part("button").called("Copy path")).called("[role=menu]"));
+		menu.children[0]!.focus();
+		press("Enter");
+		menu.remove();
+		await looked();
+		expect([at(), press("Enter")]).toEqual(["the row", false]);
+		// The row that takes the place of one that is gone is nothing that one went to, also where its list leads there itself.
+		for (const itself of [false, true]) {
+			const next = Object.assign(new Part("div").called("[data-row]:not(.palette-item)", "the next row"), { tabIndex: 0 });
+			const gone = new Part("div", new Part("button").called("Stage"));
+			const list = page.body.add(new Part("div", gone, next));
+			press("Tab");
+			gone.children[0]!.focus();
+			press("Enter");
+			gone.remove();
+			if (itself) next.focus();
+			await looked();
+			expect([at(), press("Enter"), press("Enter")]).toEqual(["the next row", true, false]);
+			list.remove();
+		}
+	});
+
+	test("back in the box one was writing in, the next word and a new line are typed, and only an Enter that sends is held back", async () => {
+		const words = page.body.add(new Part("div", new Part("textarea")).called("[data-panel]")).children[0]!;
+		const command = async (key: string) => {
+			words.focus();
+			press("w");
+			const list = page.body.add(new Part("div", new Part("input")).called("[role=dialog]"));
+			list.children[0]!.focus();
+			press("z");
+			press("Enter");
+			list.remove();
+			words.focus();
+			await looked();
+			return press(key);
+		};
+		words.called("textarea:not([enterkeyhint=send])");
+		expect([await command(" "), await command("Enter")]).toEqual([false, false]);
+		// Enter sends a question, which may not be finished: a slip on the command would send it. The space before the next word is typed.
+		words.called();
+		expect([await command(" "), await command("Enter"), press("Enter")]).toEqual([false, true, false]);
+		// Where a button leads into a box, the same key once more is held back, and Enter there is no new line of what one was writing.
+		words.called("textarea:not([enterkeyhint=send])");
+		press("Tab");
+		push.focus();
+		press("Enter");
+		words.focus();
+		expect([press("Enter"), press("Enter")]).toEqual([true, false]);
+		// Where the rule alone led into it, the space is typed as well.
+		press("Tab");
+		push.focus();
+		press("Enter");
+		push.remove();
+		branch.remove();
+		await looked();
+		expect([at(), press(" ")]).toEqual(["the text", false]);
+	});
+
+	test("in a script that only the rule led to, the second Enter writes no line", async () => {
+		box.called(".native-edit-context, .inputarea, .cm-content, .xterm-helper-textarea", ".inputarea", "the script");
+		branch.remove();
+		push.focus();
+		press("Enter");
+		push.remove();
+		await looked();
+		expect([at(), press("Enter"), press("Enter")]).toEqual(["the script", true, false]);
+	});
+
 	test("a list that a button opened is done with once something is chosen in it: the second press does not open it again", async () => {
 		push.focus();
 		press("Enter");
@@ -576,7 +672,7 @@ describe("Enter and the blank are for what they were pressed on", () => {
 			clock += ms;
 			return press("Enter");
 		};
-		expect([await after(3000), await after(3001)]).toEqual([true, false]);
+		expect([await after(1000), await after(1001)]).toEqual([true, false]);
 		const near = head.add(new Part("button"));
 		await click(near, () => near.remove());
 		expect([at(), press("Enter")]).toEqual(["Push", false]);
@@ -650,13 +746,16 @@ describe("a part of the window that is gone gives the keyboard back to where one
 		await looked();
 		expect([at(), editor]).toEqual(["the text", 0]);
 		// Nor to the button that opened a panel, in the bar at the side of the window.
-		const bar = page.body.add(new Part("nav", new Part("button").called("Agent")).called("nav.activity", ".toasts, .statusbar, nav.activity, .menubar"));
-		const panel = page.body.add(new Part("div", new Part("textarea")).called("[data-panel]"));
-		bar.children[0]!.focus();
-		panel.children[0]!.focus();
-		panel.remove();
-		await looked();
-		expect([at(), editor]).toEqual(["the text", 0]);
+		// The status bar and the menu bar open things as well.
+		for (const name of ["nav.activity", ".statusbar", ".menubar"]) {
+			const bar = page.body.add(new Part("nav", new Part("button").called("Agent")).called(name));
+			const panel = page.body.add(new Part("div", new Part("textarea")).called("[data-panel]"));
+			bar.children[0]!.focus();
+			panel.children[0]!.focus();
+			panel.remove();
+			await looked();
+			expect([name, at(), editor]).toEqual([name, "the text", 0]);
+		}
 	});
 
 	test("a menu in a dialog, to the dialog, and with both gone to where one was before it, or to the editor where that is gone too", async () => {
@@ -695,6 +794,23 @@ describe("a part of the window that is gone gives the keyboard back to where one
 		mouse("pointerup", page.body);
 		await looked();
 		expect([at(), editor]).toEqual(["the text", 0]);
+	});
+
+	test("a file that was drawn anew meanwhile is gone back to as what is in front, and not past it to where one was before it", async () => {
+		const files = page.body.add(new Part("div", new Part("button").called("the files")).called("[data-panel]"));
+		const [file, tabs] = [new Part("div", new Part("textarea").called("the script")).called(".editor-sheet"), new Part("div", new Part("button").called("the cross")).called(".tabs-row")];
+		files.children[0]!.focus();
+		page.body.add(file).children[0]!.focus();
+		page.body.add(tabs).children[0]!.focus();
+		for (const each of [file, tabs]) each.remove();
+		await looked();
+		expect([at(), editor]).toEqual(["nothing", 1]);
+		// Closed itself, and nothing else beside it, it leads to where one was before.
+		files.children[0]!.focus();
+		page.body.add(file).children[0]!.focus();
+		file.remove();
+		await looked();
+		expect([at(), editor]).toEqual(["the files", 1]);
 	});
 
 	test("its button may give it back first: what it leads to takes the keyboard from there, and nobody else's is touched", async () => {

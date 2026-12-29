@@ -4552,6 +4552,7 @@ export function AgentPanel() {
 				<textarea
 					ref={box}
 					aria-label="Question for the agent"
+					enterkeyhint="send"
 					placeholder={agent.busy || agent.job ? "Type the next question: it is asked when this reply ends" : "Ask about this code or type / for commands"}
 					value={draft()}
 					onInput={(e) => {

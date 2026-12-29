@@ -14,9 +14,10 @@ type Thing = { id: string; says: string; nth: number; keys: boolean; blank: bool
  * `left`: one came from somewhere else that is still there. `moved`: it is not on what was pressed, which may be gone.
  * `opened`: what has it, or the part it is in, was not there before. `types`: Enter is a new line there. `beside`: the row that
  * was pressed in is gone, and the keyboard is not on the row that stood next to it. `framed`: what has it is in a frame, and
- * what was pressed was not.
+ * what was pressed was not. `row`: Enter only opens what stands there. `back`: it is what one came from into the dialog or the
+ * menu that was pressed in.
  */
-type Place = { part: string; on: string; lost: string; left: boolean; stood: boolean; same: boolean; moved: boolean; opened: boolean; types: boolean; beside: string; framed: boolean; pressedGone: string };
+type Place = { part: string; on: string; lost: string; left: boolean; stood: boolean; same: boolean; moved: boolean; opened: boolean; types: boolean; beside: string; framed: boolean; pressedGone: string; row: boolean; back: boolean };
 /** What is not pressed in a part, and why. An entry that fits nothing any more fails the test. */
 export type Left = { part: string; says: RegExp; why: string };
 export type Part = {
@@ -24,6 +25,8 @@ export type Part = {
 	name: string;
 	/** Where it stands in the page: what is pressed is in there, and what has the keyboard afterwards may be. */
 	within: string;
+	/** So many things are to be pressed in it at the least. Fewer, and it is not what is meant: empty, not open yet, or called something else. */
+	least: number;
 	/** Opens it, from the window as it was started, with the keyboard where a person would come from. */
 	open: (hand: Hand) => Promise<void>;
 	/** It has the keyboard itself while it is open, as a dialog has: nothing is gone back to. */
@@ -181,7 +184,9 @@ function inPage() {
 		/** What a person sees, in words: the same again is the same beginning. */
 		face: () => {
 			const marks = [...document.querySelectorAll(`${PRESS}, input, select, textarea`)].filter((el) => drawn(el) || (row(el) && drawn(row(el)!))).map((el) => `${el.hasAttribute("data-row") ? "" : says(el)} ${["aria-expanded", "aria-selected", "aria-checked", "aria-pressed", "aria-current"].map((name) => el.getAttribute(name)?.[0] ?? "-").join("")} ${off(el) ? "off" : ""} ${el.matches("input, select, textarea") ? `${(el as HTMLInputElement).value}${(el as HTMLInputElement).checked ?? ""}` : ""}`);
-			return `${steady(document.body.innerText)}\n${marks.join("\n")}`;
+			// What a shell writes, and when, is its own.
+			const text = [...document.querySelectorAll<HTMLElement>(".xterm")].reduce((all, shell) => all.replace(shell.innerText, () => ""), document.body.innerText);
+			return `${steady(text)}\n${marks.join("\n")}`;
 		},
 		/** Where to press: made visible, with its row under the mouse where it shows only then. */
 		over: (within: string, id: string, nth: number) => {
@@ -221,7 +226,7 @@ function inPage() {
 		place: () => {
 			const at = document.activeElement;
 			const gone = !pressed ? "" : !pressed.el.isConnected || !drawn(pressed.el) ? "gone" : off(pressed.el) ? "greyed" : "";
-			if (!at || at === document.body) return { part: "", on: "nothing", lost: "on nothing", left: false, stood: false, same: false, moved: true, opened: false, types: false, beside: "", framed: false, pressedGone: gone };
+			if (!at || at === document.body) return { part: "", on: "nothing", lost: "on nothing", left: false, stood: false, same: false, moved: true, opened: false, types: false, beside: "", framed: false, pressedGone: gone, row: false, back: false };
 			const [part, name] = partOf(at);
 			const script = at.closest(".monaco-editor") && !at.closest(".find-widget") ? "the code editor" : at.closest(".cm-editor") ? "the document editor" : at.closest(".xterm") ? "the terminal" : "";
 			const on = script || says(at);
@@ -238,7 +243,7 @@ function inPage() {
 			const asked = Boolean(outside && pressed!.el.closest("[role=dialog], [role=alertdialog]") && partOf(outside)[0].contains(at));
 			const same = asked || Boolean(pressed?.surfaces.some((each) => each.contains(at))) || Boolean(before && drawn(before) && partOf(before)[0].contains(at));
 			const left = gone === "gone" && !at.closest("[role=dialog], [role=alertdialog], [role=menu]") && Boolean(outside && drawn(row(outside) ?? outside) && !partOf(outside)[0].contains(at));
-			return { part: name, on, left, lost: !drawn(at) ? "on something hidden" : off(at) ? "on something greyed out" : "", stood: stood.has(part), same, moved: at !== pressed?.el, opened: !stood.has(part) || (at.matches(BOX) && !pressed?.boxes.has(at)), types: Boolean(script), beside: isBeside ? "" : says(next!), framed: at.matches(":focus-visible") && !pressed?.framed && !script && !at.matches(BOX), pressedGone: gone };
+			return { part: name, on, left, lost: !drawn(at) ? "on something hidden" : off(at) ? "on something greyed out" : "", stood: stood.has(part), same, moved: at !== pressed?.el, opened: !stood.has(part) || (at.matches(BOX) && !pressed?.boxes.has(at)), types: Boolean(script), beside: isBeside ? "" : says(next!), framed: at.matches(":focus-visible") && !pressed?.framed && !script && !at.matches(BOX), pressedGone: gone, row: at.matches("td, [data-row]:not(.palette-item)"), back: at === outside };
 		},
 		/** Where to press to have it as before, for what goes there and back: a switch itself, and of several the one that was on. */
 		undo: () => {
@@ -266,6 +271,17 @@ function inPage() {
 
 const NOW = { Enter: { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" }, " ": { key: " ", code: "Space", windowsVirtualKeyCode: 32, text: " " } };
 
+/** Windows keeps a file from others while a program, such as its virus scanner, has it open: it is asked for again for a while. */
+function inTime<T>(work: () => T): T {
+	for (const from = Date.now(); ; Bun.sleepSync(20)) {
+		try {
+			return work();
+		} catch (why) {
+			if (!["EBUSY", "EPERM", "EACCES"].includes((why as { code?: string }).code ?? "") || Date.now() - from > 5000) throw why;
+		}
+	}
+}
+
 /** The files of a folder with what is in them. */
 function kept(folder: string): Map<string, Buffer> {
 	const files = new Map<string, Buffer>();
@@ -274,7 +290,7 @@ function kept(folder: string): Map<string, Buffer> {
 		for (const entry of readdirSync(join(folder, at), { withFileTypes: true })) {
 			const path = at ? `${at}/${entry.name}` : entry.name;
 			if (entry.isDirectory()) walk(path);
-			else if (entry.isFile()) files.set(path, readFileSync(join(folder, path)));
+			else if (entry.isFile()) files.set(path, inTime(() => readFileSync(join(folder, path))));
 		}
 	};
 	if (existsSync(folder)) walk("");
@@ -283,8 +299,8 @@ function kept(folder: string): Map<string, Buffer> {
 
 function putBack(folder: string, files: Map<string, Buffer>) {
 	const now = kept(folder);
-	for (const [path, text] of files) if (!now.get(path)?.equals(text)) mkdirSync(dirname(join(folder, path)), { recursive: true }), writeFileSync(join(folder, path), text);
-	for (const path of now.keys()) if (!files.has(path)) rmSync(join(folder, path), { force: true });
+	for (const [path, text] of files) if (!now.get(path)?.equals(text)) mkdirSync(dirname(join(folder, path)), { recursive: true }), inTime(() => writeFileSync(join(folder, path), text));
+	for (const path of now.keys()) if (!files.has(path)) inTime(() => rmSync(join(folder, path), { force: true }));
 }
 
 export class Hand {
@@ -310,10 +326,9 @@ export class Hand {
 		await this.app.until("the window is drawn", () => this.browser.evaluate<boolean>("Boolean(window.__still) && document.querySelectorAll('button').length > 5").catch(() => false), 60_000);
 		await this.still();
 	}
-	/** The app's own process ends, and starts again at the same address. */
+	/** The app's own process ends, and starts again at the same address. Killed, it would take the project with it. */
 	async stop() {
-		this.app["host"]!.kill();
-		await this.app["host"]!.exited;
+		await this.app["leave"]("end");
 	}
 	async start() {
 		await this.app["serve"]();
@@ -321,7 +336,7 @@ export class Hand {
 	/** Keys, by their names as in `app.keys`. */
 	async keys(...combos: string[]) {
 		for (const combo of combos) {
-			await this.browser.combo(process.platform === "darwin" ? combo.replace("mod", "meta") : combo.replace("mod", "ctrl"));
+			await this.browser.combo(combo.replace("mod", this.app["mac"] ? "meta" : "ctrl"));
 			await this.still();
 		}
 	}
@@ -402,8 +417,15 @@ export async function pressAt(app: RunningApp, key: "Enter" | " ", at = Date.now
 	return at;
 }
 
+/** Enter, held a little too long. */
+export async function holdEnter(app: RunningApp) {
+	const hand = new Hand(app);
+	for (const autoRepeat of [false, true, true, true]) await hand.send("keyDown", "Enter", { autoRepeat });
+	await hand.send("keyUp", "Enter");
+}
+
 /** What throws something away says so at the start of its name: nobody is given the keyboard there who did not go there. */
-const THROWS = /^button "(?:Discard|Delete|Remove|Drop|Clear|Abort|Unlink|Leave out|Reset)/;
+const THROWS = /^button "(?:Move to (?:trash|Recycle Bin)|Discard|Delete|Remove|Drop|Clear|Abort|Unlink|Leave out|Reset)/;
 
 export type Outcome = { part: string; says: string; by: "mouse" | "Enter" | "the blank"; at: string; wrong: string; back: string; ms: number };
 
@@ -505,7 +527,10 @@ export async function pressEverything(app: RunningApp, parts: Part[], leftOut: L
 			if (by === "mouse") return (await hand.comes(key)) ? "" : "the first key after the mouse is lost";
 			// In a script it is typed. What was opened is what the next key is for, and so is the same thing, drawn anew.
 			if (place.types || place.opened || (place.on === says && place.pressedGone)) return "";
-			if (await hand.comes(key, { at: at + 200 })) return "the key, pressed once more, does something else";
+			const soon = await hand.comes(key, { at: at + 200 });
+			// Whoever is led to a row, or is back at the one that one came from, opens it with the next key, however quick.
+			if (key === "Enter" && place.row && (!place.pressedGone || place.back)) return soon ? "" : "Enter is lost on a row that one was led to";
+			if (soon) return "the key, pressed once more, does something else";
 			return (await hand.comes(key)) ? "" : "more than one press is lost";
 		};
 		/** Whether what is pressed next reaches something, and leaves the keyboard somewhere. In a list to choose from, `chooses`, Down may bring up a question. */
@@ -535,6 +560,7 @@ export async function pressEverything(app: RunningApp, parts: Part[], leftOut: L
 		const left = leftOut.filter((each) => each.part === part.name);
 		for (const { says: fits } of left) if (!things.some(({ says }) => fits.test(says))) unfit.push(`${part.name}: ${fits}`);
 		const pressing = things.filter(({ says }) => !left.some((each) => each.says.test(says)));
+		if (pressing.length < part.least) throw new Error(`${part.name}: there are ${pressing.length} things to press, and at least ${part.least} are to be there.`);
 		for (const { id, says, nth, keys, blank, box } of pressing) {
 			// What the app's own process keeps, such as a pin, is only put back with it.
 			let stubborn = false;

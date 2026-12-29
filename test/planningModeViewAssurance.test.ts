@@ -1791,7 +1791,7 @@ describe("Planning Mode — Bridge, Runtime Automation, Hygiene & Source Contrac
 		expect(planViewSrc).toContain("++layoutRun");
 		expect(planViewSrc).toContain("cancelActiveDrag");
 		expect(planViewSrc).toContain("SUGGESTED_ONLY");
-		expect(planViewSrc).toContain("lineToKeep(");
+		expect(planViewSrc).toContain("nodePlace(printed, next, lead)");
 		expect(planViewSrc).toContain("marqueeMoved(");
 		expect(planViewSrc).toContain("props.group");
 		expect(planViewSrc).toContain("nodeFor");

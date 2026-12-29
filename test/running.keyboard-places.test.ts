@@ -3,6 +3,7 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { inApp, type RunningApp, type SetUp } from "./runningApp";
+import { holdEnter, pressAt } from "./runningKeyboard";
 import { GROUPS } from "./runningKeyboardParts";
 import { DEPTHS, REPORT, WELLS } from "./runningProject";
 
@@ -12,28 +13,18 @@ const has = (app: RunningApp, what: string) => app.until(`the keyboard is on ${w
 const press = (app: RunningApp, what: string) => app.drag(what, what);
 /** Pressed, and let go of beside it: the button has the keyboard, and did nothing. */
 const goOn = (app: RunningApp, what: string) => app.drag(what, { x: 700, y: 12 });
-/** A key goes down as often as is said, the later times because it is held, and up again. */
-const hold = async (app: RunningApp, key: "Enter" | " ", times: number) => {
-	const which = key === "Enter" ? { key, code: "Enter", windowsVirtualKeyCode: 13, text: "\r" } : { key, code: "Space", windowsVirtualKeyCode: 32, text: " " };
-	for (let i = 0; i < times; i++) await app["browser"].send("Input.dispatchKeyEvent", { type: "keyDown", autoRepeat: i > 0, ...which });
-	await app["browser"].send("Input.dispatchKeyEvent", { type: "keyUp", ...which });
-};
-/** The cursor at the start of a line, as with Ctrl+G. */
-const goTo = async (app: RunningApp, line: number) => {
-	await app.keys("mod+g");
-	await app.type(`${line}`);
-	await app.keys("enter");
-	await app.sees(`Line ${line}, column 1.`);
-};
 /** A stand-in for opencode: no model is asked. */
 const AGENT: SetUp["env"] = { SSL_STUDIO_OPENCODE: JSON.stringify([process.execPath, join(import.meta.dir, "fake-opencode.ts")]) };
 
 test("a tab that is pressed beside Settings, the call graph that is closed and a file that is opened by a key held too long leave one in the script", inApp({ files: WELLS }, async (app) => {
 	await app.open("Weekly.ssl");
 	await app.sees("PROCEDURE Weekly");
-	await goTo(app, 8);
+	await app.goTo(8);
 	await app.keys("mod+,");
 	await app.sees("Interface size");
+	// From the list of files one goes on in the script as well, and not in the list again: neither here nor from the graph.
+	await app.keys("mod+shift+e");
+	await has(app, 'treeitem "Weekly.ssl"');
 	await press(app, '.virtual-group [role=tab][title*="Weekly.ssl"]');
 	await has(app, "the code editor");
 	await app.type("a");
@@ -46,7 +37,7 @@ test("a tab that is pressed beside Settings, the call graph that is closed and a
 	await app.keys("mod+p");
 	await app.type("Depths.ssl");
 	await app.sees("Depths.ssl", "[role=dialog]");
-	await hold(app, "Enter", 6);
+	await holdEnter(app);
 	await app.sees("PROCEDURE DepthOf");
 	await has(app, "the code editor");
 	await app.type("c");
@@ -79,16 +70,16 @@ test("beside the agent one is back in the question, and after a change is kept a
 	await has(app, 'textbox "Question for the agent"');
 	// By the key: the first file is kept, and the key too many is for no other.
 	await goOn(app, "[aria-label='Keep the change in src/Wells/Depths.ssl']");
-	await hold(app, "Enter", 1);
+	let at = await pressAt(app, "Enter");
 	await app.seesNo("Keep the change in src/Wells/Depths.ssl");
 	await has(app, 'button "Weekly.ssl src/Reports"');
-	await hold(app, "Enter", 1);
+	await pressAt(app, "Enter", at + 200);
 	await app.sees("Keep the change in src/Reports/Weekly.ssl");
 	await goOn(app, "[aria-label='Keep the change in src/Reports/Weekly.ssl']");
-	await hold(app, "Enter", 1);
+	at = await pressAt(app, "Enter");
 	await app.seesNo("Keep the change in");
 	await has(app, 'textbox "Question for the agent"');
-	await hold(app, "Enter", 1);
+	await pressAt(app, "Enter", at + 200);
 	await app.type(" Say");
 	expect(await app.measure<string>("document.querySelector(\"[aria-label='Question for the agent']\").value")).toBe("Which one is dry? Say");
 	await app.keys("enter");
@@ -150,10 +141,10 @@ test("a change that is not discarded leaves one at its file and one that is stag
 	await app.click("Cancel");
 	await has(app, 'option "Weekly.ssl src/Reports M"');
 	await goOn(app, "[aria-label='Stage Weekly.ssl']");
-	await hold(app, "Enter", 1);
+	const at = await pressAt(app, "Enter");
 	await app.until("one is staged", () => staged() === "src/Reports/Weekly.ssl");
 	await has(app, 'option "Depths.ssl src/Wells M"');
-	await hold(app, "Enter", 1);
+	await pressAt(app, "Enter", at + 200);
 	// It is the last one. What the press before this one did is there once this one is done.
 	await app.keys("down");
 	await has(app, 'option "Depths.ssl src/Wells M"');

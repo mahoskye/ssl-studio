@@ -1140,11 +1140,11 @@
 	flex: none;
 }
 
-.plan-sel-icon.start {
+.plan-sel-icon.of-start {
 	color: var(--ok);
 }
 
-.plan-sel-icon.end {
+.plan-sel-icon.of-end {
 	color: var(--muted);
 }
 

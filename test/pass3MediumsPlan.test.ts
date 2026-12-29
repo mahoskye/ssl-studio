@@ -7,10 +7,10 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { minimalReplace } from "../src/view/lsp/edits";
-import { batchOffsetPlanNodes, checkPlanDocs, lineToKeep, marqueeMoved, marqueeNodeIds, planHash, planHashMatches, printSpec, testsHash, testsHashMatches, toggleSelection, type NodeRect } from "../src/view/plan/assist";
+import { batchOffsetPlanNodes, checkPlanDocs, marqueeMoved, marqueeNodeIds, planHash, planHashMatches, printSpec, testsHash, testsHashMatches, toggleSelection, type NodeRect } from "../src/view/plan/assist";
 import { modelCostNote, modelIsLocal, newRun, nextUnit, requeueRunning } from "../src/view/plan/build";
 import { nodePrints, builtOf, chartChanges, recordBuilt, recordTests } from "../src/view/plan/built";
-import { addNodeDoc, addPlanTest, nodeAtLine, nodeLines, parsePlan, printPlan, resetPlanLayout, setEdgeLabel, setEdgeRoute, setGroup, setGroupOffset, setNodeOffset, setText, updatePlanTest, type Plan } from "../src/view/plan/model";
+import { addNodeDoc, addPlanTest, nodeAtLine, nodeLines, nodePlace, parsePlan, printPlan, resetPlanLayout, setEdgeLabel, setEdgeRoute, setGroup, setGroupOffset, setNodeOffset, setText, updatePlanTest, type Plan } from "../src/view/plan/model";
 
 const plan = (): Plan =>
 	parsePlan(
@@ -277,7 +277,7 @@ describe("the selection after an edit of several lines", () => {
 		expect(nodeAtLine(before, p, selectedLine)).toBe("n6");
 		const left = await cursorAfter(before, after, selectedLine);
 		if (left !== null) expect(nodeAtLine(after, next, left)).toBe("n7");
-		const line = lineToKeep(after, next, "n6")!;
+		const { line } = nodePlace(after, next, "n6")!;
 		expect(nodeAtLine(after, next, line)).toBe("n6");
 	});
 	test("after several nodes are nudged the cursor is still on one of them, so the selection of several stands", async () => {
@@ -288,17 +288,17 @@ describe("the selection after an edit of several lines", () => {
 		const selectedLine = nodeLines(before, p).get("n5")!;
 		const left = await cursorAfter(before, after, selectedLine);
 		if (left !== null) expect(nodeAtLine(after, next, left)).toBe("n4");
-		expect(nodeAtLine(after, next, lineToKeep(after, next, "n5")!)).toBe("n5");
+		expect(nodeAtLine(after, next, nodePlace(after, next, "n5")!.line)).toBe("n5");
 	});
 	test("nothing selected, or a node that is gone, moves no cursor", () => {
 		const p = plan();
-		expect(lineToKeep(printPlan(p), p, null)).toBeNull();
-		expect(lineToKeep(printPlan(p), p, "n99")).toBeNull();
+		expect(nodePlace(printPlan(p), p, null)).toBeNull();
+		expect(nodePlace(printPlan(p), p, "n99")).toBeNull();
 	});
 });
 
 // The chart's own handlers live inside the PlanView component and run only against a DOM, which these tests do
-// not have. What they call (`toggleSelection`, `marqueeMoved`, `lineToKeep`) is tested above; this only says that
+// not have. What they call (`toggleSelection`, `marqueeMoved`, `nodePlace`) is tested above; this only says that
 // they call it, read from the source. It proves no behaviour: the steps to look at are in the pass's report.
 describe("PlanView's handlers use them (read from the source: they cannot be run without a DOM)", () => {
 	const source = readFileSync(join(import.meta.dir, "../src/view/plan/PlanView.tsx"), "utf8");
@@ -314,7 +314,7 @@ describe("PlanView's handlers use them (read from the source: they cannot be run
 		expect(source.match(/applyText\(props\.path,/g)?.length).toBe(2);
 		const apply = between("const apply = (next: Plan, selectId?: string | null, way", "const applyEdit = ");
 		expect(apply).toContain("const lead = selected();");
-		expect(apply).toContain("lineToKeep(printed, next, lead)");
+		expect(apply).toContain("nodePlace(printed, next, lead)");
 		expect(apply).toContain("if (multi.size > 1) setSelectedIds(multi);");
 	});
 	test("a marquee that never moved selects nothing, and Shift+click toggles", () => {
