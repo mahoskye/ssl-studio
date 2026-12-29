@@ -118,6 +118,22 @@ async function named(half: string, page: string) {
 		}
 	}
 }
+/** The scripts and style sheets that the page names itself: they are read before anything of the app is drawn. */
+export const firstFiles = (page: string) => [...readFileSync(join(page, "index.html"), "utf8").matchAll(/(?:src|href)="\.\/(assets\/[^"]+)"/g)].map(([, file]) => file!);
+/** The page with all that comes after the first one held back, until `letCome()` lets it come. */
+export function heldBack(page: string, folder: string): string {
+	const held = join(folder, "held-page");
+	cpSync(page, held, { recursive: true });
+	const first = firstFiles(page);
+	for (const name of readdirSync(join(held, "assets"))) {
+		// The views have names with a capital. What Monaco brings when it needs it is not the app's.
+		if (!/^[A-Z].*\.js$/.test(name) || first.includes(`assets/${name}`)) continue;
+		const file = join(held, "assets", name);
+		writeFileSync(file, `await (globalThis.${LET_COME} ??= Promise.withResolvers()).promise;\n${readFileSync(file, "utf8")}`);
+	}
+	return held;
+}
+const LET_COME = "heldBackByTheTest";
 async function build(): Promise<string> {
 	// Without it the page is built all the same, and stays empty.
 	if (!existsSync(join(ROOT, "src/view/public/onig.wasm"))) throw new Error("src/view/public/onig.wasm is missing. Run: bun scripts/assets.ts");
@@ -398,6 +414,8 @@ export type SetUp = {
 	env?: Record<string, string>;
 	/** With the keys of a Mac, on whatever system this is. */
 	mac?: boolean;
+	/** What comes after the first page is held back until `letCome()`, after each start (ADR 0136). */
+	held?: boolean;
 	/** For a test that has more time than the others: when it says where it stands, a little before that is up. */
 	lastWord?: number;
 };
@@ -454,7 +472,7 @@ export class RunningApp {
 		const base = realpathSync(mkdtempSync(join(tmpdir(), `ssl-studio-running-${process.pid}-`)));
 		const folder = join(base, "work", "wells");
 		const others = Object.entries(setUp.beside ?? {}).map(([name, files]) => [join(base, "work", name), files] as const);
-		const app = new RunningApp(base, folder, [folder, ...others.map(([path]) => path)], page, setUp);
+		const app = new RunningApp(base, folder, [folder, ...others.map(([path]) => path)], setUp.held ? heldBack(page, base) : page, setUp);
 		const put = (root: string, files: Record<string, string | Uint8Array>) => {
 			for (const [path, text] of Object.entries(files)) {
 				mkdirSync(dirname(join(root, path)), { recursive: true });
@@ -776,6 +794,11 @@ export class RunningApp {
 		await left;
 		await this.serve();
 		await this.drawn();
+	}
+	/** Lets what comes after the first page come, where a test holds it back, or has it fail. */
+	letCome(how: "resolve" | "reject" = "resolve") {
+		// Nobody may have asked for any of it yet: then the page is not to say that a failure went unheard.
+		return this.measure<void>(`(() => { const come = (globalThis.${LET_COME} ??= Promise.withResolvers()); come.promise.catch(() => {}); come.${how}(new Error("It is not on the disk.")); })()`);
 	}
 	/** A command by its words in the palette. */
 	async command(words: string) {

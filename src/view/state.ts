@@ -2816,6 +2816,10 @@ session.onReady(() => {
  * in a tab: it opens with the unsaved text that was kept for it, if there is any (ADR 0042). A file that is only
  * read (a definition peeked at) is read as it is on disk, and the kept text waits for its tab.
  */
+let viewToCome: ((path: string) => Promise<unknown> | undefined) | undefined;
+/** Who brings the view of a file that did not come with the first page (ADR 0136). It is there before the file has a tab, or the tab would first be empty and the place and the keyboard in it lost. */
+export const bringViewsBy = (bring: (path: string) => Promise<unknown> | undefined) => (viewToCome = bring);
+
 async function loadDoc(path: string, forTab = false): Promise<Doc | null> {
 	path = canonical(path);
 	const existing = docs.get(path);
@@ -2826,6 +2830,7 @@ async function loadDoc(path: string, forTab = false): Promise<Doc | null> {
 	const kept = forTab ? keptPending.get(path) : undefined;
 	let file: Awaited<ReturnType<typeof backend.read>> | null = null;
 	let unread = "";
+	const view = viewToCome?.(path)?.catch(() => undefined);
 	try {
 		file = await backend.read(path);
 	} catch (e: any) {
@@ -2833,6 +2838,8 @@ async function loadDoc(path: string, forTab = false): Promise<Doc | null> {
 		if (!kept) throw e;
 		unread = String(e?.message ?? e);
 	}
+	// One that cannot be read says so in the tab itself.
+	if (view) await view;
 	// Drop stale reads if a workspace reset or folder removal happened mid-read so no zombie model or stale didOpen attaches (C3-5).
 	const curWsAfter = snapshot(state).workspace;
 	if (workspaceResetEpoch() !== startEpoch || (startedInsideWs && !isInsideWorkspace(path, curWsAfter))) {

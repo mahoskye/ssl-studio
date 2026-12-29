@@ -5631,6 +5631,8 @@ describe("7. Cycle 3 Adversarial QA View Ratchets [REQ-02][REQ-07][REQ-09][REQ-1
 
 		// 6. C3-P5-2b: `generate-er-diagram` and `new-plan` commands reset during `backend.write` (resolve & reject) -> 0 historyChanged & 0 stale toasts!
 		const { runCommand } = await import("../src/view/commands");
+		// The command brings it when it is needed: read here, it takes no part of the 40 ms below.
+		await import("../src/view/plan/assist");
 		for (const shouldThrow of [false, true]) {
 			resetViewState({ readOnly: false });
 			const fired: string[] = [];
