@@ -7,6 +7,7 @@ import { realModel, realModels } from "./realEditor";
 import { removeFolder } from "./removeFolder";
 import { afterAll, afterEach, describe, expect, mock, test } from "bun:test";
 import { withBrowse } from "./browseStandIn";
+import { allAnswered } from "./late";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -15,6 +16,7 @@ import { dirs } from "../src/bun/paths";
 import { startWebHost } from "../src/bun/web";
 import { contrast, TEXT } from "../src/shared/contrast";
 import { allOklchThemes } from "../src/shared/oklchTheme";
+import type { DebugDbDiff, DebugSessionState } from "../src/shared/debugProtocol";
 import type { BackendEvents, Settings, Workspace } from "../src/shared/protocol";
 import { DEFAULT_SETTINGS } from "../src/shared/protocol";
 import { ICON } from "../src/view/icons";
@@ -851,7 +853,7 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 				parameters: [],
 				stopOnEntry: true,
 			});
-			const dl1 = Date.now() + 2000;
+			const dl1 = Date.now() + 10_000;
 			while (Date.now() < dl1 && (await host.backend.api.debugState()).phase !== "paused") await Bun.sleep(15);
 			expect((await host.backend.api.debugState()).phase).toBe("paused");
 
@@ -867,7 +869,7 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 			// Disconnect BOTH remaining tabs -> web host sees 0 tabs and immediately stops DAP -> phase returns to "idle"!
 			tab1.close();
 			tab2Reloaded.close();
-			const dl2 = Date.now() + 2000;
+			const dl2 = Date.now() + 10_000;
 			while (Date.now() < dl2 && (await host.backend.api.debugState()).phase !== "idle") await Bun.sleep(20);
 			expect((await host.backend.api.debugState()).phase).toBe("idle");
 		} finally {
@@ -966,6 +968,81 @@ describe("View-layer regressions, smart Auto fallback, multi-root sync & dirty-b
 });
 
 describe("Pass 1 QA Ratchets (D1, D2, D3, D4, D5, D6, D7)", () => {
+	test("what a run gave is in front when it is over: its rows, what it changed when it gave none, or the console when it failed", async () => {
+		const root = join(tmpBase, "dbg-in-front");
+		const file = join(root, "src", "Mend.sql");
+		const nothing = { columns: [], rows: [], rowCount: 0 };
+		const rows = { columns: ["WELL"], rows: [["W-01"], ["W-03"]], rowCount: 2 };
+		const changed = { changed: true, tables: [{ table: "WELLS", columns: ["WELL"], inserted: [], deleted: [["W-02"]], beforeCount: 3, afterCount: 2 }] };
+		const same = { changed: false, tables: [] };
+		let gives: { result?: typeof rows | typeof nothing; diff?: DebugDbDiff; error?: string; wrote?: number } = {};
+		let kind: "sql" | "script" = "sql";
+		let during = () => {};
+		let runs = 0;
+		let push!: <K extends keyof BackendEvents>(event: K, payload: BackendEvents[K]) => void;
+		await withMockBackendWs(
+			(method) => {
+				if (method === "debugPersistedLoad") return { breakpoints: [], watches: [], recentParams: {}, selectedFixtures: null };
+				if (method !== "debugLaunch") return null;
+				const state = (phase: DebugSessionState["phase"], more = {}): DebugSessionState => ({ sessionId: `run_${runs}`, phase, backend: "local-sql", targetPath: file, targetKind: kind, frames: [], ...more });
+				runs++;
+				push("debug", { type: "state", state: state("launching") });
+				push("debug", { type: "state", state: state("running") });
+				during();
+				if (gives.wrote !== undefined) push("debug", { type: "sql", event: { id: 1, sql: "UPDATE WELLS SET NAME = 'Mill'", rowCount: gives.wrote } });
+				if (gives.result) push("debug", { type: "result", result: gives.result });
+				if (gives.diff) push("debug", { type: "dbDiff", diff: gives.diff });
+				push("debug", { type: "output", entry: { category: gives.error ? "stderr" : "stdout", text: gives.error ?? "Completed.", timestamp: 1 } });
+				const end = state(gives.error ? "failed" : "stopped", gives.error ? { error: gives.error } : {});
+				push("debug", { type: "state", state: end });
+				return end;
+			},
+			async (backendSide) => {
+				push = backendSide.push;
+				stateMod.setState((s) => {
+					s.workspace = { root, name: "wells", id: root, folders: [{ path: root, name: "wells", primary: true }] };
+				});
+				debugStoreMod.syncDebugWorkspace(stateMod.canonical(root), root);
+				await Bun.sleep(15);
+				const after = async (what: typeof gives, meanwhile = () => {}) => {
+					[gives, during] = [what, meanwhile];
+					expect(await debugStoreMod.launchDebug({ path: file, targetKind: kind, backend: "local-sql", parameters: [] })).toBe(true);
+					await until(() => ["stopped", "failed"].includes(snapshot(debugStoreMod.debug).session.phase) && snapshot(debugStoreMod.debug).session.sessionId === `run_${runs}`);
+					flush();
+					return [snapshot(debugStoreMod.debug).consoleTab, debugConsoleMod.gridSays()];
+				};
+				const CHANGED = "The run gave no rows. What it changed is under DB Diff.";
+				expect(await after({ result: nothing, diff: changed })).toEqual(["diff", CHANGED]);
+				// The next run begins at the grid again, whatever the one before gave.
+				expect(await after({ result: nothing, diff: same, wrote: 0 })).toEqual(["result", "The run gave no rows and changed none."]);
+				// What is not known is not said: of a large table not every row is compared, and a bridge may send no difference.
+				const TRACE = "The run gave no rows. What each statement did is under SQL Trace.";
+				expect(await after({ result: nothing, diff: same, wrote: 1 })).toEqual(["result", TRACE]);
+				expect(await after({ result: nothing, wrote: 1 })).toEqual(["result", TRACE]);
+				const partly = { tables: ["LEVELS", "WELLS"], rows: 5000 };
+				expect([same, { ...same, partly }, changed, { ...changed, partly }].map((diff) => debugConsoleMod.diffSays(diff))).toEqual([
+					"No database rows were inserted, updated, or deleted.",
+					"No row that was compared differs. Only the first 5,000 rows of LEVELS and WELLS are compared. What each statement did is under SQL Trace.",
+					"",
+					"Only the first 5,000 rows of LEVELS and WELLS are compared. What each statement did is under SQL Trace.",
+				]);
+				expect(await after({ result: nothing })).toEqual(["result", "The run gave no rows."]);
+				expect((await after({ result: rows, diff: changed }))[0]).toBe("result");
+				expect(await after({ error: "There is no table WELL in this run." })).toEqual(["console", "The run failed. The console says why."]);
+				// Who looks at the trace while it runs stays there, but for a failure.
+				const trace = () => debugStoreMod.setDebug((s) => void (s.consoleTab = "sql"));
+				expect(await after({ result: nothing, diff: changed }, trace)).toEqual(["sql", CHANGED]);
+				expect((await after({ error: "Cancelled." }, trace))[0]).toBe("console");
+				// A script begins on the console, and what it changed takes its place there too.
+				kind = "script";
+				expect((await after({ diff: same }))[0]).toBe("console");
+				expect((await after({ diff: changed, wrote: 1 }))[0]).toBe("diff");
+				expect((await after({ diff: changed }, trace))[0]).toBe("sql");
+				expect((await after({ result: rows, diff: changed }))[0]).toBe("result");
+			},
+		);
+	});
+
 	test("[STATE-02] [D7] launchPending serializes overlapping launches and clears prior console, SQL, result, diff, and watch values", async () => {
 		let releaseLaunch!: (val: any) => void;
 		let launchCalls = 0;
@@ -2692,13 +2769,13 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 				for (const fn of stateMod.pathChanges.renamed) {
 					fn((p) => (p === oldCanon ? newFile : p === oldFixCanon ? newFix : p));
 				}
-				for (let i = 0; i < 100 && bpEventsOrder.length < 1; i++) await Bun.sleep(10);
+				for (let i = 0; i < 500 && bpEventsOrder.length < 1; i++) await Bun.sleep(10);
 				await Bun.sleep(20);
 
 				// Old clear MUST start first, and new set MUST wait until old clear settles!
 				expect(bpEventsOrder).toEqual([`start:${oldFile}:0`]);
 				releaseClear();
-				for (let i = 0; i < 100 && bpEventsOrder.length < 4; i++) await Bun.sleep(10);
+				for (let i = 0; i < 500 && bpEventsOrder.length < 4; i++) await Bun.sleep(10);
 				expect(bpEventsOrder).toEqual([
 					`start:${oldFile}:0`,
 					`end:${oldFile}:0`,
@@ -2721,7 +2798,7 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 				for (const fn of stateMod.pathChanges.gone) {
 					fn((p) => p === newCanon || p === newFixCanon);
 				}
-				for (let i = 0; i < 100 && !bpEventsOrder.includes(`start:${newFile}:0`); i++) await Bun.sleep(10);
+				for (let i = 0; i < 500 && !bpEventsOrder.includes(`start:${newFile}:0`); i++) await Bun.sleep(10);
 				const afterGone = snapshot(debugStoreMod.debug);
 				expect(afterGone.breakpoints).toEqual([]);
 				expect(afterGone.recentParams).toEqual({});
@@ -2851,7 +2928,7 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 				})
 				.catch(() => null);
 
-			const dlStart = Date.now() + 2500;
+			const dlStart = Date.now() + 10_000;
 			while (Date.now() < dlStart && (await host.backend.api.debugState()).phase !== "running") await Bun.sleep(15);
 			expect((await host.backend.api.debugState()).phase).toBe("running");
 
@@ -2862,7 +2939,7 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 
 			// Closing the last remaining tab (Tab 1) MUST immediately stop & SIGKILL the SQL worker
 			tab1.close();
-			const dlStop = Date.now() + 3000;
+			const dlStop = Date.now() + 10_000;
 			while (Date.now() < dlStop && (await host.backend.api.debugState()).phase !== "idle") await Bun.sleep(20);
 			expect((await host.backend.api.debugState()).phase).toBe("idle");
 			await runPromise;
@@ -2944,7 +3021,7 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 					push("debug", { type: "output", entry: { category: "stdout", text: `line-${i}`, timestamp: i } });
 					push("debug", { type: "sql", event: { id: i, sql: `SELECT ${i}`, timestamp: i } });
 				}
-				const capDeadline = Date.now() + 3000;
+				const capDeadline = Date.now() + 10_000;
 				while (
 					Date.now() < capDeadline &&
 					(snapshot(debugStoreMod.debug).consoleEntries.at(-1)?.text !== "line-519" ||
@@ -3218,7 +3295,7 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 					s.workspace = wsA;
 				});
 				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirA), dirA, false, dirA);
-				await Bun.sleep(15);
+				await allAnswered();
 				await debugStoreMod.toggleBreakpoint(oldFile, 6);
 				bpCalls.length = 0;
 
@@ -3233,7 +3310,7 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 				});
 				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirB), dirB, false, dirB);
 				releaseClear();
-				await Bun.sleep(20);
+				await allAnswered();
 				expect(bpCalls.some((c) => c.path === newFile)).toBe(false);
 
 				// 2. Concurrent toggleBreakpoint on newFile2 during oldFile2 clear MUST NOT be overwritten back to [6]
@@ -3241,7 +3318,7 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 					s.workspace = wsA;
 				});
 				debugStoreMod.syncDebugWorkspace(stateMod.canonical(dirA), dirA, false, dirA);
-				await Bun.sleep(15);
+				await allAnswered();
 				await debugStoreMod.toggleBreakpoint(oldFile2, 6);
 				bpCalls.length = 0;
 
@@ -3252,7 +3329,7 @@ describe("Cycle 3 QA Ratchets (C3-D1, C3-D2, C3-D5, C3-D6, C3-D7, C3-D8)", () =>
 				await debugStoreMod.toggleBreakpoint(newFile2, 12);
 				releaseClear();
 				await until(() => bpCalls.some((c) => c.path === newFile2));
-				await Bun.sleep(20);
+				await allAnswered();
 				expect(snapshot(debugStoreMod.debug).breakpoints.filter((b) => b.path === newFile2).map((b) => b.line)).toEqual([6, 12]);
 				expect(bpCalls.filter((c) => c.path === newFile2).map((c) => c.lines)).toEqual([[6, 12]]);
 

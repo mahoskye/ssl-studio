@@ -12,7 +12,7 @@ import { closeReview, currentReviewSync, openComparison, openReview, review, typ
 import { gitStatus, gitVersion, refreshGit, repoForPath } from "../git";
 import { Icon } from "../Icon";
 import { Menu, type MenuItem } from "../Menu";
-import { activeDoc, activePath, applyText, canonical, documents, historyChanged, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
+import { activeDoc, activePath, applyText, canonical, documents, folderForPath, historyChanged, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, relativeInWorkspace, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
 import {
 	createHistoryReviewTracker,
 	filterHistoryTimeline,
@@ -41,12 +41,14 @@ import {
 import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";
 import { ReadOnlyLine, Row, Rows, type Point } from "./Rows";
 
-/** A row with the file it was loaded for: what the row does, it does to that file. */
-type Loaded<T> = T & { forPath: string };
+/** A row with the file it was loaded for: what the row does, it does to that file. A commit's has the folder by which its repository is named as well. */
+type Loaded<T> = T & { forPath: string; root?: string };
+
+const commitsOf = async (path: string, root?: string): Promise<Loaded<GitCommit>[]> => (await backend.gitLog(path, 50, root)).map((commit) => ({ ...commit, forPath: path, root }));
 
 type HistoryRev =
 	| { kind: "snapshot"; id: string; time: number; seq: number; label: string; key: string; forPath: string }
-	| { kind: "commit"; sha: string; shortSha: string; time: number; seq: number; subject: string; repoPath: string; label: string; key: string; forPath: string };
+	| { kind: "commit"; sha: string; shortSha: string; time: number; seq: number; subject: string; repoPath: string; label: string; key: string; forPath: string; root?: string };
 
 /** Whether what was loaded for one file may be shown, or acted on, while `activePath` is the file on screen. */
 export function stillFor(loadedPath: string | null | undefined, activePath: string | null | undefined): boolean {
@@ -102,6 +104,8 @@ export type HistoryController = {
 	deleteSnapshot: (snap: Loaded<Snapshot>) => Promise<void>;
 	clearFileHistory: (keepPinned: boolean) => Promise<void>;
 	clearWorkspaceHistory: () => Promise<void>;
+	openSnapshotMenu: (snap: Loaded<Snapshot>, at: Point) => Promise<void>;
+	openCommitMenu: (commit: Loaded<GitCommit>, at: Point) => Promise<void>;
 	refreshAll: () => void;
 };
 
@@ -273,8 +277,8 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 			| Promise<{ path: string; scopeKey: string; rows: Loaded<GitCommit>[] }>
 			| { path: string; scopeKey: string; rows: Loaded<GitCommit>[] } =>
 			inRepo && inWs && path
-				? backend.gitLog(path, 50).then(
-						(list) => ({ path, scopeKey, rows: list.map((commit): Loaded<GitCommit> => ({ ...commit, forPath: path })) }),
+				? commitsOf(path, folderForPath(path)?.path).then(
+						(rows) => ({ path, scopeKey, rows }),
 						() => ({ path, scopeKey, rows: [] as Loaded<GitCommit>[] }),
 					)
 				: { path: path ?? "", scopeKey, rows: [] as Loaded<GitCommit>[] },
@@ -356,7 +360,9 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 	/** The file a row acts on: the one it was loaded for. A row of another file's history does nothing but say so. */
 	const fileOf = (row: { forPath: string }): string | null => {
 		if (stillFor(row.forPath, activePath())) return row.forPath;
-		notify(`That entry is from the history of ${baseName(row.forPath)}, which is not the file that is open now.`);
+		// The one that is open can have the same name, in another folder: then each is named with its place.
+		const alike = baseName(row.forPath) === baseName(activePath() ?? "");
+		notify(`That entry is from the history of ${alike ? relativeInWorkspace(row.forPath) : baseName(row.forPath)}, which is not the file that is open now.`);
 		return null;
 	};
 
@@ -395,6 +401,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 			label: commit.shortSha,
 			key: `git:${commit.sha}`,
 			forPath: commit.forPath,
+			root: commit.root,
 		};
 	};
 
@@ -416,7 +423,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		if (revCache.has(cacheKey)) return revCache.get(cacheKey)!;
 		const startGen = revCacheGen;
 		const startEpoch = workspaceResetEpoch();
-		const text = rev.kind === "snapshot" ? await backend.snapshot(path, rev.id) : await backend.gitShow(path, rev.sha, rev.repoPath);
+		const text = rev.kind === "snapshot" ? await backend.snapshot(path, rev.id) : await backend.gitShow(path, rev.sha, rev.repoPath, rev.root);
 		if (
 			text !== null &&
 			!disposed &&
@@ -439,8 +446,13 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		target?.scrollIntoView({ block: "nearest" });
 	};
 
-	const openHistoryComparison = (input: ComparisonInput): Promise<boolean> =>
-		reviewTracker.open(() => openComparison(input), currentReviewSync);
+	const openOwn = async (open: () => Promise<boolean>): Promise<boolean> => {
+		const opened = await reviewTracker.open(open, currentReviewSync);
+		// Not opened, and what was in front may have given way to another panel's meanwhile.
+		if (!opened && !disposed && reviewTracker.syncExternalReview(currentReviewSync())) setScrubKey(null);
+		return opened;
+	};
+	const openHistoryComparison = (input: ComparisonInput): Promise<boolean> => openOwn(() => openComparison(input));
 
 	const openRestoreReview = (opts: {
 		title: string;
@@ -496,7 +508,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 				}
 			},
 		};
-		return reviewTracker.open(() => openReview(nextReview), currentReviewSync);
+		return openOwn(() => openReview(nextReview));
 	};
 
 	/** Compares an older local snapshot (left) against the current editor buffer (right), with one-click Restore. */
@@ -593,7 +605,7 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		if (!doc || doc.model.isDisposed()) return notify("Open the file again to inspect its Git history.", "error");
 		if (doc.binary) return notify(`${baseName(path)} is not text: there is nothing of it to compare.`);
 		try {
-			const { before, after } = await backend.gitCommitFile(path, commit.sha, commit.path);
+			const { before, after } = await backend.gitCommitFile(path, commit.sha, commit.path, undefined, commit.root);
 			if (disposed || workspaceResetEpoch() !== startEpoch || activePath() !== path || doc.model.isDisposed() || documents.get(path) !== doc || doc.binary) return;
 			if (before === null && after === null) {
 				notify(`Could not read text diff for ${baseName(path)} at commit ${commit.shortSha}.`, "error");
@@ -678,8 +690,12 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		// Rightmost position (`Current`)
 		if (clamped >= list.length) {
 			if (mode === "current") {
-				setScrubKey(null);
 				closeOwnHistoryReview();
+				// "Newer" is greyed out only once the comparison is gone. Both at once, the script had the keyboard, and the
+				// next press of the blank was typed into it.
+				await Promise.resolve();
+				if (disposed || seq !== scrubSeq) return false;
+				setScrubKey(null);
 				return true;
 			}
 			// Step mode at `Current`: diff latest revision -> Current buffer.
@@ -1219,6 +1235,8 @@ export function History(props?: { onControllerForTest?: (ctrl: HistoryController
 		clearFileHistory,
 		clearWorkspaceHistory,
 		refreshAll,
+		openSnapshotMenu,
+		openCommitMenu,
 	});
 
 	return (

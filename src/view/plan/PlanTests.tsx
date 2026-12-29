@@ -4,6 +4,7 @@
 // expected outcome, and sample data/notes — stored in `.plan.json`, undoable
 // via Ctrl+Z), and inspect or customize any flowchart journey.
 import { createEffect, createMemo, createSignal, For, Show, untrack } from "solid-js";
+import { localDay } from "../../shared/dates";
 import { baseName } from "../../shared/paths";
 import { Icon } from "../Icon";
 import { IconButton } from "../panels/Rows";
@@ -288,7 +289,7 @@ export function TestCaseList(props: {
 		const note = (runNoteDraft()[test.id] ?? "").trim();
 		props.onUpdateTestCase(test.id, {
 			lastRun: {
-				at: new Date().toISOString().slice(0, 10),
+				at: localDay(),
 				result,
 				...(note ? { note } : {}),
 				planHash: planHash(props.plan),

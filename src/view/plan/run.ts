@@ -20,6 +20,7 @@ import { isInside, relativeTo, resolvePath } from "../../shared/paths";
 import { room } from "../../shared/contextBudget";
 import { cut, workFor } from "../../shared/workContext";
 import { callFrom, runDataSource, scriptCallName } from "../../shared/callPath";
+import { isDataSourceName } from "../../shared/lexicalTokens";
 import { describedTables } from "../../shared/schemaIndex";
 import { addQuestions, answerQuestion, applySuggestion, formatSurvey, MAX_SURVEY_CHARS, isAllowedContextPath, looksCut, nounsOf, openQuestions, overLimit, parseContext, parseQuestions, parseSpec, parseSuggestions, planHash, planHashMatches, planTargetsOf, printSpec, readBlocks, refinePrompt, specHash, askedOf, assumedIn, withoutAssumed, inPlannedScripts, printAssumed, stillToRead, withAnswers, specPrompt, unaccounted, type ContextRequest, type Suggestion, type Survey } from "./assist";
 import { modelIsLocal, procedureSpans, procedureText, sameText, type BuildRun, type ProcedureSpan } from "./build";
@@ -339,7 +340,7 @@ async function fileCalled(ref: string): Promise<{ file: string; call: string; co
 		if (!file || !`.${scriptCallName(file, codeFolderNow())}`.toLowerCase().endsWith(wanted)) continue;
 		const code = await readPlanDoc(path);
 		if (code === null) return null;
-		return { file, call: /\.ds(\.txt)?$/i.test(file) ? runDataSource(file, codeFolderNow()) : await scriptCall(file, code), code: code.trim() };
+		return { file, call: isDataSourceName(file) ? runDataSource(file, codeFolderNow()) : await scriptCall(file, code), code: code.trim() };
 	}
 	return null;
 }
@@ -454,7 +455,7 @@ export async function survey(plan: Plan, also = ""): Promise<string> {
 		const called = await procedureCalled(ref, true);
 		if (!stillHere()) return "";
 		// A data source has its place below, with the others the chart names.
-		if (!called || /\.ds(\.txt)?$/i.test(called.file)) continue;
+		if (!called || isDataSourceName(called.file)) continue;
 		found.calls.push({ ref, call: called.call, code: called.code });
 		if (called.at && session.supports("ssl/callGraph")) {
 			const graph: any = await session.request("ssl/callGraph", { textDocument: { uri: called.at.uri }, procedure: called.at.name, depth: 1 }).catch(() => null);
@@ -490,7 +491,7 @@ export async function survey(plan: Plan, also = ""): Promise<string> {
 	const saidLow = said.toLowerCase();
 	const sources: NonNullable<Survey["sources"]> = [];
 	const inHits = new Set(found.hits.map((h) => h.file));
-	for (const file of ((await backend.files().catch(() => null)) ?? []).filter((f) => /\.ds(\.txt)?$/i.test(f))) {
+	for (const file of ((await backend.files().catch(() => null)) ?? []).filter(isDataSourceName)) {
 		if (!stillHere()) return "";
 		const fRel = allowedWorkspaceContextRel(file, snapshot(state).workspace);
 		if (!fRel || sources.length >= 8) continue;

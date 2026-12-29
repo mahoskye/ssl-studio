@@ -115,6 +115,9 @@ export function placeInWord(was: string, now: string, at: number): number | null
 	return there!.length === 1 && here!.length === 1 ? here![0]!.index + at - there![0]!.index : null;
 }
 
+/** With code, a link or a tag between the two dollars it is a stretch of a sentence, and no formula. */
+export const isSentence = (between: string) => /`|\]\(|<\/?[a-z][^<>]*>/i.test(between);
+
 export type InlineMathSpan = { from: number; to: number; tex: string; display: boolean };
 
 /**

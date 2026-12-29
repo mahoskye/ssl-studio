@@ -191,6 +191,7 @@ Append-only chronological log of changes from the initial brownfield specificati
 | `2026-12-27` | A table changed | Only if understood | A change of it that is found and cannot be read keeps the notes away. |
 | `2026-12-27` | Beside a query | Not looked at | `ISNULL((SELECT …), QTYY)` is read through. |
 | `2026-12-28` | Project set up | README.md opened | The file it made that has a sentence to fill in is opened, and no other (`REQ-08`). |
+| `2026-12-28` | A rule in Health | Problems as it was | Problems shows its findings alone, until its chip or the filters go (`REQ-03`, `REQ-11`). |
 
 ## 6. Verification & Traceability
 

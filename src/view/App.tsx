@@ -45,6 +45,7 @@ import { session } from "./lsp/session";
 import { QuickPick } from "./QuickPick";
 import { SettingsDialog, SettingsView } from "./Settings";
 import { CustomizationsHost, CustomizationsView } from "./settings/CustomizationsView";
+import { unsavedDrafts, unsavedIn } from "./settings/drafts";
 import { MenuBar } from "./MenuBar";
 import { keepKeyboard } from "./keyboardHome";
 import { useNavigation } from "./navigation";
@@ -52,7 +53,8 @@ import { Notices } from "./Notices";
 import { StatusBar } from "./StatusBar";
 import { applyFonts, applyTheme, resolveTheme } from "./themes/themes";
 import { activeDoc, activePath, dismiss, displayName, effectiveSettingsForPath, focusEditor, focusRequest, folderSettingsNonce, isPathReadOnly, isTabsReady, isUntitled, keepUnsavedSoon, onWorkspaceFullReset, openFolder, outlived, rememberTabs, rememberViews, setHouseIndentEverywhere, setState, state, syncActiveFolderSettings, unsavedPaths, workspaceKey, type PanelId } from "./state";
-import { focusPanel, getOutlineMemory, getPlanPaletteMemory, isPanelAvailable, isPlanChartActive, isShown, lastShown, layoutResets, loadOutlineMemory, loadPlanPaletteMemory, outlineOpensHere, paletteOpensHere, paletteWaits, panelTurnedAway, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, railPanels, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, setTight, sideOf, togglePanel } from "./panels/registry";
+import { useUnwatched } from "./unwatched";
+import { focusPanel, getOutlineMemory, getPlanPaletteMemory, hideBottom, isPanelAvailable, isPlanChartActive, isShown, lastShown, layoutResets, loadOutlineMemory, loadPlanPaletteMemory, outlineOpensHere, paletteOpensHere, paletteWaits, panelTurnedAway, movePanel, narrowHosted, narrowPanels, panelOn, PANELS, railPanels, recordOutlineActive, recordPlanPaletteActive, setCrowded, setNarrowHosted, setNarrowPanels, setOutlineMemory, setPlanPaletteMemory, setTight, sideOf, toEditor, togglePanel } from "./panels/registry";
 import { transitionOutlineAvailability, transitionPanelAvailability } from "./panels/outlineState";
 import { Welcome } from "./Welcome";
 import { ACTIVITY, BOTTOM_MIN, canFitBothPanels, CENTER_MIN, crowdedSides, dragBottomPanel, EDITOR_MIN_HEIGHT, fitPanels, formatWindowTitle, horizontalChrome, LEFT_MIN, READ_MIN, RIGHT_MIN } from "./layout";
@@ -215,6 +217,7 @@ export function App() {
 	useProject();
 	useNavigation();
 	useGit();
+	useUnwatched();
 	useAgentOutOfSight();
 	const [narrowOpenedLeft, setNarrowOpenedLeft] = createSignal(false);
 	useLayoutPersistence(narrowOpenedLeft);
@@ -488,7 +491,7 @@ export function App() {
 		},
 	);
 	// The app is told how much is unsaved, so that it does not close its window before that text has been kept.
-	const unsavedCount = createMemo(() => unsavedPaths().length);
+	const unsavedCount = createMemo(() => unsavedPaths().length + unsavedDrafts());
 	createEffect(
 		() => unsavedCount(),
 		(count) => {
@@ -886,7 +889,7 @@ export function App() {
 								<button
 									class="link narrow-dock-back"
 									title="Back to left panel"
-									onClick={() => setNarrowHosted(null)}
+									onClick={() => (setNarrowHosted(null), toEditor())}
 								>
 									Back
 								</button>
@@ -942,14 +945,14 @@ export function App() {
 							</CenterTabStrip>
 						</Show>
 						<Show when={state.centerView === "settings"}>
-							<CenterTabStrip chromeSurface title="Settings" tooltip={`User and Workspace Settings${shortcut("settings")}`} icon="gear" onClose={() => setState((s) => { s.centerView = "editors"; })}>
+							<CenterTabStrip chromeSurface title="Settings" dirty={unsavedIn("settings", state.workspace)} tooltip={`User and Workspace Settings${shortcut("settings")}`} icon="gear" onClose={() => setState((s) => { s.centerView = "editors"; })}>
 								<RegionBoundary what="Settings">
 									<SettingsView />
 								</RegionBoundary>
 							</CenterTabStrip>
 						</Show>
 						<Show when={state.centerView === "customizations"}>
-							<CenterTabStrip chromeSurface title="Agent Customizations" tooltip="Instructions, Skills, Custom Agents, Prompts, and MCP Servers" icon="sparkle" onClose={() => setState((s) => { s.centerView = "editors"; })}>
+							<CenterTabStrip chromeSurface title="Agent Customizations" dirty={unsavedIn("customizations", state.workspace)} tooltip="Instructions, Skills, Custom Agents, Prompts, and MCP Servers" icon="sparkle" onClose={() => setState((s) => { s.centerView = "editors"; })}>
 								<RegionBoundary what="Agent Customizations">
 									<CustomizationsView />
 								</RegionBoundary>
@@ -1103,7 +1106,7 @@ export function App() {
 								>
 									<Icon name={isBottomMaximized() ? "chevron-down" : "chevron-up"} />
 								</button>
-								<button class="bottom-action" title={`Close panel${shortcut("toggle-panel")}`} aria-label="Close the bottom panel" onClick={() => setState((s) => { s.settings.layout.bottom = false; })}>
+								<button class="bottom-action" title={`Close panel${shortcut("toggle-panel")}`} aria-label="Close the bottom panel" onClick={hideBottom}>
 									<Icon name="close" />
 								</button>
 							</div>

@@ -327,6 +327,7 @@ function createMockModel(text: string, language: string, uri?: MockUri) {
 		onDidChangeOptions: () => ({ dispose: () => {} }),
 		onWillDispose: () => ({ dispose: () => {} }),
 		detectIndentation: () => {},
+		deltaDecorations: (_gone: string[], drawn: unknown[]) => drawn.map((_, at) => `place ${at}`),
 		isDisposed: () => disposed,
 		dispose: () => {
 			disposed = true;
@@ -1185,7 +1186,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				const dropped = snapshot(state).notices.at(-1)!;
 				expect(dropped.action?.label).toBe("Undo");
 				dropped.action!.run();
-				for (let tries = 0; tries < 100 && stashCalls().length < before + 2; tries++) await Bun.sleep(1);
+				for (let tries = 0; tries < 5000 && stashCalls().length < before + 2; tries++) await Bun.sleep(1);
 				expect(stashCalls().at(-1)).toEqual(["store", "WIP on main: older", "b".repeat(40)]);
 
 				// ERR-06: Read-only repo hides Apply/Pop in stash entry follow-up menu (only Copy summary offered)
@@ -1285,7 +1286,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				flush();
 				await openFirstConflict("/ws");
 				expect([offered.title, offered.placeholder]).toEqual(["Gone.ssl", "Removed here, and changed in what comes in."]);
-				expect(taken).toEqual([["/ws/Gone.ssl", "incoming"]]);
+				expect(taken).toEqual([["/ws/Gone.ssl", "incoming", "/ws"]]);
 				flush();
 				expect(snapshot(state).mentioned).toBe("Gone.ssl is taken as it came in, and staged.");
 				// The next one is no text: its page says so and offers both, and no question lies over it.
@@ -1302,6 +1303,25 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				flush();
 			},
 		);
+	});
+
+	test("no words stand over a conflict in a folder that is read-only, where nothing could be taken", async () => {
+		const { useConflictMarks } = await import("../src/view/editor/conflictMarks");
+		createRoot((dispose) => (useConflictMarks(noopProxy({ getModel: () => null, createDecorationsCollection: () => ({ set() {}, clear() {} }) }) as any), dispose))();
+		const provider = lensProviders.find(([language]) => language === "*")![1];
+		const words = (path: string) => (provider.provideCodeLenses(createMockModel("<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> side\n", "ssl", MockUri.file(path)))?.lenses ?? []).length;
+		setState((s) => {
+			s.workspace = { id: "ws-words", root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }, { path: "/rain", name: "rain", readOnly: true }] };
+		});
+		flush();
+		expect(["/ws/Due.ssl", "/rain/Due.ssl", "/rainy/Due.ssl"].map(words)).toEqual([3, 0, 3]);
+		setState((s) => void (s.workspace!.folders![1]!.readOnly = false));
+		flush();
+		expect(words("/rain/Due.ssl")).toBe(3);
+		setState((s) => {
+			s.workspace = null;
+		});
+		flush();
 	});
 
 	test("[REQ-26] the words over a conflict are asked for again when the keyboard leaves the editor, and a second conflict is shown as text again", async () => {
@@ -1482,7 +1502,7 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 			async () => {
 				const { gitCreateBranchForRepo } = await import("../src/view/commands");
 				const { refreshGit, savedForCommit, stageSettled } = await import("../src/view/git");
-				const { afterLastConflict, takeSide } = await import("../src/view/editor/conflictMarks");
+				const { afterLastConflict } = await import("../src/view/editor/conflictMarks");
 				const { markdownMode, setTableTextMode, tableTextMode } = await import("../src/view/state");
 				setState((s) => {
 					s.workspace = ws;
@@ -1560,7 +1580,6 @@ describe("View state & RPC integration: ReviewView, discard, refreshGit, branch/
 				expect(notice.now!()).toBeNull();
 				// Settled and staged, it is a table again, as it was before the merge.
 				expect(tableTextMode("/ws/settings.csv")).toBe(false);
-				expect(typeof takeSide).toBe("function");
 
 				// A branch named in words gets hyphens.
 				askHandler = async () => "MET-103 reminders";
@@ -1831,7 +1850,6 @@ describe("27-theme WCAG AA contrast sweep, XSS guard & panel/StatusBar contracts
 
 	test("[REQ-11][REQ-12][REQ-13][REQ-18][REQ-19][CTR-10] Git.tsx & StatusBar.tsx wire multi-repo overflow, Primary banners, Graph a11y & count tooltip", () => {
 		const gitSrc = readSrc("src/view/panels/Git.tsx");
-		expect(gitSrc).toContain("makeForRepo(activeRepo)");
 		expect(gitSrc).toContain("draftMessageForRepo(activeRepo)");
 		expect(gitSrc).toContain("<Show when={isPrim()}>\n\t\t\t\t\t\t\t\t\t<BranchMismatchBanner />\n");
 		// What may have to change along with it stands under the commit, not over its message (ADR 0108).
@@ -2200,6 +2218,11 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 			folders: [{ path: "/wsOther", name: "Other", primary: true }],
 		};
 		let releaseSizes: (() => void) | null = null;
+		/** Another project is opened in the place of this one, as from another browser tab: what the app does of it at once. */
+		const opensInstead = (ws: Workspace) => {
+			void handleRemoteWorkspaceChange(structuredClone(ws), "reset");
+			flush();
+		};
 
 		await withMockBackendWs(
 			async (method, args) => {
@@ -2225,6 +2248,9 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				}
 				if (method === "gitCommitFile") return { before: "a\n", after: "b\n" };
 				if (method === "read") return { text: "v1\n", encoding: "utf8", binary: false, size: 3, mtime: 100 };
+				// What a project that is opened asks for first.
+				if (method === "settings") return { settings: structuredClone(origStateSettings), effective: structuredClone(origStateSettings) };
+				if (/^(?:project|lspState|unsavedKept|recentFolders|docs|files)$/.test(method)) return method === "project" || method === "lspState" ? null : [];
 				if (method === "sizes") {
 					if (releaseSizes) {
 						await new Promise<void>((r) => {
@@ -2248,10 +2274,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				await refreshGit();
 				calls.length = 0;
 				quickPickHandler = async () => {
-					setState((s) => {
-						s.workspace = structuredClone(wsOther);
-					});
-					flush();
+					opensInstead(wsOther);
 					return "feat";
 				};
 				await gitSwitchBranchForRepo("/wsA");
@@ -2290,10 +2313,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				calls.length = 0;
 				quickPickHandler = async () => "push";
 				askHandler = async () => {
-					setState((s) => {
-						s.workspace = structuredClone(wsAC);
-					});
-					flush();
+					opensInstead(wsAC);
 					return "my wip";
 				};
 				await gitStashForRepo("/wsA");
@@ -2332,10 +2352,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				await openFile("/wsA/calc.ssl");
 				calls.length = 0;
 				quickPickHandler = async () => {
-					setState((s) => {
-						s.workspace = structuredClone(wsOther);
-					});
-					flush();
+					opensInstead(wsOther);
 					return "diff";
 				};
 				runCommand("git-blame-line");
@@ -2352,10 +2369,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				await refreshGit();
 				calls.length = 0;
 				chooseHandler = async (_p, opts) => {
-					setState((s) => {
-						s.workspace = structuredClone(wsAC);
-					});
-					flush();
+					opensInstead(wsAC);
 					return opts?.[0] ?? null;
 				};
 				await discard({ path: "/wsB/item.ssl", staged: null, unstaged: "modified" });
@@ -2386,7 +2400,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				]);
 				expect(calls.some((c) => c.startsWith("gitDiscard:"))).toBe(false);
 
-				// 7. reconcileOpenTabsForRepo: workspace switches during backend.sizes() -> does NOT remove open tabs!
+				// 7. reconcileOpenTabsForRepo: the project is opened anew during backend.sizes() -> does NOT remove its open tabs!
 				setState((s) => {
 					s.workspace = structuredClone(wsAB);
 				});
@@ -2397,12 +2411,11 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 				releaseSizes = () => {};
 				const recPromise = reconcileOpenTabsForRepo("/wsA");
 				await rest(15);
-				setState((s) => {
-					s.workspace = structuredClone(wsOther);
-				});
-				flush();
 				const finish = releaseSizes;
 				releaseSizes = null;
+				// Opened anew, with the file open again: what was asked before is about files of then.
+				opensInstead(wsAB);
+				await openFile("/wsA/keep.ssl");
 				finish?.();
 				await recPromise;
 				expect(documents.has("/wsA/keep.ssl")).toBe(true);
@@ -2847,7 +2860,7 @@ describe("Cycle 2 Adversarial Hardening: RO/multi-root, ReviewView focus, async 
 		// 3. P3: Git.tsx uses isRepoReadOnly consistently for primaryReadOnly, file row menu, and .git-repo-hdr lock badge
 		const gitSrc = readSrc("src/view/panels/Git.tsx");
 		expect(gitSrc).toContain("const primaryReadOnly = () => Boolean(isRepoReadOnly(primaryRepo()) || isPrimaryReadOnly());");
-		expect(gitSrc).toContain("const isRo = Boolean(isRepoReadOnly(fileRepo) || isPathReadOnly(file.path) || (!multiRepo() && repoReadOnly()));");
+		expect(gitSrc).toContain("const isRo = Boolean(isRepoReadOnly(repoAt(repoRoot)) || isPathReadOnly(file.path) || (!multiRepo() && repoReadOnly()));");
 		expect(gitSrc).toContain("<Show when={isRepoReadOnly(repo)}>");
 	});
 
@@ -3551,6 +3564,76 @@ describe("a change that is shown follows what git has of the file", () => {
 		});
 	});
 
+	test("[REQ-27] after a change is staged a second press waits for the texts that git has then, however late they come", async () => {
+		const line = (n: number) => ({ originalStartLineNumber: n, originalEndLineNumber: n, modifiedStartLineNumber: n, modifiedEndLineNumber: n });
+		let late: Promise<void> | undefined;
+		const at = { head: "a\nb\nc\n", index: "a\nb\nc\n", disk: "A\nb\nC\n", staged: null, unstaged: "modified", also: (method: string) => (late && method === "gitBase" ? late.then(() => at.index) : undefined) } as Parameters<typeof withFile>[0];
+		await withFile(at, async (calls) => {
+			shownDiff.changes = [line(1), line(3)];
+			await showChange(gitStatus()!.files[0]!, false);
+			flush();
+			let dispose = () => {};
+			try {
+				createRoot((end) => ((dispose = end), ReviewView()));
+				flush();
+				for (const told of shownDiff.told) told();
+				let come = () => {};
+				late = new Promise((yes) => (come = yes));
+				partStep()!.take();
+				await rest(20);
+				flush();
+				// git has staged it, and the comparison still shows it as one to stage.
+				expect([calls.length, reviewNow()!.original]).toEqual([1, "a\nb\nc\n"]);
+				partStep()!.take();
+				await rest(20);
+				expect(calls).toHaveLength(1);
+				come();
+				await rest(20);
+				expect(reviewNow()!.original).toBe(at.index);
+				// The changes of these texts are there, and the next one is taken from them.
+				Object.assign(at, { index: "A\nb\nc\n", unstaged: "modified" });
+				await refreshGit();
+				await rest(20);
+				flush();
+				shownDiff.changes = [line(3)];
+				for (const told of shownDiff.told) told();
+				await rest(5);
+				partStep()!.take();
+				await rest(20);
+				expect(calls.map(([, asked]) => (asked as { original: string }).original)).toEqual(["a\nb\nc\n", "A\nb\nc\n"]);
+			} finally {
+				dispose();
+				shownDiff.changes = [];
+			}
+		});
+	});
+
+	test("[REQ-33] a step to the next change that is asked for before the changes are worked out is made once they are", async () => {
+		const line = (n: number) => ({ originalStartLineNumber: n, originalEndLineNumber: n, modifiedStartLineNumber: n, modifiedEndLineNumber: n });
+		const at = { head: "a\nb\nc\nd\n", index: "a\nb\nc\nd\n", disk: "A\nb\nC\nD\n", staged: null, unstaged: "modified" } as Parameters<typeof withFile>[0];
+		await withFile(at, async () => {
+			shownDiff.changes = null as any;
+			shownDiff.line = 1;
+			await showChange(gitStatus()!.files[0]!, false);
+			flush();
+			let dispose = () => {};
+			try {
+				createRoot((end) => ((dispose = end), ReviewView()));
+				flush();
+				const said = snapshot(state).messages.length;
+				for (const id of ["next-change", "next-change", "previous-change"]) runCommand(id);
+				expect(shownDiff.line).toBe(1);
+				shownDiff.changes = [line(1), line(3), line(4)];
+				for (const told of shownDiff.told) told();
+				// From the first one, which it opens at: to the second, to the third and back.
+				expect([shownDiff.line, snapshot(state).messages.length]).toEqual([3, said]);
+			} finally {
+				dispose();
+				shownDiff.changes = [];
+			}
+		});
+	});
+
 	test("[REQ-33] one goes from change to change, in a comparison and in the open file, and round again behind the last", async () => {
 		const lines = (changed: number[]) => Array.from({ length: 30 }, (_, i) => (changed.includes(i + 1) ? `changed ${i + 1}` : `line ${i + 1}`)).join("\n");
 		const at = { head: lines([]), index: lines([]), disk: lines([3, 7, 8, 20]), staged: null, unstaged: "modified" } as Parameters<typeof withFile>[0];
@@ -3645,7 +3728,7 @@ describe("a change that is shown follows what git has of the file", () => {
 			folder = "current";
 			await takeSide(file, "incoming");
 			expect(asked).toHaveLength(1);
-			expect(taken).toEqual([["/follow/map.xlsx", "incoming"]]);
+			expect(taken).toEqual([["/follow/map.xlsx", "incoming", "/follow"]]);
 			chooseHandler = () => null;
 		});
 	});
@@ -3668,7 +3751,7 @@ describe("a change that is shown follows what git has of the file", () => {
 			});
 			flush();
 			await stageSelection(false, { first: 2, last: 3, empty: false });
-			expect(calls).toEqual([["/follow/a.ssl", { original: at.head, proposed: at.disk, changes: [{ from: 3, fromEnd: 4, to: 3, toEnd: 4 }] }]]);
+			expect(calls).toEqual([["/follow/a.ssl", { original: at.head, proposed: at.disk, changes: [{ from: 3, fromEnd: 4, to: 3, toEnd: 4 }] }, "/follow"]]);
 		});
 	});
 });

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { flush } from "solid-js";
 import { createBackend, type Host } from "../src/bun/backend";
 import { notMarkdown } from "../src/shared/docSections";
-import { connectTestRpc, dialogs, disconnectTestRpc, files, first, openFile, resetAll, setState, typeInto } from "./viewWithFakeServer";
+import { connectTestRpc, dialogs, disconnectTestRpc, files, first, openFile, resetAll, setState, state, typeInto } from "./viewWithFakeServer";
 
 const { followRename, importLegacyDoc, isImportable } = await import("../src/view/projectDocs");
 
@@ -59,7 +59,7 @@ describe("in the view", () => {
 	beforeAll(connectTestRpc);
 	afterAll(disconnectTestRpc);
 	const asked: { title: string; labels: string[] }[] = [];
-	const imports: { sourcePath: string; destDir: string }[] = [];
+	const imports: { sourcePath: string; destDir: string; attachmentsDir?: string }[] = [];
 	const inProject = ["/ws/docs/interfaces/README.md", "/ws/docs/interfaces/rider.docx", "/ws/docs/rules.md"];
 	beforeEach(() => {
 		resetAll();
@@ -69,6 +69,7 @@ describe("in the view", () => {
 			s.workspace = { root: "/ws", name: "ws", folders: [{ path: "/ws", name: "ws", primary: true }] };
 			s.project = { path: "/ws/.ssl-studio/project.toml", code: "src", docs: "docs" } as any;
 			s.notices = [];
+			s.settings.attachmentsFolder = "";
 		});
 		flush();
 		first.answers = (method, args) => {
@@ -95,6 +96,35 @@ describe("in the view", () => {
 		expect(asked[0]!.labels[0]).toBe("Beside rider.docx");
 		expect(asked[0]!.labels.at(-1)).toBe("Another folder…");
 		expect(imports.map((each) => [each.sourcePath, each.destDir])).toEqual([["/ws/docs/interfaces/rider.docx", "/ws/docs/interfaces"]]);
+	});
+
+	test("The pictures of a Word file go to the attachments of the folder of the workspace that its Markdown goes to", async () => {
+		setState((s) => {
+			s.workspace!.folders = [...s.workspace!.folders!, { path: "/snow", name: "snow" } as any];
+		});
+		flush();
+		const goesTo = async (label: string, source: string) => {
+			taking(label);
+			await importLegacyDoc(undefined, source);
+			return [imports.at(-1)!.destDir, imports.at(-1)!.attachmentsDir];
+		};
+		expect(await goesTo("Beside courses.docx", "/snow/docs/field/courses.docx")).toEqual(["/snow/docs/field", "/snow/docs/attachments"]);
+		expect(await goesTo("Beside rider.docx", "/ws/docs/interfaces/rider.docx")).toEqual(["/ws/docs/interfaces", "/ws/docs/attachments"]);
+		// A file of the one that is imported into the other: it is where the Markdown goes that counts.
+		expect(await goesTo("Docs", "/snow/docs/field/courses.docx")).toEqual(["/ws/docs", "/ws/docs/attachments"]);
+		// The project may keep its documents in a folder of another name. What another folder of the workspace calls its own is not known.
+		setState((s) => {
+			s.project = { path: "/ws/.ssl-studio/project.toml", code: "src", docs: "papers" } as any;
+		});
+		flush();
+		expect(await goesTo("Docs", "/snow/docs/field/courses.docx")).toEqual(["/ws/papers", "/ws/papers/attachments"]);
+		expect(await goesTo("Beside courses.docx", "/snow/docs/field/courses.docx")).toEqual(["/snow/docs/field", "/snow/docs/attachments"]);
+		// The folder for attachments that the settings name is one of each folder of the workspace.
+		setState((s) => {
+			s.settings.attachmentsFolder = "docs\\pictures";
+		});
+		flush();
+		expect(await goesTo("Beside courses.docx", "/snow/docs/field/courses.docx")).toEqual(["/snow/docs/field", "/snow/docs/pictures"]);
 	});
 
 	test("The Word files and pages of the project are offered first, the one that came last on top, and what was exported is not", async () => {
@@ -164,6 +194,106 @@ describe("in the view", () => {
 		// From docs the second one did.
 		await followRename("/ws/docs/mail.md", "/ws/docs/interfaces/mail.md", []);
 		expect(questions).toEqual(["One link in mail.md is written from where it was: rules.md."]);
+		// Of several it is the one that holds the link that is named, and not the one that was moved first.
+		for (const name of ["readings-of-the-year", "rounds"]) files.disk.set(`/ws/docs/interfaces/${name}.md`, { text: name === "rounds" ? "[the rules](rules.md)\n" : "Dry.\n", mtime: 1 } as any);
+		const moved = (name: string) => ({ from: `/ws/docs/${name}.md`, to: `/ws/docs/interfaces/${name}.md` });
+		const { from, to } = moved("readings-of-the-year");
+		await followRename(from, to, [], [moved("mail")]);
+		await followRename(from, to, [], [moved("mail"), moved("rounds")]);
+		expect(questions.slice(1)).toEqual([
+			"One link in mail.md is written from where it was: rules.md.",
+			expect.stringMatching(/^2 links in (mail\.md and rounds\.md|rounds\.md and mail\.md) are written from where they were: /),
+		]);
+	});
+
+	const toOld = (name: string) => ({ from: `/ws/src/${name}`, to: `/ws/old/${name}` });
+	test("The question after files were moved names the file that is linked to, and says that it has moved", async () => {
+		const { answers } = first;
+		// What leads to each file, by the document it is in; "Levels.ssl" lies in a folder.
+		const linked: Record<string, [holder: string, href: string, rest?: string][]> = {
+			"/ws/src/Dry.ssl": [["docs/wells.md", "../src/Dry.ssl"]],
+			"/ws/src/gauges": [["docs/wells.md", "../src/gauges/Levels.ssl", "/Levels.ssl"], ["docs/rounds.md", "../src/gauges/Levels.ssl", "/Levels.ssl"]],
+			...Object.fromEntries(["Wye", "Ouse", "Severn", "Tees"].map((name) => [`/ws/src/${name}.ssl`, [["docs/rivers.md", `../src/${name}.ssl`]]])),
+		};
+		first.answers = (method, args) =>
+			method === "linksTo"
+				? (linked[String(args[0])] ?? []).map(([holder, href, rest = ""]) => ({ path: `/ws/${holder}`, line: 1, column: 4, href, rest, from: "doc" }))
+				: answers!(method, args);
+		files.disk.set("/ws/docs/wells.md", { text: "[a](../src/Dry.ssl) [b](../src/gauges/Levels.ssl)\n", mtime: 1 } as any);
+		const questions: string[] = [];
+		dialogs.choose = (prompt) => (questions.push(prompt), null);
+		const [readings, dry, gauges] = ["ReadingsOfTheYear.ssl", "Dry.ssl", "gauges"].map(toOld);
+		// The file that is moved first, or has the longest path, need not be the one that is linked to.
+		await followRename(readings!.from, readings!.to, [], [dry!]);
+		await followRename(gauges!.from, gauges!.to, []);
+		await followRename(readings!.from, readings!.to, [], [dry!, gauges!]);
+		// Another name in the same folder is a rename: it is the name that is out of date.
+		await followRename("/ws/src/Dry.ssl", "/ws/src/Drought.ssl", []);
+		await followRename("/ws/src/gauges", "/ws/src/rivers", []);
+		// Of many the first few are named, and the others counted.
+		await followRename(readings!.from, readings!.to, [], ["Wye", "Ouse", "Severn", "Tees", "Dry"].map((name) => toOld(`${name}.ssl`)));
+		expect(questions.pop()).toMatch(/^5 links in 2 documents lead to \w+\.ssl, \w+\.ssl, \w+\.ssl and 2 more, which have moved\.$/);
+		expect(questions).toEqual([
+			"One link in docs/wells.md leads to Dry.ssl, which has moved.",
+			"2 links in 2 documents lead to Levels.ssl, which has moved.",
+			"3 links in 2 documents lead to Dry.ssl and Levels.ssl, which have moved.",
+			"One place in docs/wells.md still says the old name, Dry.ssl.",
+			"2 places in 2 documents still say the old name, gauges.",
+		]);
+		dialogs.choose = (_, options) => options![0]!;
+		await followRename(readings!.from, readings!.to, [], [dry!]);
+		expect(files.disk.get("/ws/docs/wells.md")!.text).toBe("[a](../old/Dry.ssl) [b](../src/gauges/Levels.ssl)\n");
+		expect(state.messages.at(-1)!.text).toBe("1 place was written anew for Dry.ssl.");
+	});
+
+	test("So do the questions about a plan, a list, a comment and a link by name, and what is said afterwards has the new name", async () => {
+		const { answers } = first;
+		const holds = {
+			"/ws/docs/Rounds.plan.json": `${JSON.stringify({ version: 1, title: "Rounds", nodes: [{ id: "a", kind: "step", text: "Look", docs: ["src/Dry.ssl"] }], edges: [] }, null, 2)}\n`,
+			"/ws/docs/registries/files.csv": "path,status\nsrc/Wells.sql,kept\nsrc/Dry.ssl,kept\n",
+			"/ws/src/Rounds.sql": "-- see src/Dry.ssl\nSELECT 1\n",
+			"/ws/docs/rounds.md": "[[src/Dry.ssl]] [[src/Wells.sql]]\n",
+		};
+		first.answers = (method, args) => {
+			if (method === "docs") return [{ path: "/ws/docs/Rounds.plan.json", title: "Rounds", group: "plans", exists: true }];
+			if (method === "namesIn") return [["src/Dry.ssl", 2], ["src/Wells.sql", 18]].map(([name, column]) => ({ path: "/ws/docs/rounds.md", line: 1, column, name }));
+			if (method !== "linksTo" || !["/ws/src/Dry.ssl", "/ws/src/Wells.sql"].includes(String(args[0]))) return answers!(method, args);
+			const link = { href: String(args[0]).slice("/ws/".length), rest: "", from: "root" };
+			const inList = { ...link, path: "/ws/docs/registries/files.csv", line: link.href === "src/Dry.ssl" ? 3 : 2, column: 0, kind: "registry" };
+			return link.href === "src/Dry.ssl" ? [inList, { ...link, path: "/ws/src/Rounds.sql", line: 1, column: 7, kind: "code" }] : [inList];
+		};
+		const questions: string[] = [];
+		dialogs.choose = (prompt, options) => (questions.push(prompt), options![0]!);
+		/** What is asked, and of what is said afterwards the files it is about. */
+		const after = async (from: string, to: string, more: { from: string; to: string }[] = []) => {
+			for (const [path, text] of Object.entries(holds)) files.disk.set(path, { text, mtime: 1 } as any);
+			questions.length = 0;
+			setState((s) => void (s.messages = []));
+			await followRename(from, to, [], more);
+			return [[...questions], state.messages.map((m) => m.text.split(" for ")[1])];
+		};
+		const [readings, dry, wells] = ["ReadingsOfTheYear.ssl", "Dry.ssl", "Wells.sql"].map(toOld);
+		expect(await after(readings!.from, readings!.to, [dry!])).toEqual([
+			[
+				"One link by name in docs/rounds.md no longer means what it meant, now that Dry.ssl is in old.",
+				"One path in docs/Rounds.plan.json (targets / scripts / node docs) still points to Dry.ssl, which has moved.",
+				"One path cell in docs/registries/files.csv still references Dry.ssl, which has moved. Status and notes will be preserved.",
+				"One comment link in src/Rounds.sql still references Dry.ssl, which has moved. Only comments will be edited.",
+			],
+			["Dry.ssl.", "Dry.ssl.", "Dry.ssl.", "Dry.ssl."],
+		]);
+		expect(await after("/ws/src/Dry.ssl", "/ws/src/Drought.ssl")).toEqual([
+			[
+				"One link by name in docs/rounds.md no longer means what it meant, now that Dry.ssl is Drought.ssl.",
+				"One path in docs/Rounds.plan.json (targets / scripts / node docs) still points to Dry.ssl.",
+				"One path cell in docs/registries/files.csv still references Dry.ssl. Status and notes will be preserved.",
+				"One comment link in src/Rounds.sql still references Dry.ssl. Only comments will be edited.",
+			],
+			["Drought.ssl.", "Drought.ssl.", "Drought.ssl.", "Drought.ssl."],
+		]);
+		const both = await after(readings!.from, readings!.to, [dry!, wells!]);
+		expect(both[0]!.slice(0, 1)).toEqual(["2 links by name in docs/rounds.md no longer mean what they meant, now that Dry.ssl and Wells.sql have moved."]);
+		expect(both[0]![2]).toMatch(/^2 path cells in docs\/registries\/files\.csv still reference (Dry\.ssl and Wells\.sql|Wells\.sql and Dry\.ssl), which have moved\./);
 	});
 
 	test("A link that leads out of the project, to what is built, or without its ending is one that led somewhere", async () => {

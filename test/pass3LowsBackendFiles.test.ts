@@ -181,10 +181,24 @@ describe("3. a text too large to open", () => {
 		const root = fresh("large-unread");
 		const ws = new WorkspaceFiles(root);
 		sized(join(root, "dump.sql"), 3 * 1024 * 1024 * 1024);
-		const started = performance.now();
-		await expect(ws.read(join(root, "dump.sql"))).rejects.toThrow("dump.sql is 3072.0 MB: too large to open here (the most is 20.0 MB).");
-		// Three gigabytes read into memory would have taken far longer than this, where they fit at all.
-		expect(performance.now() - started).toBeLessThan(2000);
+		const { file } = Bun;
+		const asked: string[] = [];
+		(Bun as any).file = (path: string) =>
+			new Proxy(file(path), {
+				get(of, name) {
+					asked.push(String(name));
+					const value = Reflect.get(of, name, of);
+					// Whoever asks for all of it gets nothing: three gigabytes would be read for a test that fails.
+					return typeof value !== "function" ? value : name === "slice" ? value.bind(of) : async () => "";
+				},
+			});
+		try {
+			await expect(ws.read(join(root, "dump.sql"))).rejects.toThrow("dump.sql is 3072.0 MB: too large to open here (the most is 20.0 MB).");
+		} finally {
+			(Bun as any).file = file;
+		}
+		// Its first bytes, to see whether it is a text, and nothing else of the three gigabytes.
+		expect(asked).toEqual(["slice"]);
 	});
 
 	test("what the app opens today is still read: a text at the limit, a large registry, minified JSON", async () => {

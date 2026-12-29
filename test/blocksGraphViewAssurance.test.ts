@@ -1829,6 +1829,119 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 				expect([names(model), chosen()]).toEqual([["GaugeLevel;", "RainSum;"], "RainSum"]);
 			});
 		});
+		test("keys that come before the cards are read again go by the text as it is then, in their order", async () => {
+			await mounted(async ({ model, key, chosen, settle }) => {
+				const { currentDialogOverlay, finishDialogOverlay } = await import("../src/view/dialogs");
+				const session = sessionMod.session as any;
+				const read = session.request;
+				await key("ArrowDown", { altKey: true });
+				await key("ArrowDown", { altKey: true });
+				const moved = model.getValue();
+				expect([names(model), chosen()]).toEqual([["WellDepth;", "RainSum;", "GaugeLevel;"], "GaugeLevel"]);
+				let answer = () => {};
+				session.request = (...asked: any[]) => new Promise((give) => (answer = () => give(read(...asked))));
+				// The second undo comes while the cards of the first are still on their way, and Up in between.
+				await key("z", { ctrlKey: true });
+				await key("ArrowUp");
+				await key("z", { ctrlKey: true });
+				await key("End");
+				await key("ArrowUp");
+				await key("Delete");
+				expect([names(model), chosen(), currentDialogOverlay()]).toEqual([["WellDepth;", "GaugeLevel;", "RainSum;"], "GaugeLevel", null]);
+				answer();
+				await settle();
+				expect([model.getValue(), chosen()]).toEqual([SCRIPT.join("\n"), "GaugeLevel"]);
+				answer();
+				await settle();
+				expect([chosen(), (currentDialogOverlay() as any)?.title]).toEqual(["WellDepth", "Delete WellDepth? Undo brings it back."]);
+				finishDialogOverlay(currentDialogOverlay()!, { button: "", value: "" });
+				expect(model.getValue()).not.toBe(moved);
+			});
+		});
+		/** A language server that keeps the structure back until `answer` is called. */
+		const slowServer = () => {
+			const session = sessionMod.session as any;
+			const read = session.request;
+			let answer = () => {};
+			session.request = (...asked: any[]) => new Promise((give) => (answer = () => give(read(...asked))));
+			return { answer: () => answer() };
+		};
+		test("a key that waited and brings up a question or a box is the last one, and what came behind it moves nothing", async () => {
+			for (const opens of ["Delete", "Enter"]) {
+				await mounted(async ({ model, key, chosen, settle }) => {
+					const { currentDialogOverlay, finishDialogOverlay } = await import("../src/view/dialogs");
+					model.pushEditOperations([], [{ range: { startLineNumber: 11, startColumn: 10, endLineNumber: 11, endColumn: 10 }, text: "\n\nnRain := 7;\n\nnRain := 8;\n\n:PROCEDURE SnowDepth;\n:ENDPROC;" }]);
+					await new Promise((r) => setTimeout(r, 320));
+					await settle();
+					await key("ArrowDown", { altKey: true });
+					const server = slowServer();
+					await key("z", { ctrlKey: true });
+					expect(chosen()).toBe("GaugeLevel");
+					for (const pressed of ["ArrowDown", "ArrowDown", "ArrowDown", opens, "ArrowDown", "ArrowDown"]) await key(pressed);
+					expect([chosen(), currentDialogOverlay()]).toEqual(["GaugeLevel", null]);
+					server.answer();
+					await settle();
+					expect([opens, stateMod.state.cursor.line]).toEqual([opens, 13]);
+					const question = currentDialogOverlay() as any;
+					expect(question?.title ?? "none").toBe(opens === "Delete" ? "Delete line 13, “nRain := 7;”? Undo brings it back." : "none");
+					if (question) finishDialogOverlay(question, { button: "", value: "" });
+					else await key("Escape");
+					await key("ArrowDown");
+					expect(stateMod.state.cursor.line).toBe(15);
+				});
+			}
+		});
+		test("a card moved with the keys held down goes no further than its lines are read, and by one place for each press of its own", async () => {
+			await mounted(async ({ model, key, chosen, settle }) => {
+				const server = slowServer();
+				await key("ArrowDown", { altKey: true });
+				for (let held = 0; held < 3; held++) await key("ArrowDown", { altKey: true, repeat: true });
+				server.answer();
+				await settle();
+				expect([names(model), chosen()]).toEqual([["WellDepth;", "GaugeLevel;", "RainSum;"], "GaugeLevel"]);
+				await key("ArrowUp", { altKey: true, repeat: true });
+				expect(names(model)).toEqual(["GaugeLevel;", "WellDepth;", "RainSum;"]);
+				await key("ArrowDown", { altKey: true });
+				await key("ArrowDown", { altKey: true });
+				server.answer();
+				await settle();
+				server.answer();
+				await settle();
+				expect([names(model), chosen()]).toEqual([["WellDepth;", "RainSum;", "GaugeLevel;"], "GaugeLevel"]);
+			});
+		});
+		test("keys that wait for a language server that does not answer are carried out all the same, by the cards there are", async () => {
+			await mounted(async ({ model, key, chosen }) => {
+				await key("ArrowDown", { altKey: true });
+				slowServer();
+				await key("z", { ctrlKey: true });
+				await key("ArrowDown");
+				expect([model.getValue(), chosen()]).toEqual([SCRIPT.join("\n"), "GaugeLevel"]);
+				for (const from = Date.now(); chosen() === "GaugeLevel" && Date.now() - from < 4000; ) await new Promise((r) => setTimeout(r, 40)), flush();
+				expect(chosen()).toBe("WellDepth");
+				await key("ArrowDown");
+				expect(chosen()).toBe("RainSum");
+			});
+		}, 20_000);
+		test("a question before a deletion says what is deleted by its first words", async () => {
+			await mounted(async ({ model, key, settle }) => {
+				const { currentDialogOverlay, finishDialogOverlay } = await import("../src/view/dialogs");
+				const asked = async (line: number) => {
+					stateMod.setState((s) => void (s.cursor = { line, column: 1 }));
+					await settle();
+					await key("Delete");
+					const question = currentDialogOverlay()!;
+					finishDialogOverlay(question, { button: "", value: "" });
+					await settle();
+					return (question as any).title as string;
+				};
+				model.pushEditOperations([], [{ range: { startLineNumber: 12, startColumn: 1, endLineNumber: 12, endColumn: 1 }, text: "\n\nnRain  := 7;\n\n--;\nWriteLevelsOfAllTheGaugesOfTheRiver(aGauges, dFrom, dUntil, nLevel);\nnRain := 8;" }].map((e) => ({ ...e, range: { startLineNumber: 11, startColumn: 10, endLineNumber: 11, endColumn: 10 } })));
+				await new Promise((r) => setTimeout(r, 320));
+				await settle();
+				expect(await asked(13)).toBe("Delete line 13, “nRain := 7;”? Undo brings it back.");
+				expect(await asked(16)).toBe("Delete lines 15-17, “WriteLevelsOfAllTheGaugesOfTheRiver(aGauges, dFrom, dUntil,…” and what follows it? Undo brings it back.");
+			});
+		});
 		test("a move and its format are one step, also when the cursor is put elsewhere in between", async () => {
 			stateMod.setState((s) => void (s.settings.formatOnSave = true));
 			await mounted(async ({ model, key }) => {
@@ -3016,6 +3129,14 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 						await waitUntil(() => callGraphCount > loadsBeforeStaleReset && graphBridgeMod.activeGraphBridge()?.scriptsStale?.() === false);
 						await new Promise((r) => setTimeout(r, 10));
 						flush();
+						expect(graphBridgeMod.activeGraphBridge()?.scriptsStale?.()).toBe(false);
+
+						// A folder that is another one since is told of by itself, with all scripts in it
+						pushEvent("folderReplaced", { path: rootSec });
+						await waitUntil(() => graphBridgeMod.activeGraphBridge()?.scriptsStale?.() === true);
+						expect(graphBridgeMod.activeGraphBridge()?.scriptsStale?.()).toBe(true);
+						graphBridgeMod.activeGraphBridge()!.refresh();
+						await waitUntil(() => graphBridgeMod.activeGraphBridge()?.scriptsStale?.() === false);
 						expect(graphBridgeMod.activeGraphBridge()?.scriptsStale?.()).toBe(false);
 
 						// Mark stale via scriptsCameTo when renaming a script away to a non-script (Main.ssl -> Main.txt), then close clears stale

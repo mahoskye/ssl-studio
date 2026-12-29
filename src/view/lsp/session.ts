@@ -776,9 +776,15 @@ export class LspSession {
 		}
 	}
 
-	/** A file changed outside the editor. The server re-reads it, so what it knows across files stays true. */
+	/**
+	 * A file changed outside the editor. The server re-reads it, so what it knows across files stays true. That of an open
+	 * script it reads only when it hears that it is saved: until then the callers of one whose file was away are not known.
+	 */
 	fileChanged(path: string, exists: boolean) {
-		if (this.readyFlag) this.client.notify("workspace/didChangeWatchedFiles", { changes: [{ uri: monaco.Uri.file(path).toString(), type: exists ? 2 : 3 }] });
+		if (!this.readyFlag) return;
+		const uri = monaco.Uri.file(path).toString();
+		this.client.notify("workspace/didChangeWatchedFiles", { changes: [{ uri, type: exists ? 2 : 3 }] });
+		if (exists && (this.versions.get(uri) ?? 0) > 0) this.client.notify("textDocument/didSave", { textDocument: { uri } });
 	}
 
 	/** The server's syntax tree for text not in any editor. */
@@ -869,6 +875,41 @@ export class LspSession {
 		} finally {
 			if (this.epoch === myEpoch && this.readyFlag) this.client.notify("textDocument/didClose", { textDocument: { uri } });
 		}
+	}
+
+	/**
+	 * Text that is in no file, laid out now and again whenever other settings hold for it. The server asks for the
+	 * settings of a folder after it heard that something changed, and has them a while later. It then checks what is open
+	 * there anew, and that is the word for it: the text stays open until what this returns is called.
+	 */
+	keepFormatted(text: string, options: () => { tabSize: number; insertSpaces: boolean }, folder: string, show: (formatted: string, error: string) => void): () => void {
+		let ended = false;
+		let close = () => {};
+		void (async () => {
+			await this.ready();
+			if (ended) return;
+			const myEpoch = this.epoch;
+			const uri = monaco.Uri.file(`${folder}/.ssl-studio/format-${++this.scratchCount}.ssl`).toString();
+			close = () => {
+				this.scratchWaiters.delete(uri);
+				if (this.epoch === myEpoch && this.readyFlag) this.client.notify("textDocument/didClose", { textDocument: { uri } });
+			};
+			let asked = 0;
+			this.scratchWaiters.set(uri, (checked) => {
+				// The server has ended. The next one is asked by whoever sees it run.
+				if (!checked) return;
+				const mine = ++asked;
+				this.client.request("textDocument/formatting", { textDocument: { uri }, options: options() }).then(
+					(edits) => void (mine === asked && !ended && show(applyTextEdits(text, edits ?? []), "")),
+					(e) => void (mine === asked && !ended && show("", String(e?.message ?? e))),
+				);
+			});
+			this.client.notify("textDocument/didOpen", { textDocument: { uri, languageId: "ssl", version: 1, text } });
+		})().catch((e) => void (!ended && show("", String(e?.message ?? e))));
+		return () => {
+			ended = true;
+			close();
+		};
 	}
 
 	/**

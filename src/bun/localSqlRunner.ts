@@ -855,7 +855,8 @@ function diffDatabaseSnapshots(before: Map<string, TableSnapshot>, after: Map<st
 		}
 	}
 
-	return { changed, tables };
+	const partly = [...allNames].filter((name) => [before, after].some((all) => (all.get(name)?.totalCount ?? 0) > SNAPSHOT_MAX_ROWS_PER_TABLE)).sort();
+	return { changed, tables, ...(partly.length ? { partly: { tables: partly, rows: SNAPSHOT_MAX_ROWS_PER_TABLE } } : {}) };
 }
 
 /** The most files looked at in the schema folders. */

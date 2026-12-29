@@ -2,7 +2,7 @@
 // automation, Read-Only, multi-root, paid-model, 27-theme WCAG AA contrast,
 // and adversarial assurance tests for Planning Mode & Flowcharts
 // (docs/features/planning-mode-and-flowcharts.md).
-import { afterAll, describe, expect, mock, test } from "bun:test";
+import { afterAll, describe, expect, mock, setSystemTime, test } from "bun:test";
 import { withBrowse } from "./browseStandIn";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,6 +15,8 @@ import { DEFAULT_SETTINGS, type Workspace } from "../src/shared/protocol";
 import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
 import dark from "../src/view/themes/studio-dark.json";
 import light from "../src/view/themes/studio-light.json";
+import type { Plan } from "../src/view/plan/model";
+import { allAnswered } from "./late";
 
 // --- Save original global descriptors for clean 3-OS cross-file isolation ----
 const SHIM_KEYS = ["localStorage", "window", "document", "self", "location", "WebSocket"] as const;
@@ -903,6 +905,31 @@ describe("Phase 2 Red->Green Defect Ratchets (B1-B8, Q1-Q6 & 27-theme contrast)"
 		}
 	});
 
+	test("[REQ-13] a chart that cannot be read is marked in the Problems at the place its own message leads to", async () => {
+		setupPlanWorkspace();
+		const lines = printPlan({ version: 1, title: "The snow of a day", groups: [], nodes: [{ id: "n1", kind: "start", text: "Start" }, { id: "n2", kind: "end", text: "End" }], edges: [] }).trimEnd().split("\n");
+		const step = lines.findIndex((line) => line.includes('"n2"'));
+		const marked = async (text: string) => {
+			const model = monaco.editor.createModel(text, "json", monaco.Uri.file("/ws/design/Snow.plan.json"));
+			const said = () => (snapshot(diagnostics)[model.uri.toString()] ?? []) as any[];
+			try {
+				trackPlan(model);
+				await settled(() => said().length > 0);
+				return said().map((d) => [d.code, d.message, d.line, d.column, d.endLine, d.endColumn]);
+			} finally {
+				model.dispose();
+			}
+		};
+		const odd = lines.with(step, lines[step]!.replace('"end"', '"stop"'));
+		expect(parsePlan(odd.join("\n")).at).toEqual({ line: step + 1, column: 1 });
+		expect(await marked(odd.join("\n"))).toEqual([["plan-unreadable", 'Node n2 has an unknown kind: "stop".', step + 1, 1, step + 1, odd[step]!.length + 1]]);
+		const open = lines.with(step - 1, lines[step - 1]!.replace(/,$/, ""));
+		const { line, column } = parsePlan(open.join("\n")).at!;
+		expect((await marked(open.join("\n"))).map((one) => one.slice(2, 4))).toEqual([[line, column]]);
+		// No place is named: the first line has it.
+		expect(await marked('{ "version": 2 }')).toEqual([["plan-unreadable", "This plan is version 2; SSL Studio reads version 1.", 1, 1, 1, 2]]);
+	});
+
 	test("[REQ-13] a chart drawn by hand is compared with its script and the stages with its regions, whichever ending a script has", async () => {
 		const { planPath, planObj } = setupPlanWorkspace();
 		const { scriptCalls, scratchSymbols } = session as any;
@@ -1727,14 +1754,14 @@ describe("Planning Mode — Bridge, Runtime Automation, Hygiene & Source Contrac
 				document: { name: "intake.md", text: md, selection: validMmd, cursorLine: 3 },
 				clipboard: validMmd,
 			},
-			(src) => /flowchart\s+(TD|LR)/i.test(src),
+			(src) => /flowchart\s+(TD|LR)/i.exec(src)?.[0] ?? null,
 		);
 		expect(rows.some((r) => r.value.from === "text")).toBe(true);
 		expect(rows.some((r) => r.value.from === "clipboard")).toBe(true);
 		expect(rows.some((r) => r.value.from === "file")).toBe(true);
 
 		// Clipboard refused & empty Markdown document rows
-		const refusedRows = flowchartSourceRows({ document: { name: "empty.md", text: "# No chart", selection: "", cursorLine: 1 }, clipboard: null }, () => false);
+		const refusedRows = flowchartSourceRows({ document: { name: "empty.md", text: "# No chart", selection: "", cursorLine: 1 }, clipboard: null }, () => null);
 		expect(refusedRows.some((r) => r.value.from === "nothing")).toBe(true);
 		expect(refusedRows.some((r) => r.value.from === "clipboard" && /not allowed/i.test(r.description ?? ""))).toBe(true);
 
@@ -2678,8 +2705,8 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		/** Where the zoom buttons lie over the chart; null when nothing says so. */
 		let buttons: { x: number; y: number; width: number; height: number } | null = null;
 		const buttonsAt = (place: typeof buttons) => void (buttons = place);
-		/** Shows the chart in a window of that size, presses keys in it (`click` and `dblclick` are the mouse's, on the last step; what is given a function is what the last step is made of), leaves the tab. Says where the chart stood then. */
-		const shown = async (size: { width: number; height: number }, ...keys: (string | ((part: (is: (props: any) => boolean) => any, wordsBox: () => { value: string; press: (key: string) => void }, chart: { part: (is: (props: any) => boolean) => any; press: (key: string) => void; way: (from: string, to: string) => any; point: (at: string | null) => void; step: (id: string) => any }) => void))[]) => {
+		/** Shows the chart in a window of that size, presses keys in it (`click` and `dblclick` are the mouse's, on the last step; what is given a function is what the last step is made of), leaves the tab. Says where the chart stood then. `early` are keys that are pressed before it is laid out. */
+		const shown = async ({ early = [], ...size }: { width: number; height: number; early?: string[] }, ...keys: (string | ((part: (is: (props: any) => boolean) => any, wordsBox: () => { value: string; press: (key: string) => void }, chart: { part: (is: (props: any) => boolean) => any; press: (key: string) => void; way: (from: string, to: string) => any; point: (at: string | null) => void; step: (id: string) => any }) => void))[]) => {
 			let page: any;
 			const drawn = <T,>(draw: () => T): T => {
 				g.__sslCaptureJsx = true;
@@ -2700,8 +2727,10 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 				const el = { getBoundingClientRect: () => ({ left: 0, top: 0, ...size }), focus() {}, closest: () => null, addEventListener: (type: string, told: () => void) => (heard[type] = told) };
 				canvas.ref(el);
 				if (buttons) part((props) => props["aria-label"] === "Canvas controls").ref({ getBoundingClientRect: () => ({ left: buttons!.x, top: buttons!.y, width: buttons!.width, height: buttons!.height }) });
+				const press = (key: string) => canvas.onKeyDown({ preventDefault() {}, stopPropagation() {}, target: el, currentTarget: el, key: key.replace("ctrl+", ""), ctrlKey: key.startsWith("ctrl+") });
+				for (const key of early) (press(key), flush());
 				const at = () => part((props) => Boolean(props.when) && /^translate\(.*scale/.test(props.children?.props?.transform ?? ""))?.children.props.transform as string | undefined;
-				for (let tries = 0; tries < 200 && !at(); tries++) (await new Promise((next) => setTimeout(next, 5)), flush());
+				for (let tries = 0; tries < 1000 && !at(); tries++) (await new Promise((next) => setTimeout(next, 5)), flush());
 				await new Promise((next) => setTimeout(next, 5));
 				flush();
 				const event = { preventDefault() {}, stopPropagation() {}, target: el, currentTarget: el };
@@ -2739,7 +2768,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 							});
 						else if (key === "click") heard.click?.(), step.onClick(event);
 						else step.onDblClick(event);
-					} else canvas.onKeyDown({ ...event, key: key.replace("ctrl+", ""), ctrlKey: key.startsWith("ctrl+") });
+					} else press(key);
 					flush();
 				}
 				return at()!;
@@ -2823,6 +2852,25 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		}
 	});
 
+	test("[REQ-07] arrow keys that are pressed before the chart is laid out go to the same step as after that", async () => {
+		const { shown, done } = drawnChart();
+		const window = { width: 1200, height: 800 };
+		try {
+			const went: number[] = [];
+			for (const [early, late] of [[[], []], [[], ["ArrowDown", "ArrowDown"]], [["ArrowDown", "ArrowDown"], []], [["ArrowDown"], ["ArrowDown"]]]) {
+				forgetPlaces();
+				setState((s) => void (s.cursor = { ...s.cursor, line: 1 }));
+				await shown({ ...window, early }, ...late!);
+				went.push(state.cursor.line);
+			}
+			expect(went[0]).toBe(1);
+			expect(went[1]).toBeGreaterThan(1);
+			expect(went.slice(2)).toEqual([went[1]!, went[1]!]);
+		} finally {
+			done();
+		}
+	});
+
 	test("[REQ-07] Escape closes the legend also when the button that opened it has the keyboard", async () => {
 		const { shown, done } = drawnChart();
 		type Chart = { part: (is: (props: any) => boolean) => any; press: (key: string) => void };
@@ -2877,19 +2925,19 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		const text = printPlan(parsePlan(diskFiles.get(planPath) ?? documents.get(canonical(planPath))!.model.getValue()).plan!);
 		const model = monaco.editor.createModel(text, "json", monaco.Uri.file("/ws/design/Lone.plan.json"));
 		const asked = () => readCalls.filter((p) => p === paper).length;
-		const settled = () => new Promise((next) => setTimeout(next, 330));
 		trackPlan(model);
-		await settled();
-		expect(asked()).toBe(1);
+		await settled(() => asked() === 1);
 		for (const title of ["One", "Two", "Three"]) {
 			model.setValue(text.replace(/"title": "[^"]*"/, `"title": "${title}"`));
-			await settled();
+			// The chart is looked at 200 ms after a change.
+			await new Promise((next) => setTimeout(next, 330));
+			await allAnswered();
 		}
 		expect(asked()).toBe(1);
 		diskFiles.set(paper, "# The paper\n");
 		await fileChangedOnDisk(paper);
 		model.setValue(text);
-		await settled();
+		await settled(() => asked() > 1);
 		expect(asked()).toBe(2);
 		model.dispose();
 	});
@@ -2936,12 +2984,12 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 		const type = (now: string) => (model.setValue(now), setText(now), flush());
 		const [state, dispose] = createRoot((d) => [createSpecState(() => planPath, text), d] as const);
 		try {
-			await new Promise((next) => setTimeout(next, 5));
+			await allAnswered();
 			flush();
 			expect(state()).toBe("current");
 			const reads = readCalls.filter((path) => path === planDocPath).length;
 			for (const words of ["Read", "Read the", "Read the level"]) type(written.replace("Receive sample", words));
-			await new Promise((next) => setTimeout(next, 5));
+			await allAnswered();
 			flush();
 			expect(state()).toBe("stale");
 			type(written);
@@ -3112,6 +3160,30 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 			flush();
 		};
 	};
+
+	test("[REQ-10] a test that is said to have passed has the day of this computer, not the day in UTC", () => {
+		const chart: Plan = { version: 1, title: "Snow", groups: [], nodes: [{ id: "n1", kind: "start", text: "Start" }], edges: [] };
+		const deep = { id: "t1", title: "A deep course", expect: "A line for it" };
+		const passed = (zone: string, at: string) => {
+			const own = process.env.TZ;
+			const told: unknown[] = [];
+			process.env.TZ = zone;
+			setSystemTime(new Date(at));
+			try {
+				const list = () => TestCaseList({ plan: chart, cases: [deep], paths: [], activePathIndex: null, heading: "Tests", emptyText: "", onHighlightPath() {}, onJumpToNode() {}, onAddTestCase() {}, onUpdateTestCase: (id, change) => void told.push([id, change]), onRemoveTestCase() {} });
+				const press = (all: any, words: string) => (all((node: any) => node.type === "button" && said(node) === words)[0].props.onClick(), flush());
+				drawnIn(list, (all) => all, (all) => (press(all, deep.title), press(all, "Passed")));
+				return told;
+			} finally {
+				setSystemTime();
+				if (own === undefined) delete process.env.TZ;
+				else process.env.TZ = own;
+			}
+		};
+		const run = (at: string) => [["t1", { lastRun: { at, result: "passed", planHash: planHash(chart) } }]];
+		expect(passed("America/Los_Angeles", "2026-11-25T01:30:00Z")).toEqual(run("2026-11-24"));
+		expect(passed("Pacific/Auckland", "2026-11-24T20:00:00Z")).toEqual(run("2026-11-25"));
+	});
 
 	test("[REQ-08] the menu of a step links that step to code and takes the link away, and nothing else of the chart changes", async () => {
 		const { plan, step, shown, done, wide } = snowChart();
@@ -3360,6 +3432,12 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 				drop(chart, { [DRAG_TYPE["explorer-row"]]: "/ws/docs/Pillows.md" });
 				expect(added()).toHaveLength(2);
 				expect(snapshot(state).messages.at(-1)?.text).toBe("Only a script or a data source can be a step of a chart, and Pillows.md is neither.");
+				// A data source is one by its ending, in either form, and a query in a file of its own is none.
+				drop(chart, { [DRAG_TYPE["explorer-row"]]: "/ws/src/Snow.Pillows/Deep.sql" });
+				expect(added()).toHaveLength(2);
+				expect(snapshot(state).messages.at(-1)?.text).toBe("Only a script or a data source can be a step of a chart. A data source is a .ds file, also one written in SQL, and Deep.sql is not.");
+				drop(chart, { [DRAG_TYPE["explorer-row"]]: "/ws/src/Snow.Pillows/Weights.DS.txt" });
+				expect(added().slice(2)).toEqual([["call", "Snow.Pillows.Weights", "Snow.Pillows.Weights"]]);
 			});
 		} finally {
 			setState((s) => void (s.project = null));
@@ -3533,7 +3611,7 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 
 	test("[P2-1][D5][REQ-24][CTR-06] ActivePlanBridge buildPlanDisabled & writeTestsDisabled accurately gate Palette Design & PlanTests across RO, nested-RO, built/unbuilt, and spec states", async () => {
 		const waitTick = async () => {
-			for (let i = 0; i < 6; i++) await Promise.resolve();
+			await allAnswered();
 			flush();
 		};
 
@@ -4145,7 +4223,7 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 				return d;
 			});
 			flush();
-			await new Promise((r) => setTimeout(r, 15));
+			await allAnswered();
 			const bridge = activePlanBridge();
 			expect(bridge).not.toBeNull();
 			bridge!.selectNode("n2");
@@ -4162,7 +4240,7 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 			// Same-Primary reload: identical workspaceKey(), ONLY workspaceResetEpoch()/workspaceResetTick() increments!
 			await bumpSamePrimaryEpoch();
 			flush();
-			await new Promise((r) => setTimeout(r, 20));
+			await allAnswered();
 
 			// PlanView's reactive effect MUST clear linking; PlanView & PlanAssistant MUST re-read .plan.md; NodeImplementation MUST re-fetch preview!
 			expect(bridge!.linking()).toBe(false);
@@ -4234,19 +4312,19 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 			return d;
 		});
 		flush();
-		await new Promise((r) => setTimeout(r, 10));
+		await allAnswered();
 		const afterInitial = readCount;
 		expect(afterInitial).toBeGreaterThan(0);
 		scriptsChanged.fire(sslPath, workspaceResetEpoch());
 		flush();
-		await new Promise((r) => setTimeout(r, 10));
+		await allAnswered();
 		expect(readCount).toBeGreaterThan(afterInitial);
 		// Live edit in open SSL Monaco model also refreshes NodeImplementation preview (zero Solid diagnostics)
 		const sslModel = monaco.editor.createModel(":PROCEDURE ValidateFields;\n\t/* v2;\n:ENDPROC;\n", "ssl", monaco.Uri.file(sslPath));
 		const beforeEditCount = readCount;
 		sslModel.setValue(":PROCEDURE ValidateFields;\n\t/* v3;\n:ENDPROC;\n");
 		flush();
-		await new Promise((r) => setTimeout(r, 10));
+		await allAnswered();
 		expect(readCount).toBeGreaterThan(beforeEditCount);
 		sslModel.dispose();
 		disposeImpl();
@@ -4709,7 +4787,7 @@ describe("Cycle 3 Adversarial Ratchets (C3-1..C3-12)", () => {
 			// WITHOUT attaching a phantom non-existent file chip!
 			const agentMod = await import("../src/view/agent/Agent");
 			testRev!.onFixWithAgent!(testRev!.proposed);
-			await new Promise((r) => setTimeout(r, 15));
+			await allAnswered();
 			flush();
 			const queuedDraft = agentMod.pendingAgentDraft();
 			expect(queuedDraft).not.toBeNull();

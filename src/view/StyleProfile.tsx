@@ -458,7 +458,6 @@ export function StyleProfile() {
 		selectedFolder,
 		current,
 		previewFolderRoot,
-		previewSsl,
 		previewTabSize,
 		previewInsertSpaces,
 		scopeLocked,
@@ -477,31 +476,18 @@ export function StyleProfile() {
 	const titleId = createUniqueId();
 	const presetId = createUniqueId();
 
-	// What the profile does, shown: the sample is formatted again whenever a setting changes. The wait lets the
-	// change reach the server first (App sends it when the settings change). Scopes scratch URI to the selected
-	// secondary folder when editing `For a folder` so multi-root folder overrides preview accurately (DEF-12).
+	// What the profile does, shown: the server lays the sample out, and again whenever a changed setting holds for it.
+	// The sample is said to be in the folder whose profile is edited, for its own settings hold there (DEF-12).
+	const [sample, setSample] = createSignal({ text: "", error: "" });
+	const folderOfSample = createMemo(() => (open() && state.lsp.state === "running" && state.workspace ? previewFolderRoot() || state.workspace.root : ""));
+	createEffect(folderOfSample, (folder) => {
+		if (!folder) return;
+		const options = () => untrack(() => ({ tabSize: previewTabSize(), insertSpaces: previewInsertSpaces() }));
+		return session.keepFormatted(SAMPLE, options, folder, (text, error) => setSample({ text, error }));
+	});
 	const [preview] = createAsyncQuery(
-		() => {
-			if (!open() || state.lsp.state !== "running" || !state.workspace) return false as const;
-			return [
-				state.workspace.root,
-				previewFolderRoot() ?? "",
-				JSON.stringify(previewSsl() ?? {}),
-				state.settings.theme,
-				state.settings.themeMaterial ?? "",
-				previewTabSize(),
-				previewInsertSpaces(),
-			] as const;
-		},
-		async ([, folderRoot, , , , tabSize, insertSpaces]) => {
-			await new Promise((done) => setTimeout(done, 150));
-			try {
-				const formatted = await session.formatText(SAMPLE, { tabSize, insertSpaces }, "text.ssl", folderRoot || undefined);
-				return { html: await monaco.editor.colorize(formatted, "ssl", { tabSize }), error: "" };
-			} catch (e: any) {
-				return { html: "", error: String(e?.message ?? e) };
-			}
-		},
+		() => (sample().text ? ([sample().text, state.settings.theme, state.settings.themeMaterial ?? "", previewTabSize()] as const) : false),
+		([text, , , tabSize]) => monaco.editor.colorize(text, "ssl", { tabSize }),
 	);
 
 	const commitNumber = (rawValue: string, field: Extract<Field, { kind: "number" }>): string => {
@@ -754,8 +740,8 @@ export function StyleProfile() {
 							Preview <span class="hint">a sample, formatted with this profile</span>
 						</h3>
 						<Show when={state.lsp.state === "running" && state.workspace} fallback={<p class="hint">The preview is formatted by the language server, and appears when it is running with a folder open.</p>}>
-							<Show when={!preview()?.error} fallback={<p class="hint">The sample could not be formatted: {preview()?.error}</p>}>
-								<pre ref={appMade} class="block-code" style={{ "tab-size": String(previewTabSize()) }} innerHTML={preview()?.html ?? ""} />
+							<Show when={!sample().error} fallback={<p class="hint">The sample could not be formatted: {sample().error}</p>}>
+								<pre ref={appMade} class="block-code" style={{ "tab-size": String(previewTabSize()) }} innerHTML={preview() ?? ""} />
 							</Show>
 						</Show>
 					</section>

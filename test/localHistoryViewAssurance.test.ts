@@ -799,13 +799,13 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 		return found;
 	}
 
-	/** Runs `fn` connected to a loopback mock WS backend inside try/finally (3-OS alphabetical CI safe). */
-	/** Once the file's two snapshots are in the panel: 25 ms were too few on a busy machine. */
+	/** Once the file's snapshots are in the panel: 25 ms were too few on a busy machine. */
 	const listed = async (ctrl: import("../src/view/panels/History").HistoryController) => {
 		for (let i = 0; i < 300 && !ctrl.snapshots()[0]; i++) await Bun.sleep(10), flush();
 		expect(ctrl.snapshots()[0]).toBeDefined();
 	};
 
+	/** Runs `fn` connected to a loopback mock WS backend inside try/finally (3-OS alphabetical CI safe). */
 	async function withMockBackendWs<T>(
 		handler: (method: string, args: unknown[]) => unknown | Promise<unknown>,
 		fn: (pushEvent: (event: string, payload: unknown) => void) => Promise<T>,
@@ -1114,6 +1114,7 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 						flush();
 						expect(ctrl.isWorkspaceFile()).toBe(true);
 						expect(ctrl.isReadOnlyFile()).toBe(false);
+						await listed(ctrl);
 						expect(ctrl.snapshots().length).toBe(1);
 						expect(fakeSlider.value).toBe("1");
 
@@ -1549,6 +1550,36 @@ describe("Cycle 2 Live Solid 2.0.3 History Mounts & Adversarial Ratchets [C2-D2]
 		checkWriteSites("src/view/plan/run.ts", 1);
 		checkWriteSites("src/view/commands.ts", 2);
 		checkWriteSites("src/view/projectDocs.ts", 1);
+	});
+
+	test("[REQ-14] a comparison put in the place of an earlier one is no going away, and one that does not open may have been", async () => {
+		const [second, third, other] = ["2 of 3", "3 of 3", "a review of the agent's"].map((title) => ({ title }));
+		let shown: { title: string } | null = null;
+		const tracker = timeline.createHistoryReviewTracker<{ title: string }>();
+		/** The earlier one is closed first, and what is in front is asked for meanwhile. */
+		const open = (next: { title: string } | null, opens: boolean) =>
+			tracker.open(async () => {
+				const before = shown;
+				shown = null;
+				const lost = [tracker.syncExternalReview(shown), before !== null && tracker.clearIfOwned(before)];
+				await Promise.resolve();
+				expect([...lost, tracker.syncExternalReview(shown)]).toEqual([false, false, false]);
+				shown = next;
+				return opens;
+			}, () => shown);
+		expect(await open(second!, true)).toBe(true);
+		expect(await open(third!, true)).toBe(true);
+		expect(tracker.syncExternalReview(shown)).toBe(false);
+		// Another panel's came to the front instead, and History's is gone.
+		expect(await open(other!, false)).toBe(false);
+		expect([tracker.syncExternalReview(shown), tracker.syncExternalReview(shown)]).toEqual([true, false]);
+
+		// One that failed is over as well: that the one before it was closed since is noticed.
+		expect(await open(second!, true)).toBe(true);
+		await expect(tracker.open(() => Promise.reject(new Error("cannot be read")), () => shown)).rejects.toThrow("cannot be read");
+		expect(tracker.syncExternalReview(shown)).toBe(false);
+		shown = null;
+		expect(tracker.syncExternalReview(shown)).toBe(true);
 	});
 
 	test("[REQ-12] a click on a commit of the timeline shows what it changed, one on a snapshot the way back, and a mode that was pressed goes for both", async () => {

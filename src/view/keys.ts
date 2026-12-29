@@ -44,6 +44,8 @@ export function keyNames(e: KeyPress): string[] {
  *   - Bare physical `Ctrl+<letter>` (`ctrlKey && !metaKey && !altKey && !shiftKey && /^[a-z]$/i`)
  *     emits `[]` so native macOS Cocoa/Emacs cursor keys (`Ctrl+A/E/K/P/N/B/F/D/H/O/T/W`)
  *     are never hijacked by `Cmd`-intended shortcuts.
+ *   - Ctrl and Cmd held together emit `[]` (`editorKeyOfBoth` names them): no command of the window has such a key, and read as `Ctrl` alone
+ *     Ctrl+Cmd+G ("select all occurrences" in the editor) opened "Go to line", which took what was typed next.
  *   - Other physical `Ctrl+...` chords (`Ctrl+-`, `Ctrl+Shift+-`, `Ctrl+Tab`, `Ctrl+PageUp`)
  *     emit `keyNames(e)` (`"ctrl+..."`).
  */
@@ -54,10 +56,17 @@ export function keyNamesForPlatform(e: KeyPress, mac: boolean): string[] {
 		const cmd = base.map((name) => name.replace(/^ctrl\+/, "cmd+"));
 		return [...cmd, ...base];
 	}
-	if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && /^[a-z]$/i.test(e.key)) {
-		return [];
-	}
+	if (e.ctrlKey && (e.metaKey || (!e.altKey && !e.shiftKey && /^[a-z]$/i.test(e.key)))) return [];
 	return keyNames(e);
+}
+
+/**
+ * The name of a press with both Ctrl and Cmd held on a Mac: "cmd+ctrl+g". Only the code editor has such keys, some of them
+ * from the start, and takes one that a person records.
+ */
+export function editorKeyOfBoth(e: KeyPress, mac: boolean): string | undefined {
+	if (!mac || !e.ctrlKey || !e.metaKey) return;
+	return keyNames({ key: e.key, code: e.code, ctrlKey: true, metaKey: false, altKey: e.altKey, shiftKey: e.shiftKey })[0]!.replace(/^ctrl\+/, "cmd+ctrl+");
 }
 
 /**

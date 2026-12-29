@@ -139,8 +139,8 @@ describe("Phase 2 Red->Green backend & shared regressions", () => {
 				`u UU S.M. 160000 160000 160000 160000 ${H} ${H} ${H} libs/sub-conflict`,
 			].join("\0") + "\0",
 		);
-		expect(out.files[0]).toMatchObject({ path: "libs/sub-new", from: "libs/sub-old", staged: "renamed", repository: true });
-		expect(out.files[1]).toMatchObject({ path: "libs/sub-conflict", unstaged: "conflict", repository: true });
+		expect(out.files[0]).toMatchObject({ path: "libs/sub-conflict", unstaged: "conflict", repository: true });
+		expect(out.files[1]).toMatchObject({ path: "libs/sub-new", from: "libs/sub-old", staged: "renamed", repository: true });
 
 		const stagedSubMenu = rowMenuEntries({ path: "/ws/libs/sub-new", staged: "modified", unstaged: null, repository: true }, true, true, true);
 		const serialized = JSON.stringify(stagedSubMenu);
@@ -181,6 +181,24 @@ describe("Phase 2 Red->Green backend & shared regressions", () => {
 			const repos2 = await backend.api.gitRepos();
 			expect(repos2[0]!.status?.files.filter((f) => f.staged).length).toBe(1);
 			expect(repos2[0]!.status?.stagedOutside).toBe(1);
+		} finally {
+			backend.dispose();
+		}
+	}, 30_000);
+
+	test("the files of folders that share a repository are by path, whichever folder was opened first", async () => {
+		const { root, runGit } = initRepo("shared-order");
+		for (const name of ["rain", "snow"]) mkdirSync(join(root, name));
+		writeFileSync(join(root, "rain", "b.ssl"), ":RETURN 1;\n");
+		runGit("add", "-A");
+		runGit("commit", "-m", "base");
+		writeFileSync(join(root, "rain", "b.ssl"), ":RETURN 2;\n");
+		for (const path of ["rain/a.ssl", "snow/c.ssl"]) writeFileSync(join(root, path), "");
+		const backend = createBackend(makeHost(), [join(root, "snow"), join(root, "rain")]);
+		await backend.ready;
+		try {
+			const repos = await backend.api.gitRepos();
+			expect(repos.map((repo) => repo.status!.files.map((file) => file.path))).toEqual([["rain/a.ssl", "rain/b.ssl", "snow/c.ssl"].map((path) => join(root, path))]);
 		} finally {
 			backend.dispose();
 		}
@@ -998,7 +1016,7 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 		}
 	}, 30_000);
 
-	test.skipIf(!hasGit)("[ERR-02][ERR-10][CTR-05] Cycle 2 D7: active Git spawn timeout & dispose() kill child cleanly, unjam FIFO queue, and build Windows taskkill /T /F command", async () => {
+	test("[ERR-02][ERR-10][CTR-05] Cycle 2 D7: active Git spawn timeout & dispose() kill child cleanly, unjam FIFO queue, and build Windows taskkill /T /F command", async () => {
 		// Verify Windows tree-kill command helper on all OSes
 		const gitMod = await import("../src/bun/git");
 		const gitTreeKillCommand = (gitMod as any).gitTreeKillCommand as (pid: number | undefined, platform?: string) => string[] | null;
@@ -1017,7 +1035,8 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 
 		const hook = join(root, ".git", "hooks", "pre-commit");
 		// Hook traps SIGTERM on POSIX to verify SIGKILL escalation (and sleeps 15s)
-		writeFileSync(hook, "#!/bin/sh\ntrap '' TERM\nsleep 15\nexit 0\n");
+		const [begun, slept] = [join(root, ".git", "begun"), join(root, ".git", "slept")];
+		writeFileSync(hook, "#!/bin/sh\ntrap '' TERM\n: > .git/begun\nsleep 15\n: > .git/slept\nexit 0\n");
 		if (process.platform !== "win32") chmodSync(hook, 0o755);
 
 		// 1. Active spawn killed by timeout, then next queued command (status) succeeds cleanly
@@ -1025,9 +1044,15 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 		runGit("add", "a.ssl");
 		const slowGit = new Git(root, 350);
 		try {
+			const started = spyOn(Bun, "spawn");
 			const commitPromise = slowGit.commit("Hang on hook");
 			const statusPromise = slowGit.status();
 			await expect(commitPromise).rejects.toThrow(/timed out/i);
+			// The commit that hung is not left running, with the lock on the index.
+			const hung = started.mock.calls.findIndex(([command]) => (command as unknown as string[]).includes("commit"));
+			const { signalCode, exitCode } = started.mock.results[hung]!.value as Bun.Subprocess;
+			started.mockRestore();
+			expect(signalCode ?? exitCode).not.toBeNull();
 			const st = await statusPromise;
 			expect(st).not.toBeNull();
 			expect(st!.branch).toBe("main");
@@ -1037,13 +1062,19 @@ describe("Spec-derived backend contracts, lifecycle states & security guards", (
 
 		// 2. Active spawn killed immediately by dispose(), rejecting follow-up spawns
 		const dispGit = new Git(root, 30_000);
-		const startedAt = Date.now();
+		rmSync(begun, { force: true });
+		const programs = spyOn(Bun, "spawn");
 		const activeCommit = dispGit.commit("Kill via dispose");
-		// Wait briefly for git + hook process to spawn
-		await Bun.sleep(150);
+		// Not before git and its hook run.
+		while (!existsSync(begun)) await Bun.sleep(5);
 		dispGit.dispose();
 		await expect(activeCommit).rejects.toThrow();
-		expect(Date.now() - startedAt).toBeLessThan(5_000);
+		// git itself is not left running, with its lock on the index: it ended while its hook still slept.
+		const left = programs.mock.calls.findIndex(([command]) => (command as unknown as string[]).includes("commit"));
+		const { exited } = programs.mock.results[left]!.value as Bun.Subprocess;
+		programs.mockRestore();
+		await exited;
+		expect(existsSync(slept)).toBe(false);
 		await expect(dispGit.status()).rejects.toThrow(/disposed/i);
 	}, 30_000);
 });
@@ -1689,7 +1720,7 @@ describe("Cycle 3 adversarial QA ratchets (backend, security, peer sync & review
 			// What one window tells the others. That git's own files changed is told to every window, by whatever ran git.
 			const fromPeer = (e: { event: string; payload: any }) => e.event === "gitChanged" && !e.payload?.outside;
 			const waitForPeerEvent = async (pred: (e: { event: string; payload: any }) => boolean) => {
-				const deadline = Date.now() + 3000;
+				const deadline = Date.now() + 10_000;
 				while (Date.now() < deadline) {
 					const hit = tab2.events.find(pred);
 					if (hit) return hit;

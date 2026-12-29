@@ -3,7 +3,7 @@
 // Stays live-synced with the active Markdown document across Live, Read, and Source
 // modes via the underlying Monaco ITextModel (ADR 0002).
 import { appMade } from "../editor/appMade";
-import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import { Portal } from "@solidjs/web";
 import { createAsyncQuery } from "../asyncQuery";
 import { placeAnchoredMenu, type RectBox } from "../../shared/contextMenu";
@@ -957,6 +957,53 @@ export function MarkdownInspector() {
 	});
 	const currentUnlinked = () => currentUnlinkedState().items;
 
+	/** The rows of the open list of links, by what each stands for. */
+	const linkRows = createMemo(() => ({
+		of: path(),
+		rows:
+			linksTab() === "outgoing"
+				? outgoingLinks().map((o) => `${o.kind} ${o.line} ${o.target}`)
+				: (linksTab() === "unlinked" ? currentUnlinked() : currentBacklinks()).map((m) => `${canonical(m.path)} ${m.line}`),
+	}));
+	// Whenever its text or the project changes the list is drawn anew, by "Fix" and "Link" as well, and a row that had the
+	// keyboard is gone. The keyboard goes back to it, else to the next one that is still there, and is at the list's head
+	// as long as there is none.
+	let rowsFrom: ReturnType<typeof linkRows> | null = null;
+	const noteRow = (e: Event) => {
+		const row = e.target instanceof Element && linksSectionEl?.contains(e.target) ? e.target.closest("li") : null;
+		const { of, rows } = untrack(linkRows);
+		rowsFrom = row && { of, rows: rows.slice([...linksSectionEl!.querySelectorAll("li")].indexOf(row)) };
+	};
+	onSettled(() => {
+		for (const told of ["focusin", "pointerdown"]) document.addEventListener(told, noteRow, true);
+		return () => {
+			for (const told of ["focusin", "pointerdown"]) document.removeEventListener(told, noteRow, true);
+		};
+	});
+	createEffect(linkRows, ({ of, rows }) => {
+		const from = rowsFrom?.of === of ? rowsFrom : null;
+		const head = linksSectionEl?.querySelector<HTMLElement>("[role='tab'][aria-selected='true']");
+		if (!from || !head || ![null, document.body, head].includes(document.activeElement as HTMLElement | null)) return;
+		const next = rows.findIndex((row) => from.rows.includes(row));
+		(linksSectionEl!.querySelectorAll("li")[next]?.querySelector("button") ?? head).focus();
+		if (next < 0) rowsFrom = from;
+	});
+
+	/** Somebody chose which of the links are listed. Until then those that lead nowhere come first. */
+	let partChosen = false;
+	const choosePart = (tab: MarkdownLinksTab) => {
+		partChosen = true;
+		setLinksTab(tab);
+	};
+	// Which links are broken is known only when the files have been looked for: the list that is open by then goes to them,
+	// but not when the keyboard is in one of its rows, or waits for that while they are read again.
+	createEffect(
+		() => ({ of: path(), broken: linksOpen() && brokenOutgoingCount() > 0 }),
+		({ of, broken }) => {
+			if (broken && !partChosen && rowsFrom?.of !== of) setLinksTab("outgoing");
+		},
+	);
+
 	const totalLinksCount = createMemo(
 		() => currentBacklinks().length + outgoingLinks().length + currentUnlinked().length,
 	);
@@ -1010,6 +1057,7 @@ export function MarkdownInspector() {
 					requestAnimationFrame(() => workSectionEl?.scrollIntoView({ behavior: "smooth", block: "start" }));
 				} else if (target === "links") {
 					setLinksOpen(true);
+					partChosen = false;
 					const key = linksResourceKey();
 					setLinksTab(
 						chooseDefaultLinksTab({
@@ -2787,7 +2835,7 @@ export function MarkdownInspector() {
 												class="md-usage-filter-clear"
 												title="Clear filter"
 												aria-label="Clear filter"
-												onClick={() => usageFilterBox.clear()}
+												onClick={() => setUsageFilter("")}
 											>
 												<Icon name="close" />
 											</button>
@@ -2962,7 +3010,7 @@ export function MarkdownInspector() {
 							title={`${brokenOutgoingCount()} broken outgoing ${brokenOutgoingCount() === 1 ? "link" : "links"}`}
 							onClick={() => {
 								setLinksOpen(true);
-								setLinksTab("outgoing");
+								choosePart("outgoing");
 							}}
 						>
 							<Icon name="warning" />
@@ -2978,7 +3026,7 @@ export function MarkdownInspector() {
 							role="tab"
 							class={{ active: linksTab() === "backlinks" }}
 							aria-selected={linksTab() === "backlinks" ? "true" : "false"}
-							onClick={() => setLinksTab("backlinks")}
+							onClick={() => choosePart("backlinks")}
 						>
 							<span>Backlinks ({currentBacklinks().length})</span>
 						</button>
@@ -2987,7 +3035,7 @@ export function MarkdownInspector() {
 							role="tab"
 							class={{ active: linksTab() === "outgoing" }}
 							aria-selected={linksTab() === "outgoing" ? "true" : "false"}
-							onClick={() => setLinksTab("outgoing")}
+							onClick={() => choosePart("outgoing")}
 						>
 							<span>Outgoing ({outgoingLinks().length})</span>
 							<Show when={brokenOutgoingCount() > 0}>
@@ -3002,7 +3050,7 @@ export function MarkdownInspector() {
 							role="tab"
 							class={{ active: linksTab() === "unlinked" }}
 							aria-selected={linksTab() === "unlinked" ? "true" : "false"}
-							onClick={() => setLinksTab("unlinked")}
+							onClick={() => choosePart("unlinked")}
 						>
 							<span>
 								Unlinked ({currentUnlinked().length}

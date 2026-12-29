@@ -340,7 +340,7 @@ describe("M3 — what the Word import escapes is read as an escape", () => {
 		expect(at).toBeGreaterThan(0);
 		const branch = src.slice(at, src.indexOf("// ATX Headings", at));
 		expect(branch).toContain('if (up.name === "Table") return false;');
-		expect(branch).toContain("hideOrDim(node.from, node.from + 1, selectionTouches(state, node.from, node.to));");
+		expect(branch).toContain("hideOrDim(node.from, node.from + 1, asWritten(node.from, node.to));");
 		expect(branch).toContain("if (!isSkipped(node.from, node.to))");
 	});
 });

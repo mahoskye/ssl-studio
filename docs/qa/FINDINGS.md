@@ -89,7 +89,26 @@ None open.
   a tab copied by hand is one: of a file that is unsaved in both, the text of the tab that was
   typed in last is there after a restart.
   *Seen by: app, 2026-12-27.*
+- **On a Mac, Cmd+G asks for a line.** Sublime Text and VS Code find the next match with it
+  there and ask for a line with Ctrl+G. The window's keys are written once for every
+  system, with Ctrl where a Mac holds Cmd, and Ctrl with a letter is left to the Mac's
+  own cursor keys. F3 finds the next match.
+  *Seen by: test in the app that says it is a Mac, 2026-12-28.*
+- **The names of procedures push search results down.** They come a quarter of a second
+  after the results, one row above the lines of each, and move what is below them by 36
+  pixels. Somebody who clicks in that moment folds the file above the one that was meant.
+  *Seen by: test in the app, 2026-12-28.*
 - **A stash dropped in a terminal shows late in a worktree or a folder below the
   repository's top.** Git's own files lie outside the open folder there, so the row of
   stashes is right again when the window has the focus back.
   *Seen by: the code, 2026-12-27.*
+- **A project folder that is a link cannot be read after another program turns the
+  link to another folder.** The app notices it and the language server starts anew, but
+  each file in it is refused with "outside the workspace" until the folder is taken out
+  of the project and added again. Where the link leads is asked once, when the folder is
+  opened, and the local history, the read-only checks and git go by it.
+  *Seen by: the backend, 2026-12-28.*
+- **An ordinary folder within a project that another program swaps whole is not
+  noticed.** The call graph goes on showing a script that is gone, and not the one that
+  came, until the language server is started again. A project folder is noticed
+  (ADR 0127). *Seen by: the running app, 2026-12-28.*

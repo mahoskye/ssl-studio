@@ -67,7 +67,8 @@ function inPage() {
 
 	const look = (within?: string) => {
 		const out: string[] = [];
-		const root = within ? document.querySelector(within) : document.body;
+		// A closed find bar stays on the page as a hidden dialog.
+		const root = within ? [...document.querySelectorAll(within)].find((e) => !e.closest("[aria-hidden=true]")) : document.body;
 		if (!root) return `Nothing on the page fits ${within}.`;
 		let line = "";
 		const flush = () => {
@@ -139,7 +140,7 @@ function inPage() {
 	};
 
 	/** The element a person means: by its number, or by the words on it. */
-	const find = (what: string): { x: number; y: number; says: string } | { error: string } => {
+	const find = (what: string): { x: number; y: number; says: string; dim: boolean } | { error: string } => {
 		let el: Element | undefined;
 		if (/^\d+$/.test(what)) {
 			el = refs.get(Number(what));
@@ -159,7 +160,7 @@ function inPage() {
 		const cover = over(el);
 		const says = `${roleOf(el)} "${cut(nameOf(el), 80)}"`;
 		if (cover) return { error: `${says} is covered by ${cover.tagName.toLowerCase()}.${String((cover as HTMLElement).className).split(" ")[0]} "${cut(clean((cover as HTMLElement).innerText ?? ""), 60)}".` };
-		return { ...middle(el), says };
+		return { ...middle(el), says, dim: el.matches(":disabled") };
 	};
 
 	/** Takes one from a list that drops down. Its items are drawn by the system, where no mouse of a page reaches them. */
@@ -180,7 +181,7 @@ function inPage() {
 	const front = () => {
 		const at = document.activeElement;
 		const inside = at?.closest(".monaco-editor") ? "the code editor" : at?.closest(".cm-editor") ? "the document editor" : at?.closest(".xterm") ? "the terminal" : !at || at === document.body ? "nothing" : `${roleOf(at)} "${cut(nameOf(at), 60)}"`;
-		const dialogs = [...document.querySelectorAll("[role=dialog],[role=alertdialog],[role=menu]")].filter((d) => onScreen(box(d))).map((d) => cut(clean(d.getAttribute("aria-label") || (d as HTMLElement).innerText), 120));
+		const dialogs = [...document.querySelectorAll("[role=dialog],[role=alertdialog],[role=menu]")].filter((d) => !d.closest("[aria-hidden=true]") && onScreen(box(d))).map((d) => cut(clean(d.getAttribute("aria-label") || (d as HTMLElement).innerText), 120));
 		const notices = [...document.querySelectorAll<HTMLElement>(".toast")].filter((t) => onScreen(box(t))).map((t) => `${t.classList.contains("error") ? "ERROR " : ""}${cut(clean(t.querySelector<HTMLElement>(".toast-text")?.innerText ?? t.innerText), 300)}`);
 		const editors = [...document.querySelectorAll(".monaco-editor,.cm-editor")].filter((e) => onScreen(box(e)) && box(e).height > 60).length;
 		return { keyboard: inside, dialogs, notices, editors, stood: stood.splice(0) };

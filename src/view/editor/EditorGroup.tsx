@@ -7,7 +7,8 @@ import { createMiddleCloseTracker } from "../../shared/middleClickGuard";
 import { bringFindBarBack } from "./findBar";
 import { continueLists } from "./markdownKeys";
 import { listsWhileTyping } from "./markdownLinks";
-import { emitSplitScrollSync, liveEditorAt, placeInSource, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor } from "./liveBridge";
+import { bringInto, stillAt, type Page } from "./bringInto";
+import { emitSplitScrollSync, liveEditorAt, placeInSource, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor, type Place } from "./liveBridge";
 import { keyboardToReader, MarkdownLiveEditor } from "./MarkdownLiveEditor";
 import { Icon } from "../Icon";
 import { RegionBoundary } from "../RegionBoundary";
@@ -36,7 +37,9 @@ import { folderParts } from "../../shared/docSections";
 import { linkWritten } from "../../shared/docLinks";
 import { DRAG_TYPE, dragEffect, dropEffectFor, droppedFileNote, droppedInComment, droppedNoteLanguage, effectAllowedFor, extractCommentSpans } from "../../shared/editorDocHelpers";
 import { sslCommentSpans } from "./textmate";
-import { tabLabels } from "./tabs";
+import { tabsDrawn, useFrontTabInSight } from "./CenterTabStrip";
+import { tabLabels, tabSaid } from "./tabs";
+import { pageOfSource, scrollToSource, withInSight } from "./topOfPage";
 import { Menu, type MenuItem } from "../Menu";
 import { shellKeysLabel } from "../keys";
 import { linksTo } from "../linksTo";
@@ -328,16 +331,6 @@ export function EditorGroup(props: { index: number }) {
 			};
 		},
 	);
-	createEffect(
-		() => ({ active: active(), len: groupTabs().length }),
-		({ active: activeFile }) => {
-			// Re-check overflow & keep the active tab scrolled into view whenever tabs or selection change.
-			queueMicrotask(() => {
-				if (activeFile) tabs.get(activeFile)?.scrollIntoView({ inline: "nearest", block: "nearest" });
-				updateTabOverflow();
-			});
-		},
-	);
 
 	/** The ruler at the style's line length, and the fainter ones the chosen number of columns to each side of it. */
 	const rulersFor = (s: ReturnType<typeof activeSettings>) =>
@@ -377,12 +370,16 @@ export function EditorGroup(props: { index: number }) {
 	let lastSavedSourceAnchorAt = 0;
 	let disposed = false;
 	let anchorRaf: number | undefined;
+	let onTheWay: ReturnType<typeof bringInto> | undefined;
 	const cancelAnchorRaf = () => {
+		onTheWay?.stop();
 		if (anchorRaf !== undefined) {
 			cancelAnimationFrame(anchorRaf);
 			anchorRaf = undefined;
 		}
 	};
+	/** Where a drawn view left the document, and how the source shows it. As long as nobody goes elsewhere here, it goes back to just there. */
+	let came: { place: Place; path: string; line: number; column: number; version: number; page: Page; topOf(): number } | undefined;
 	onCleanup(() => {
 		disposed = true;
 		cancelAnchorRaf();
@@ -391,7 +388,9 @@ export function EditorGroup(props: { index: number }) {
 	function saveSourceAnchor(path: string) {
 		if (disposed || !state.groups[props.index] || !editor || shown !== path) return;
 		lastSavedSourceAnchorAt = Date.now();
-		saveMarkdownSyncAnchor(props.index, path, placeInSource(editor, lastSourceTopLine));
+		const [at, version] = [editor.getPosition(), editor.getModel()?.getAlternativeVersionId()];
+		const same = came?.path === path && came.version === version && came.line === at?.lineNumber && came.column === at.column;
+		saveMarkdownSyncAnchor(props.index, path, same ? { ...came!.place, live: false } : placeInSource(editor, lastSourceTopLine));
 	}
 
 	function applySourceAnchor(path: string): boolean {
@@ -405,20 +404,18 @@ export function EditorGroup(props: { index: number }) {
 		editor.layout();
 		editor.setPosition({ lineNumber: line, column });
 		if (anchor.topLine && anchor.topLine >= 1) {
-			const top = Math.min(anchor.topLine, model.getLineCount());
-			lastSourceTopLine = top;
-			editor.revealLineNearTop(top, monaco.editor.ScrollType.Immediate);
-			// A drawn block is one line for the top of the page, however long: the cursor in it was far below. The lines are
-			// wrapped only by the next frame, and are more then.
-			if (anchor.seen) {
-				const seen = () => editor?.revealLineInCenterIfOutsideViewport(line, monaco.editor.ScrollType.Immediate);
-				seen();
-				cancelAnchorRaf();
-				anchorRaf = requestAnimationFrame(() => {
-					anchorRaf = undefined;
-					if (!disposed && shown === path && editor?.getPosition()?.lineNumber === line) seen();
-				});
-			}
+			const top = { topLine: Math.min(anchor.topLine, model.getLineCount()), into: anchor.into };
+			lastSourceTopLine = top.topLine;
+			const page = pageOfSource(editor, () => !disposed && shown === path && untrack(isMonacoVisible));
+			// Drawn, the lines are higher or lower than here, and the cursor that was in sight there may be below the page.
+			const topOf = () => {
+				const at = editor.getTopForPosition(line, column);
+				return withInSight(scrollToSource(editor, top), page.clientHeight, anchor.seen ? { top: at, bottom: at + editor.getOption(monaco.editor.EditorOption.lineHeight) } : null);
+			};
+			came = { place: anchor, path, line, column, version: model.getAlternativeVersionId(), page, topOf };
+			// The lines are wrapped only by the next frame, and are more then.
+			cancelAnchorRaf();
+			onTheWay = bringInto(page, topOf, () => {}, false);
 		} else {
 			editor.revealLineInCenterIfOutsideViewport(line, monaco.editor.ScrollType.Immediate);
 		}
@@ -596,6 +593,7 @@ export function EditorGroup(props: { index: number }) {
 		editor.onDidScrollChange((e) => {
 			if (!e.scrollTopChanged) return;
 			notePlace();
+			if (came && shown === came.path && isMonacoVisible() && !stillAt(came.page, came.topOf())) came = undefined;
 			if (e.scrollTop > 22 && !scrolled()) setScrolled(true);
 			else if (e.scrollTop < 6 && scrolled()) setScrolled(false);
 			if (shown && isMonacoVisible()) {
@@ -624,6 +622,7 @@ export function EditorGroup(props: { index: number }) {
 				});
 		});
 		editor.onDidChangeCursorPosition((e) => {
+			onTheWay?.stop();
 			notePlace();
 			// A click into the other group gives this editor the keyboard and moves its cursor in one task, and the
 			// store's `activeGroup` (set on focus, just above) still reads as the old group until the next flush. The
@@ -701,6 +700,7 @@ export function EditorGroup(props: { index: number }) {
 	function reveal(path: string): ReturnType<typeof takeReveal> {
 		const r = takeReveal(path);
 		if (!r) return undefined;
+		onTheWay?.stop();
 		const model = editor.getModel();
 		const endLine = r.endLine ?? r.line;
 		const endCol =
@@ -765,8 +765,9 @@ export function EditorGroup(props: { index: number }) {
 				// A name typed in full is written: Enter after it begins the next line.
 				acceptSuggestionOnEnter: "smart",
 				// No list of words while prose is written, as in VS Code: Enter took one in place of what was typed. Links,
-				// tags and languages come with the signs they begin with.
-				quickSuggestions: isMarkdown(path) ? false : { other: true, comments: false, strings: false },
+				// tags and languages come with the signs they begin with. Nor in the text of a table, where Tab ends a cell and
+				// Enter a row.
+				quickSuggestions: isMarkdown(path) || isTable(path) ? false : { other: true, comments: false, strings: false },
 				stickyScroll: { enabled: true },
 				wrappingStrategy: "simple",
 				padding: { top: 0, bottom: 0 },
@@ -789,7 +790,8 @@ export function EditorGroup(props: { index: number }) {
 				shown = doc ? path : null;
 				if (doc && monacoShown) bringFindBarBack(ed);
 				if (doc) {
-					const half = takePlaceInHalf(path!, index);
+					// It counts once. A drawn document has taken it by now, and a table takes it as soon as it has read its rows.
+					const half = untrack(showTable) ? undefined : takePlaceInHalf(path!, index);
 					const view = half ? undefined : codePlaces.of(path!, index);
 					if (view) ed.restoreViewState(view);
 					else if (monacoShown) {
@@ -859,19 +861,14 @@ export function EditorGroup(props: { index: number }) {
 	/** Closes tabs on middle-button release (`auxclick`/macrotask fallback) instead of mousedown so Linux primary-selection paste cannot leak into the revealed editor. */
 	const middleClose = createMiddleCloseTracker();
 	onCleanup(() => middleClose.dispose());
-	createEffect(
-		() => {
-			const path = active();
-			// Where it stands in the row matters too: a tab that is pinned moves to the front, and one that gets a lock is wider
-			// and moves those behind it along.
-			const at = path ? groupTabs().indexOf(path) : -1;
-			return { path, at, locks: groupTabs().filter((each) => isPathReadOnly(each)).length };
-		},
-		({ path, at }) => {
-			if (path && at >= 0) queueMicrotask(() => tabs.get(path)?.scrollIntoView({ block: "nearest", inline: "nearest" }));
-		},
-	);
 	const labels = createMemo(() => tabLabels(groupTabs(), state.workspace));
+	// Where it stands in the row matters too: a tab that is pinned moves to the front, and one that gets a lock is wider and
+	// moves those behind it along.
+	useFrontTabInSight(
+		() => [active(), tabsDrawn({ tabs: groupTabs(), pinned: groupPinned() }, labels())].join("\0"),
+		() => tabs.get(snapshot(state).groups[props.index]?.active ?? ""),
+		updateTabOverflow,
+	);
 	const activate = (path: string, focus = false) => {
 		if (focus) {
 			frontTab(path, props.index);
@@ -1315,7 +1312,7 @@ export function EditorGroup(props: { index: number }) {
 								}}
 								title={`${isUntitled(path) ? `${base(path)} (unsaved buffer)` : shownPath(path)}${isPathReadOnly(path) ? "\nRead-only workspace folder" : ""}${state.conflicts[path] === "gone" ? "\nNo longer on disk: saving puts it back" : state.conflicts[path] ? "\nChanged on disk since you opened it" : state.dirty[path] ? "\nUnsaved changes" : ""}${groupPreview() === path ? "\nOpened for a look: the next file clicked takes this tab. Double-click the tab, or press Enter on it, to keep it." : ""}`}
 								tabindex={active() === path ? 0 : -1}
-								aria-label={`${labels().get(path) ?? base(path)}${isPathReadOnly(path) ? ", read-only" : ""}${groupPreview() === path ? ", opened for a look" : ""}${groupPinned().includes(path) ? ", pinned" : ""}${state.conflicts[path] === "gone" ? ", no longer on disk" : state.conflicts[path] ? ", changed on disk" : state.dirty[path] ? ", unsaved changes" : ""}`}
+								aria-label={tabSaid(labels().get(path) ?? base(path), { readOnly: isPathReadOnly(path), preview: groupPreview() === path, pinned: groupPinned().includes(path), conflict: state.conflicts[path], dirty: state.dirty[path] })}
 								aria-selected={active() === path ? "true" : "false"}
 								aria-haspopup="menu"
 								onKeyDown={(e) => e.target === e.currentTarget && onTabKey(e, path)}

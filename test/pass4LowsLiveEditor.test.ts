@@ -11,6 +11,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { EditorSelection, EditorState, RangeSet, type Transaction } from "@codemirror/state";
+import { allAnswered } from "./late";
 
 // --- The same headless window and Monaco stand-ins as pass3LowsEditorsPanels.test.ts, so the view's modules load under bun ---
 const storage = new Map<string, string>();
@@ -473,9 +474,7 @@ describe("the live editor's pictures: asked for again when the file appears or c
 	/** What the editor does when it hears of that: it builds its decorations again. */
 	let refreshes = 0;
 	const told = (state: EditorState) => state.update({ effects: refreshLiveEffect.of(++refreshes) });
-	const settled = async () => {
-		for (let i = 0; i < 6; i++) await new Promise((done) => setTimeout(done, 0));
-	};
+	const settled = () => allAnswered();
 
 	/** What a drawn picture shows: "Image not found" with its address, or the picture. */
 	const shown = (wrap: StandInElement) => {

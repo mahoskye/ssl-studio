@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { createBackend, type Host } from "../src/bun/backend";
 import { dirs } from "../src/bun/paths";
 import { Unsaved, unsavedNotKept } from "../src/bun/unsaved";
+import { IN_SETTINGS } from "../src/shared/protocol";
 
 const base = mkdtempSync(join(tmpdir(), "ssl-studio-unsaved-"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
@@ -191,6 +192,23 @@ describe("the backend keeps unsaved text for the view", () => {
 		await backend.api.openFolder(other.root);
 		expect(await backend.api.unsavedKept()).toEqual([]);
 		backend.dispose();
+	});
+
+	test("what is typed in Settings is kept whatever folder is open, and with none, and is no document of a folder", async () => {
+		const { root, file } = place();
+		const typed = { path: "settings:user:skill:C:\\Users\\sam\\.config\\opencode\\skills\\gauge\\SKILL.md", text: "typed\n", saved: { text: "as it was\n", mtime: 0 } };
+		const first = createBackend(hostOf().host);
+		await first.api.unsavedKeep(IN_SETTINGS, [typed, { ...typed, path: "settings:user:json:/cfg/settings.json", text: "{" }], []);
+		first.dispose();
+		const again = createBackend(hostOf().host, root);
+		await again.ready;
+		await again.api.unsavedKeep((await again.api.workspace())!.root, [{ path: file, text: "edited\n", saved: { text: "one\n", mtime: 3 } }], []);
+		await again.api.unsavedKeep(IN_SETTINGS, [{ path: typed.path, text: "typed on\n" }], ["settings:user:json:/cfg/settings.json"]);
+		expect(await again.api.unsavedKept(IN_SETTINGS)).toEqual([{ ...typed, text: "typed on\n" }]);
+		expect((await again.api.unsavedKept()).map((each) => each.path)).toEqual([file]);
+		await again.api.unsavedKeep(IN_SETTINGS, [], [typed.path]);
+		expect(await again.api.unsavedKept(IN_SETTINGS)).toEqual([]);
+		again.dispose();
 	});
 
 	test("with no folder open there is nothing kept to ask for", async () => {

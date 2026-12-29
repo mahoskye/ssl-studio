@@ -336,6 +336,65 @@ export function insertionLineFor(root: Node | null, selected: Node | null, lineC
 	return selected.end + 1;
 }
 
+/** The line behind the last one that says something, of some nodes in a row; `none` where there is no such node. */
+const behindLast = (nodes: readonly Node[], none: number) => (nodes.findLast((n) => n.kind !== "blank" && !n.closer)?.end ?? none) + 1;
+
+const hasProcedure = (n: Node): boolean => n.kind === "procedure" || n.children.some(hasProcedure);
+const hasCode = (n: Node): boolean => !n.closer && (["text", "block", "raw"].includes(n.kind) || n.children.some(hasCode));
+
+/**
+ * Where a new procedure goes in, and its text with the empty lines that set it apart. A procedure within another is no
+ * SSL, and one between two statements of the main code cuts that in two. So it stands behind the whole of what holds the
+ * chosen line: behind that procedure's card, or behind the main code up to the next procedure. That is within the region
+ * it is in, which a chosen region is itself. A region with statements in it and no procedure is a part of the main code.
+ * With nothing chosen it is the last thing in the file, where a new region always goes.
+ */
+export function newProcedureAt(root: Node | null, chosen: Node | null, lines: readonly string[], body: string): { line: number; text: string } {
+	let line = lines.findLastIndex((l) => l.trim() !== "") + 2;
+	if (root && chosen) {
+		const path = pathTo(root, chosen.start);
+		const holds = (n: Node) => n.children.some(hasProcedure) || (n.kind === "region" && !hasCode(n));
+		const depth = path.findIndex((n) => !holds(n));
+		const inside = depth < 0 ? (path.at(-1) ?? root) : (path[depth - 1] ?? root);
+		const at = depth < 0 || path[depth]!.closer ? undefined : path[depth];
+		const groups = procedureGroups(inside.children);
+		const from = groups.findIndex((g) => at !== undefined && g.includes(at));
+		const next = groups.findIndex((g, i) => i > from && g.some(hasProcedure));
+		if (from < 0) line = behindLast(inside.children, inside.start);
+		else if (groups[from]!.at(-1)!.kind === "procedure") line = groups[from]!.at(-1)!.end + 1;
+		else line = behindLast(groups.slice(from, next < 0 ? undefined : next).flat().filter((n) => !holds(n)), at!.end);
+	}
+	const goesOn = Boolean(lines[line - 1]?.trim()) && !(root && pathTo(root, line).at(-1)?.closer);
+	return { line, text: `${lines[line - 2]?.trim() ? "\n" : ""}${body.replace(/\n*$/, "\n")}${goesOn ? "\n" : ""}` };
+}
+
+/**
+ * Text put in as whole lines above `line`, where one past the last line is the end of the file. The end stays as it was:
+ * a line end there is still the last of the file, and a file without one gets none. `start` is the text's first line.
+ */
+export function insertionAt(lines: readonly string[], line: number, text: string): { start: number; edit: RangeEdit } {
+	const count = lines.length;
+	const whole = text.replace(/\n?$/, "\n");
+	const last = lines[count - 1] ?? "";
+	// Behind the last line end there is no line, only the place where one would begin.
+	if (line > count && last) return { start: count + 1, edit: { range: { startLineNumber: count, startColumn: last.length + 1, endLineNumber: count, endColumn: last.length + 1 }, text: `\n${whole.slice(0, -1)}` } };
+	const start = Math.max(1, Math.min(line, count));
+	return { start, edit: { range: { startLineNumber: start, startColumn: 1, endLineNumber: start, endColumn: 1 }, text: whole } };
+}
+
+/** The lines that go with a card that is deleted. The last one of a file takes the blank lines above it along: they stood between it and what is left. */
+export function linesToDelete(lines: readonly string[], card: Span): Span {
+	let start = card.start;
+	if (!lines.slice(card.end).some((l) => l.trim())) while (start > 1 && !lines[start - 2]!.trim()) start--;
+	return { start, end: card.end };
+}
+
+/** A line as a question about it shows it. */
+export function shownLine(line: string, most = 60): string {
+	const words = line.trim().replace(/\s+/g, " ");
+	return words.length > most ? `${words.slice(0, most - 1).trimEnd()}…` : words;
+}
+
 /**
  * Why a name cannot be written as a region's name, or null when it can. "Wrap in a region" writes the name into
  * a comment (`/* region Name;`), and a comment in SSL runs to its first semicolon and ends there: a name with one
@@ -920,7 +979,8 @@ export type RelocatedCard = {
 export function relocateCard(lines: string[], card: Span, targetLine: number): RelocatedCard | null {
 	const count = lines.length;
 	if (card.start < 1 || card.end > count || card.start > card.end) return null;
-	const target = Math.max(1, Math.min(targetLine, count + 1));
+	// Behind the last line end there is no line: a card that goes to the end goes before it, and it stays the file's last.
+	const target = Math.max(1, Math.min(targetLine, lines[count - 1] ? count + 1 : count));
 	if (target >= card.start && target <= card.end + 1) return null;
 
 	const cardBody = lines.slice(card.start - 1, card.end);

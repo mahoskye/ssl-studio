@@ -58,25 +58,37 @@ function inlineList(inner: string): string[] {
 	return items.map(unquote).filter(Boolean);
 }
 
-/** Strips a YAML inline comment (` # ...`) outside quotes on an unquoted or quoted scalar value. */
-function stripInlineComment(raw: string): string {
+/**
+ * Where the remark behind a value begins (` # ...`), the blanks before it included; the length of `raw` where there is none.
+ * A # between quotes is part of the value, and so is one with no blank before it: `raw` begins right behind the colon or
+ * the dash.
+ */
+function remarkAt(raw: string): number {
+	const flow = /^\s*[[{]/.test(raw);
 	let quote = "";
+	// A quote mark opens a quoted value only where a value starts: the one in `it's` is a letter of its word.
+	let starts = true;
 	for (let i = 0; i < raw.length; i++) {
 		const ch = raw[i]!;
 		if (quote) {
-			if (quote === '"' && ch === "\\" && i + 1 < raw.length) {
-				i++;
-				continue;
-			}
-			if (ch === quote) quote = "";
-		} else if (ch === '"' || ch === "'") {
+			if (quote === '"' ? ch === "\\" : ch === "'" && raw[i + 1] === "'") i++;
+			else if (ch === quote) quote = "";
+		} else if (ch === "#" && /\s/.test(raw[i - 1] ?? "")) return raw.slice(0, i).trimEnd().length;
+		else if (starts && (ch === '"' || ch === "'")) {
 			quote = ch;
-		} else if (ch === "#" && (i === 0 || /\s/.test(raw[i - 1]!))) {
-			return raw.slice(0, i).trim();
-		}
+			starts = false;
+		} else if (/\S/.test(ch)) starts = flow && /[[{,:]/.test(ch);
 	}
-	return raw.trim();
+	return raw.length;
 }
+
+/** A value without the remark behind it. */
+const stripInlineComment = (raw: string) => raw.slice(0, remarkAt(raw)).trim();
+
+/** The remark behind an old value, as it goes behind the new one: the person wrote it, and the new value is no word against it. */
+const remarkOf = (raw: string) => raw.slice(remarkAt(raw));
+/** The key's own line with another value: the key and the remark stay as they are written. */
+const lineWithValue = (line: string, value: string) => `${line.slice(0, line.indexOf(":"))}: ${value}${remarkOf(line.slice(line.indexOf(":") + 1))}`;
 
 const TEMPLATE_HEADER_RE = /^\s*<!--\s*template\b[\s\S]*?-->\s*$/i;
 const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -157,12 +169,12 @@ export function frontMatter(text: string): FrontMatter {
 		const line = blockLines[idx]!;
 		if (!line.trim() || line.trim().startsWith("#")) continue;
 		// `[^\r\n]` and not a dot: a dot stops at U+2028 and U+2029, which are characters of a value here, not line ends.
-		const item = /^\s*-\s+([^\r\n]*)$/.exec(line);
+		const item = /^\s*-(\s[^\r\n]*)$/.exec(line);
 		if (item && listKey) {
 			(values[listKey] as string[]).push(unquote(stripInlineComment(item[1]!)));
 			continue;
 		}
-		const pair = /^([A-Za-z0-9_-]+)\s*:\s*([^\r\n]*)$/.exec(line);
+		const pair = /^([A-Za-z0-9_-]+)\s*:([^\r\n]*)$/.exec(line);
 		if (!pair) continue;
 		const key = pair[1]!.toLowerCase();
 		listKey = "";
@@ -481,7 +493,7 @@ function writeFrontMatterRaw(text: string, key: string, serializedVal: string): 
 	// A value that goes on under its key's line (dashes, a block scalar, a nested map, a flow list closed on a later
 	// line) is the person's layout, and a new value on the key's line would leave its other lines behind: not set here.
 	if (valueExtent(lines, at, close).end > at) return null;
-	return `${text.slice(0, lines[at]!.start)}${lines[at]!.text.slice(0, lines[at]!.text.indexOf(":"))}: ${serializedVal}${text.slice(lines[at]!.end)}`;
+	return `${text.slice(0, lines[at]!.start)}${lineWithValue(lines[at]!.text, serializedVal)}${text.slice(lines[at]!.end)}`;
 }
 
 /**
@@ -595,7 +607,7 @@ export function removeFromFrontMatterList(text: string, key: string, item: strin
 		if (!kept.length) return `${text.slice(0, lines[at]!.start)}${text.slice(lines[listEnd]!.lineEnd)}`;
 		const toRemove: { start: number; end: number }[] = [];
 		for (let j = at + 1; j <= listEnd; j++) {
-			const m = /^\s*-\s+([^\r\n]*)$/.exec(lines[j]!.text);
+			const m = /^\s*-(\s[^\r\n]*)$/.exec(lines[j]!.text);
 			if (m && unquote(stripInlineComment(m[1]!)).toLowerCase() === target) {
 				toRemove.push({ start: lines[j]!.start, end: lines[j]!.lineEnd });
 			}
@@ -610,7 +622,7 @@ export function removeFromFrontMatterList(text: string, key: string, item: strin
 	if (!kept.length) return `${text.slice(0, lines[at]!.start)}${text.slice(lines[at]!.lineEnd)}`;
 	const rawVal = lines[at]!.text.slice(lines[at]!.text.indexOf(":") + 1).trim();
 	const nextVal = rawVal.startsWith("[") || kept.length > 1 ? `[${kept.map(quoteListItem).join(", ")}]` : quoteListItem(kept[0]!);
-	return `${text.slice(0, lines[at]!.start)}${lines[at]!.text.slice(0, lines[at]!.text.indexOf(":"))}: ${nextVal}${text.slice(lines[at]!.end)}`;
+	return `${text.slice(0, lines[at]!.start)}${lineWithValue(lines[at]!.text, nextVal)}${text.slice(lines[at]!.end)}`;
 }
 
 /**
@@ -657,13 +669,13 @@ export function replaceInFrontMatterList(text: string, key: string, oldItem: str
 		// finds the item itself, and dropping its line for that would lose it.
 		const alreadyHasNew = vals.some((v) => v.toLowerCase() === next.toLowerCase() && v.toLowerCase() !== target);
 		for (let j = at + 1; j <= listEnd; j++) {
-			const m = /^(\s*-\s+)([^\r\n]*)$/.exec(lines[j]!.text);
+			const m = /^(\s*-\s*)(\s[^\r\n]*)$/.exec(lines[j]!.text);
 			if (m && unquote(stripInlineComment(m[2]!)).toLowerCase() === target) {
 				if (alreadyHasNew) {
 					const nextLineEnd = j + 1 < lines.length ? lines[j + 1]!.start : text.length;
 					edits.push({ start: lines[j]!.start, end: nextLineEnd, rep: "" });
 				} else {
-					edits.push({ start: lines[j]!.start, end: lines[j]!.end, rep: `${m[1]}${quoteListItem(next)}` });
+					edits.push({ start: lines[j]!.start, end: lines[j]!.end, rep: `${m[1]}${m[2]![0]}${quoteListItem(next)}${remarkOf(m[2]!)}` });
 				}
 			}
 		}
@@ -687,7 +699,7 @@ export function replaceInFrontMatterList(text: string, key: string, oldItem: str
 		}
 	}
 	const formatted = rawVal.startsWith("[") || deduped.length > 1 ? `[${deduped.map(quoteListItem).join(", ")}]` : quoteListItem(deduped[0]!);
-	return `${text.slice(0, lines[at]!.start)}${lines[at]!.text.slice(0, lines[at]!.text.indexOf(":"))}: ${formatted}${text.slice(lines[at]!.end)}`;
+	return `${text.slice(0, lines[at]!.start)}${lineWithValue(lines[at]!.text, formatted)}${text.slice(lines[at]!.end)}`;
 }
 
 /**

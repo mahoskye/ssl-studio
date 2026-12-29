@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -215,11 +215,16 @@ test("the agent works in the files at every question of a conversation, also aft
 test("an opencode that will not take the tools says so, and a window that is gone keeps no turn waiting", async () => {
 	const { agent } = make({ FAKE_VERSION: "2.6.7", FAKE_NO_TOOL_SERVERS: "1" });
 	try {
-		expect(await agent.call("editorTools", [])).toBe(false);
-		// Asked once: a question does not wait for it each time.
-		const started = Date.now();
-		for (let n = 0; n < 20; n++) expect(await agent.call("editorTools", [])).toBe(false);
-		expect(Date.now() - started).toBeLessThan(500);
+		const asked = spyOn(globalThis, "fetch");
+		const offers = () => asked.mock.calls.filter(([url, init]) => init?.method === "PUT" && String(url).includes("/api/experimental/mcp/")).length;
+		try {
+			expect(await agent.call("editorTools", [])).toBe(false);
+			// Asked once: a question does not wait for it each time.
+			for (let n = 0; n < 20; n++) expect(await agent.call("editorTools", [])).toBe(false);
+			expect(offers()).toBe(1);
+		} finally {
+			asked.mockRestore();
+		}
 	} finally {
 		delete process.env.FAKE_NO_TOOL_SERVERS;
 	}

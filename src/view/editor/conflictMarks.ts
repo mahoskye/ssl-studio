@@ -11,14 +11,13 @@ const TAKE = "ssl-studio.takeConflictSide";
 
 const conflictsOf = (model: monaco.editor.ITextModel): Conflict[] => (model.isDisposed() || !model.getValue().includes("<<<<<<< ") ? [] : conflictsIn(model.getLinesContent()));
 
-/** Takes a side of the conflict that begins on a line, as one edit that can be undone. */
-export function takeSide(model: monaco.editor.ITextModel, start: number, side: Side): boolean {
-	const conflict = conflictsOf(model).find((each) => each.start === start);
-	if (!conflict || conflict.unclear || isPathReadOnly(canonical(model.uri.fsPath))) return false;
+/** Takes a side of one conflict, as one edit that can be undone. */
+function takeSide(model: monaco.editor.ITextModel, conflict: Conflict | undefined, side: Side): void {
+	if (!conflict || conflict.unclear || isPathReadOnly(canonical(model.uri.fsPath))) return;
 	model.pushStackElement();
 	model.pushEditOperations([], takingEdits(model.getLinesContent(), [conflict], side, model.getEOL()), () => null);
 	model.pushStackElement();
-	return true;
+	if (!conflictsOf(model).length) void afterLastConflict(canonical(model.uri.fsPath));
 }
 
 /** Takes a side in every place of the file that is still in conflict, as one step of undo. How many it took. */
@@ -42,23 +41,44 @@ export async function afterLastConflict(path: string) {
 	notify(said, "info", { label: "Save and stage", run: () => void stageSettled(path) }, () => (isInConflict(path) && activePath() === path ? said : null));
 }
 
+const WORDS: Record<Side, string> = { current: "Accept current", incoming: "Accept incoming", both: "Accept both" };
+/**
+ * Where the conflicts of a file begin, as the editor follows them while lines above them come and go. A conflict has the same
+ * place as long as it is there: the editor draws words that it asked for earlier until it has asked again, over a conflict
+ * that comes into sight for a quarter of a second, and these are pressed as well.
+ */
+const known = new WeakMap<monaco.editor.ITextModel, readonly string[]>();
+function placesOf(model: monaco.editor.ITextModel, open: readonly Conflict[]): readonly string[] {
+	const before = known.get(model) ?? [];
+	const at = new Map(before.flatMap((place) => {
+		const range = model.getDecorationRange(place);
+		return range && !monaco.Range.isEmpty(range) ? [[range.startLineNumber, place] as const] : [];
+	}));
+	// The whole first line of each: with that line gone the words over it do nothing any more.
+	const options = { stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges };
+	const places = open.map(({ start }) => at.get(start) ?? model.deltaDecorations([], [{ range: new monaco.Range(start, 1, start, model.getLineMaxColumn(start)), options }])[0]!);
+	model.deltaDecorations(before.filter((place) => !places.includes(place)), []);
+	known.set(model, places);
+	return places;
+}
 /** Says to the editors that the words over the conflicts are to be asked for again. */
 const lensesDue = new monaco.Emitter<monaco.languages.CodeLensProvider>();
 const lenses: monaco.languages.CodeLensProvider = {
 	onDidChange: lensesDue.event,
 	provideCodeLenses(model) {
-		if (model.uri.scheme !== "file") return null;
-		const lenses = conflictsOf(model).flatMap(({ start, current, incoming, unclear }) => {
-			if (unclear) return [];
-			const range = new monaco.Range(start, 1, start, 1);
-			const lens = (side: Side, title: string, tooltip: string) => ({ range, command: { id: TAKE, title, tooltip, arguments: [model.uri.toString(), start, side] } });
+		// Where nothing can be taken nothing is offered.
+		if (model.uri.scheme !== "file" || isPathReadOnly(canonical(model.uri.fsPath))) return null;
+		const open = conflictsOf(model).filter((each) => !each.unclear);
+		const places = placesOf(model, open);
+		const lenses = open.flatMap(({ start, current, incoming }, at) => {
+			const lens = (side: Side, tooltip: string) => ({ range: new monaco.Range(start, 1, start, model.getLineMaxColumn(start)), command: { id: TAKE, title: WORDS[side], tooltip, arguments: [model.uri.toString(), places[at], side] } });
 			return [
-				lens("current", "Accept current", `Keep what is here${current && current !== "HEAD" ? ` (${current})` : ""}`),
-				lens("incoming", "Accept incoming", `Take what comes in${incoming ? ` (${incoming})` : ""}`),
-				lens("both", "Accept both", "Keep both, what is here first"),
+				lens("current", `Keep what is here${current && current !== "HEAD" ? ` (${current})` : ""}`),
+				lens("incoming", `Take what comes in${incoming ? ` (${incoming})` : ""}`),
+				lens("both", "Keep both, what is here first"),
 			];
 		});
-		return { lenses, dispose: () => {} };
+		return { lenses, dispose() {} };
 	},
 };
 
@@ -66,9 +86,11 @@ let registered = false;
 function register() {
 	if (registered) return;
 	registered = true;
-	monaco.editor.registerCommand(TAKE, (_accessor, uri?: string, start?: number, side?: Side) => {
+	monaco.editor.registerCommand(TAKE, (_accessor, uri?: string, place?: string, side?: Side) => {
 		const model = uri ? monaco.editor.getModel(monaco.Uri.parse(uri)) : null;
-		if (model && start && side && takeSide(model, start, side) && !conflictsOf(model).length) void afterLastConflict(canonical(model.uri.fsPath));
+		const at = model && place ? model.getDecorationRange(place) : null;
+		// With nothing left of its first line it is settled, and what begins there now is another one.
+		if (model && at && side && !monaco.Range.isEmpty(at)) takeSide(model, conflictsOf(model).find((each) => each.start === at.startLineNumber), side);
 	});
 	monaco.languages.registerCodeLensProvider("*", lenses);
 }
@@ -104,6 +126,18 @@ export function useConflictMarks(editor: monaco.editor.IStandaloneCodeEditor) {
 		timer = setTimeout(draw, SETTLE_MS);
 	});
 	const switched = editor.onDidChangeModel(draw);
+	// Of a file that is come back to the editor shows the words it had there last, as text without a link, until it has
+	// asked for them again. They do the same, for the conflict that begins right under them. Where none does any more,
+	// since another program has settled it, nothing is taken.
+	const pressed = editor.onMouseDown(({ event, target }) => {
+		const model = editor.getModel();
+		const top = editor.getDomNode()?.getBoundingClientRect().top;
+		if (!model || top === undefined || !event.leftButton || !target.element?.matches(".codelens-decoration > span")) return;
+		const side = (Object.keys(WORDS) as Side[]).find((each) => WORDS[each] === target.element!.textContent);
+		if (!side) return;
+		const words = target.element.parentElement!.getBoundingClientRect();
+		takeSide(model, conflictsOf(model).find(({ start }) => Math.abs(top + editor.getTopForLineNumber(start) - editor.getScrollTop() - words.bottom) < words.height / 2), side);
+	});
 	// An editor that loses the keyboard gives up asking for the words over its lines. After a merge that is at once: the
 	// file has just changed, and the keyboard goes to the list of files. So they are asked for once it is gone.
 	const left = editor.onDidBlurEditorText(() => {
@@ -115,6 +149,7 @@ export function useConflictMarks(editor: monaco.editor.IStandaloneCodeEditor) {
 		clearTimeout(timer);
 		typed.dispose();
 		switched.dispose();
+		pressed.dispose();
 		left.dispose();
 		marks.clear();
 	});

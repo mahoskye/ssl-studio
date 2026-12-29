@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { marked } from "marked";
 import {
+	documentMarkdown,
+	drawnMarkdown,
 	expandTransclusionsMarkdown,
 	extractFootnoteDefinition,
 	finishMarkdown,
@@ -703,9 +705,52 @@ describe("Round 4B — Callout DOM & SSR rendering fidelity", () => {
 // ---------------------------------------------------------------------------
 
 describe("Round 4B — Math, highlight, tag, form-element exclusions & KaTeX retry", () => {
+	test("a formula goes through Markdown as it is written, and everything else as Markdown reads it", () => {
+		const html = (md: string, breaks = false) => documentMarkdown.parse(md, { async: false, gfm: true, breaks }) as string;
+		const matrix = "\\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}";
+		const shown = matrix.replaceAll("&", "&amp;");
+		expect(html(`Of $$${matrix}$$ and $v \\, d*h*w$, *so* 5\\$ it is.`)).toBe(`<p>Of $$${shown}$$ and $v \\, d*h*w$, <em>so</em> 5$ it is.</p>\n`);
+		// Of several lines, right under a paragraph, with an empty line, what begins like a list and what begins like a heading.
+		expect(html(`It is\n$$\n${matrix}\n\n- x*y*z\n# <b\n$$\nat *noon*.`)).toBe(`<p>It is</p>\n<div>$$\n${shown}\n\n- x*y*z\n# &lt;b\n$$</div>\n<p>at <em>noon</em>.</p>\n`);
+		expect(html("> $$\n> a \\\\ b\n> $$", true)).toBe("<blockquote>\n<div>$$\na \\\\ b\n$$</div>\n</blockquote>\n");
+		// Dollars that are no formula: money, a digit before the sign, code, and a pair with code, a link or a tag between them.
+		for (const md of ["From $5 to *$10*, or $7", "5$a*b*c$", "`$a\\,b$` and\n\n```\n$$\na\\\\b\n$$\n```", "For $5 see `a$` and [a](b.md)$", "$5 of [*a*](b.md) in US$", "$5<sup>1</sup> of *a* in US$", "$$\n*never* closed", "$$\n\n$$ *a*"]) {
+			expect([md, html(md)]).toEqual([md, marked.parse(md, { async: false, gfm: true }) as string]);
+		}
+	});
+
 	test("two highlights of one letter in a line are two, and what is between them is none", () => {
 		const root = assertNoLiveXss(withDom(() => finishMarkdown("<p>Doses ==1== and ==2== of ==three==.</p>")));
 		expect(root.querySelectorAll("mark").map((m) => m.textContent)).toEqual(["1", "2", "three"]);
+	});
+
+	test("a highlight goes round a whole link, bold words and code, and does not begin in one of them and end behind it", () => {
+		const drawn = (html: string) => withDom(() => finishMarkdown(html));
+		const mark = (words: string) => `<mark class="md-highlight">${words}</mark>`;
+		expect(
+			[
+				'<p>Now ==see <a href="b.md">a</a>== and ==<strong>b</strong>==, ==so <code>c == d</code> it is==, and on.</p>',
+				'<p>=<a href="b.md">a ==b</a> c== or <em>==d</em>== or ==e<br>f==.</p>',
+				'<ul><li>==<a href="b.md">one ==two== three</a>==\n<ul><li>four==</li></ul></li></ul>',
+			].map(drawn),
+		).toEqual([
+			`<p>Now ${mark('see <a href="b.md">a</a>')} and ${mark("<strong>b</strong>")}, ${mark("so <code>c == d</code> it is")}, and on.</p>`,
+			'<p>=<a href="b.md">a ==b</a> c== or <em>==d</em>== or ==e<br>f==.</p>',
+			`<ul><li>${mark(`<a href="b.md">one ${mark("two")} three</a>`)}\n<ul><li>four==</li></ul></li></ul>`,
+		]);
+	});
+
+	test("an address in a highlight ends before the sign that ends the highlight, and any other keeps its equals signs", () => {
+		const drawn = (md: string) => withDom(() => finishMarkdown(documentMarkdown.parse(md, { async: false, gfm: true }) as string)).trim();
+		const link = (to: string) => `<a href="https://example.org/${to}">https://example.org/${to}</a>`;
+		const mark = (words: string) => `<mark class="md-highlight">${words}</mark>`;
+		expect(["==https://example.org/a==", "So ==see https://example.org/a==, **==https://example.org/b==** and `==` https://example.org/c==.", "==a== https://example.org/?q=1== and ==b=="].map(drawn)).toEqual([
+			`<p>${mark(link("a"))}</p>`,
+			`<p>So ${mark(`see ${link("a")}`)}, <strong>${mark(link("b"))}</strong> and <code>==</code> ${link("c==")}.</p>`,
+			`<p>${mark("a")} ${link("?q=1==")} and ${mark("b")}</p>`,
+		]);
+		// The same in a comparison.
+		expect(drawnMarkdown.parse("==https://example.org/a==, https://example.org/?q==1==", { async: false })).toBe(`<p>==${link("a")}==, ${link("?q==1==")}</p>\n`);
 	});
 
 	test("math nodes ($a == b == c$ and $x #foo$) are never rewritten by renderHighlights or renderTags", () => {

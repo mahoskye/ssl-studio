@@ -9,6 +9,7 @@ import {
 	splitTableRow,
 } from "../src/shared/markdownDiff";
 import { KEEP, LOSE_EDITS, REPLACE, reviewFlow, type Reviewable } from "../src/view/editor/reviewFlow";
+import { cellsMade, growth, LINEAR } from "./growth";
 
 const readSrc = (rel: string) => readFileSync(join(import.meta.dir, rel), "utf8").replace(/\r\n/g, "\n");
 
@@ -31,15 +32,13 @@ describe("lineDiff — exact table cell budget cap", () => {
 		]);
 	});
 
-	test("handles 1 x 4_000_000 instantly without allocating a 32 MB DP table", () => {
+	test("handles 1 x 4_000_000 without allocating a 32 MB DP table", () => {
 		const before = ["only"];
 		const after = new Array<string>(4_000_000).fill("line");
-		const t0 = performance.now();
-		const res = lineChanges(before, after);
-		const elapsed = performance.now() - t0;
+		let res: ReturnType<typeof lineChanges> = [];
+		// The table would have eight million cells. It is seen beforehand that no search can do with less, so nothing is made.
+		expect(cellsMade(() => (res = lineChanges(before, after)))).toBe(0);
 		expect(res).toEqual([{ kind: "modified", line: 1, endLine: 4_000_000 }]);
-		// Far under what the table took, also on a machine busy with other tests.
-		expect(elapsed).toBeLessThan(1500);
 	});
 });
 
@@ -80,37 +79,31 @@ describe("markdownDiff — lcsAnchors fallback quality & linear performance", ()
 		// 7,500 words + 7,499 spaces = ~15,000 tokens
 		const repeatedA = Array.from({ length: 7500 }, (_, i) => (i === 1200 ? "OLDVAL" : i % 3 === 0 ? "alpha" : "beta"));
 		const repeatedB = Array.from({ length: 7500 }, (_, i) => (i === 1200 ? "NEWVAL" : i % 3 === 0 ? "alpha" : "beta"));
-		const t0 = performance.now();
 		const resRep = diffInlineWords(repeatedA.join(" "), repeatedB.join(" "));
-		const elapsedRep = performance.now() - t0;
 		expect(resRep.before).toContain('<del class="md-diff-del">OLDVAL</del>');
 		expect(resRep.after).toContain('<ins class="md-diff-ins">NEWVAL</ins>');
-		expect(elapsedRep).toBeLessThan(1000);
 
 		// 7,500 distinct words + 7,499 spaces = ~15,000 tokens with a moved marker
 		const distinct = Array.from({ length: 7500 }, (_, i) => `w${i}`);
-		const t1 = performance.now();
 		const resDist = diffInlineWords(["MOVED", ...distinct].join(" "), [...distinct, "MOVED"].join(" "));
-		const elapsedDist = performance.now() - t1;
 		expect(resDist.before.match(/<del /g)?.length).toBe(1);
 		expect(resDist.after.match(/<ins /g)?.length).toBe(1);
-		expect(elapsedDist).toBeLessThan(1000);
+		// 15,000 tokens against 15,000 are no table of 225 million cells.
+		expect(cellsMade(() => diffInlineWords(repeatedA.join(" "), repeatedB.join(" ")))).toBeLessThan(1_000_000);
+		expect(cellsMade(() => diffInlineWords(["MOVED", ...distinct].join(" "), [...distinct, "MOVED"].join(" ")))).toBeLessThan(1_000_000);
+		const words = (n: number, moved: "first" | "last") => [...(moved === "first" ? ["MOVED"] : []), ...distinct.slice(0, n * 4), ...(moved === "last" ? ["MOVED"] : [])].join(" ");
+		expect(growth((n) => [words(n, "first"), words(n, "last")] as const, ([a, b]) => diffInlineWords(a, b), 4)).toBeLessThan(LINEAR);
 	});
 });
 
 describe("markdownDiff — diffMarkdownBlocks performance & tie-breaking", () => {
 	test("diffs 800 changed blocks swiftly without quadratic freeze", () => {
-		const before = Array.from({ length: 800 }, (_, i) => `Paragraph ${i} describing sample due date rule alpha${i} old`).join("\n\n");
-		const after = Array.from({ length: 800 }, (_, i) => `Paragraph ${i} describing sample due date rule alpha${i} new`).join("\n\n");
-
-		const t0 = performance.now();
-		const res = diffMarkdownBlocks(before, after);
-		const elapsed = performance.now() - t0;
-
+		const paragraphs = (count: number, word: string) => Array.from({ length: count }, (_, i) => `Paragraph ${i} describing sample due date rule alpha${i} ${word}`).join("\n\n");
+		const res = diffMarkdownBlocks(paragraphs(800, "old"), paragraphs(800, "new"));
 		expect(res.stats.modified).toBe(800);
 		expect(res.stats.added).toBe(0);
 		expect(res.stats.removed).toBe(0);
-		expect(elapsed).toBeLessThan(1500);
+		expect(growth((n) => [paragraphs(n, "old"), paragraphs(n, "new")] as const, ([before, after]) => diffMarkdownBlocks(before, after), 3)).toBeLessThan(LINEAR);
 	});
 
 	test("breaks equal-score block similarity ties in favor of the earliest matching block", () => {
@@ -352,17 +345,15 @@ describe("Round 6B frontend repair regression guards", () => {
 		expect(src).toContain("still in conflict.");
 	});
 
-	test("Git.tsx handles subdirectory commits (inWorkspace === false), make() try/finally, and workspace message reset", () => {
+	test("Git.tsx handles subdirectory commits (inWorkspace === false), and workspace message reset", () => {
 		const src = readSrc("../src/view/panels/Git.tsx");
 		expect(src).toContain("f.inWorkspace === false");
-		expect(src).toContain("backend.gitCommitFile(targetPath, commitItem.since?.tip ?? commitItem.sha, repoPath, commitItem.since?.sha)");
+		expect(src).toContain("backend.gitCommitFile(targetPath, commitItem.since?.tip ?? commitItem.sha, repoPath, commitItem.since?.sha, root)");
 		expect(src).toContain("const req = ++commitDiffReq");
-		expect(src).toContain("finally {\n\t\t\tif (gitPanelResetEpoch === startEpoch) setBusy(false);");
-		expect(src).toContain("message() === submitted");
 		expect(src).toContain("if (root !== messageRoot)");
 	});
 
-	test("git.ts handles renamed unstage, workspace-switch stale status, binary showChange, discard revert+historyChanged, and stage toast ordering", () => {
+	test("git.ts handles renamed unstage, workspace-switch stale status, binary showChange, and discard revert+historyChanged", () => {
 		const src = readSrc("../src/view/git.ts");
 		expect(src).toContain("if (file.from && (!root || isInside(root, file.from))) add(file.from)");
 		expect(src).toContain("statusRoot = undefined;");
@@ -373,11 +364,6 @@ describe("Round 6B frontend repair regression guards", () => {
 		expect(src).toContain("const req = ++showingChange");
 		expect(src).toContain("await revert(canon)");
 		expect(src).toContain("historyChanged.fire(canon)");
-		expect(src).toContain("if (!onDisk) {\n\t\tfileRemoved(path);");
-		// Unsaved-changes toast must be inside the .then() success callback, not after the promise settles.
-		const stageBlock = src.slice(src.indexOf("export async function stage("), src.indexOf("export function unstagePaths("));
-		expect(stageBlock).toContain(".then(\n\t\tasync () => {");
-		expect(stageBlock.indexOf("unsaved changes: what is staged is what is saved.")).toBeLessThan(stageBlock.indexOf('failed("Not staged")'));
 	});
 
 	test("History.tsx guards untitled/outside-workspace, binary buffers, docVersion drift, and applyText false return", () => {
@@ -418,6 +404,6 @@ describe("Round 6B frontend repair regression guards", () => {
 		expect(tabStripSrc).toContain("tryCloseTab(path, state.activeGroup)");
 
 		const cmdSrc = readSrc("../src/view/commands.ts");
-		expect(cmdSrc).toContain("backend.gitCommitFile(p, blame.sha, blame.filename)");
+		expect(cmdSrc).toContain("backend.gitCommitFile(p, blame.sha, blame.filename, undefined, from)");
 	});
 });

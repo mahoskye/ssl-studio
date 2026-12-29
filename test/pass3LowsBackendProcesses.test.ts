@@ -16,7 +16,9 @@ import { Git, unquoteGitPath } from "../src/bun/git";
 import { LspProcess } from "../src/bun/lsp";
 import { explorerSelectArgument, revealFileCommand } from "../src/bun/system";
 import { agentEventSession, createLspRoutes, createOutbox, startWebHost } from "../src/bun/web";
+import type { AgentReply } from "../src/shared/protocol";
 import { createAsyncQuery } from "../src/view/asyncQuery";
+import { growth, LINEAR, longestWait } from "./growth";
 
 const base = mkdtempSync(join(tmpdir(), "ssl-studio-p3l-proc-"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
@@ -551,7 +553,6 @@ describe("the LSP frame reader after a bad header", () => {
 
 	test("megabytes that are no frame are neither kept nor looped over, and the frame after them is read", () => {
 		const noise = "x".repeat(1024 * 1024);
-		const started = Date.now();
 		// With no end of headers in it, with one after more than headers may be, and with many.
 		expect(ids(read([noise, noise, noise, message(1)]))).toEqual([1]);
 		expect(ids(read([noise + "\r\n\r\n" + message(1) + message(2)]))).toEqual([1, 2]);
@@ -560,7 +561,15 @@ describe("the LSP frame reader after a bad header", () => {
 		// Headers longer than headers may be, ending in a frame's own: the frame is read.
 		expect(ids(read(["X-Junk: " + "a".repeat(MAX_HEADER_BYTES + 100) + "\r\n\r\n" + message(1)]))).toEqual([1]);
 		expect(ids(read(["a".repeat(MAX_HEADER_BYTES + 100) + message(1) + message(2)]))).toEqual([1, 2]);
-		expect(Date.now() - started).toBeLessThan(5000);
+		for (const [name, chunks] of [
+			["noise", (n: number) => ["x".repeat(n * 400), message(1)]],
+			["noise in many pieces", (n: number) => Array.from({ length: n }, () => "x".repeat(4096))],
+			["ends of headers", (n: number) => ["junk\r\n\r\n".repeat(n * 20)]],
+			["bad lengths", (n: number) => ["Content-Length: x\r\n\r\n".repeat(n * 10)]],
+		] as [string, (n: number) => string[]][]) {
+			const bytes = (n: number) => chunks(n).map((chunk) => enc.encode(chunk));
+			expect(growth(bytes, (given) => read(given), 6), name).toBeLessThan(LINEAR);
+		}
 	});
 });
 
@@ -795,12 +804,19 @@ describe("an agent turn while the event stream is down", () => {
 		try {
 			agent.configure({ serverUrl: fake.url, reconnectDelayMs: 400 });
 			await agent.call("start", []);
-			fake.drop();
-			// The adapter has seen the stream end, and comes back for it in 400 ms. The turn is asked for now.
-			await Bun.sleep(100);
-			const from = Date.now();
-			const reply = await agent.ask({ text: "during the gap", timeoutMs });
-			return { reply, took: Date.now() - from, subscriptions: fake.subscriptions() };
+			let reply!: AgentReply;
+			let took = 0;
+			const waited = await longestWait(async () => {
+				fake.drop();
+				// The adapter has seen the stream end, and comes back for it in 400 ms. The turn is asked for now.
+				await Bun.sleep(100);
+				const from = Date.now();
+				reply = await agent.ask({ text: "during the gap", timeoutMs });
+				took = Date.now() - from;
+			});
+			// Nothing was waited for but the stream that comes back and the turn itself.
+			expect(waited).toBeLessThanOrEqual(Math.max(400, turn.ms));
+			return { reply, took, subscriptions: fake.subscriptions() };
 		} finally {
 			agent.dispose();
 			fake.stop();
@@ -808,29 +824,28 @@ describe("an agent turn while the event stream is down", () => {
 	};
 
 	test("a turn that ended in the gap is seen as ended when the stream is back, not when its time runs out", async () => {
-		const { reply, took, subscriptions } = await asked({ ms: 40 }, 3500);
-		// Before: "timeout" after the whole 3.5 s (fifteen minutes in the app), with the answer long since there.
+		// The turn's own time is longer than this test has. Before, it was waited for (fifteen minutes in the app), with
+		// the answer long since there.
+		const { reply, subscriptions } = await asked({ ms: 40 }, 600_000);
 		expect(reply.outcome).toBe("succeeded");
 		expect(reply.text).toBe("answer to: during the gap");
 		expect(reply.tokens).toEqual({ input: 3, output: 2, cached: 0 });
-		expect(took).toBeLessThan(2500);
 		expect(subscriptions).toBe(2);
-	}, 15_000);
+	}, 30_000);
 
 	test("a turn that failed in the gap says how it failed", async () => {
-		const { reply, took } = await asked({ ms: 40, outcome: "failed" }, 3500);
+		const { reply } = await asked({ ms: 40, outcome: "failed" }, 600_000);
 		expect(reply.outcome).toBe("failed");
 		expect(reply.error).toMatch(/The provider did not answer/);
-		expect(took).toBeLessThan(2500);
-	}, 15_000);
+	}, 30_000);
 
 	test("a turn still running when the stream is back ends by its event, as ever", async () => {
-		const { reply, took } = await asked({ ms: 900 }, 3500);
+		const { reply, took } = await asked({ ms: 900 }, 600_000);
 		expect(reply.outcome).toBe("succeeded");
 		expect(reply.text).toBe("answer to: during the gap");
 		// Not before the turn was over: asking the server did not end it early.
 		expect(took).toBeGreaterThanOrEqual(850);
-	}, 15_000);
+	}, 30_000);
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1225,14 +1240,145 @@ describe("the History panel's rows", () => {
 		}
 	});
 
-	test("each row acts on the file it was loaded for (read from the panel's text: its handlers cannot be run without a page)", () => {
-		const src = readFileSync(join(import.meta.dir, "../src/view/panels/History.tsx"), "utf8").replace(/\r\n/g, "\n");
-		// Every handler that takes a row gets its file from the row, never from whatever file is open at the click.
-		for (const handler of ["showSnapshot", "showCommitVsCurrent", "showCommitDiff", "openSnapshotMenu", "openCommitMenu"]) {
-			const body = src.slice(src.indexOf(`const ${handler} = async (`));
-			expect(body.slice(0, body.indexOf("\n\t};"))).toMatch(/^const \w+ = async \((snap|commit): Loaded<\w+>[^)]*\) => \{\n\t\tconst path = fileOf\((snap|commit)\);/);
+	test("each row acts on the file it was loaded for, and on none while another one is open", async () => {
+		const view = await import("./viewWithFakeServer");
+		const { draw, elementsOf, wordsOf } = await import("./drawnTree");
+		const { History } = await import("../src/view/panels/History");
+		const { refreshGit } = await import("../src/view/git");
+		const { closeReview, currentReviewSync } = await import("../src/view/editor/Review");
+		const { RowMenu, rowMenuOpen } = await import("../src/view/panels/RowMenu");
+		type Panel = import("../src/view/panels/History").HistoryController;
+		// Two scripts of one name, as many a project has them: only the whole path says which is which.
+		const [wells, rain] = ["/ws/Wells/Depth.ssl", "/ws/Rain/Depth.ssl"];
+		const at = { x: 1, y: 1 };
+		const g = globalThis as any;
+		const hadElements = "HTMLElement" in g;
+		if (!hadElements) g.HTMLElement = class {};
+		const asked: unknown[][] = [];
+		const notices = () => view.state.notices.map((notice) => notice.text);
+		await view.connectTestRpc();
+		let dispose = () => {};
+		const sha = (n: number) => `${n}`.repeat(40);
+		try {
+			view.resetAll();
+			// Both files have versions of the same numbers, as two that are saved together have.
+			view.first.answers = (method, args) => {
+				const [path] = args;
+				if (method === "gitStatus") return { root: "/ws", branch: "main", files: [] };
+				if (method === "history") return [3, 2, 1].map((n) => ({ id: `${n}000-0`, time: n * 1000, size: 10 * n, source: "save" }));
+				if (method === "gitLog") return [3, 2, 1].map((n) => ({ sha: sha(n), shortSha: `${n}`.repeat(7), time: n * 1000 - 500, author: "Sam", subject: `Reading ${n}`, path: "" }));
+				if (method === "historyStats") return null;
+				const about = { snapshot: `${path} then`, gitShow: `${path} at a commit`, gitCommitFile: { before: `${path} before`, after: `${path} after` }, historyLabel: true, historyDelete: true, historyKeep: true }[method];
+				if (about !== undefined) asked.push([method, ...args.filter((each) => each !== "")]);
+				return about;
+			};
+			view.dialogs.ask = () => "Before the rain";
+			view.dialogs.choose = (_, options) => options![0]!;
+			for (const path of [wells, rain]) view.files.disk.set(path, { text: `${path} now`, mtime: 1 });
+			await refreshGit();
+			let panel!: Panel;
+			createRoot((d) => ((dispose = d), History({ onControllerForTest: (made) => (panel = made) })));
+			const open = async (path: string) => {
+				closeReview();
+				await view.openFile(path, { keep: true });
+				await view.until(() => (flush(), panel.snapshots()[0]?.forPath === path && panel.gitCommits()[0]?.forPath === path));
+			};
+			await open(wells);
+			// Rows in the middle of the list: neither the newest nor the oldest is meant.
+			const [[, version, oldest], [, commit]] = [panel.snapshots(), panel.gitCommits()];
+			const [then, atCommit] = [["snapshot", wells, "2000-0"], ["gitShow", wells, sha(2), "/ws"]];
+			/** All that is done with a row, and all that it asks the backend. */
+			const acts: [name: string, act: () => Promise<void>, asks: unknown[][]][] = [
+				["compare a version", () => panel.showSnapshot(version!), [then]],
+				["compare a commit", () => panel.showCommitVsCurrent(commit!), [atCommit]],
+				["what a commit changed", () => panel.showCommitDiff(commit!), [["gitCommitFile", wells, sha(2), null, "/ws"]]],
+				["two versions", () => panel.compareTwoRevs(panel.snapToRev(version!), panel.commitToRev(commit!)), [atCommit, then]],
+				["name a version", () => panel.editSnapshotLabel(version!), [["historyLabel", wells, "2000-0", "Before the rain", true]]],
+				["pin a version", () => panel.togglePinSnapshot(version!), [["historyLabel", wells, "2000-0", null, true]]],
+				["delete a version", () => panel.deleteSnapshot(version!), [["historyDelete", wells, "2000-0"]]],
+			];
+			/** What each entry of the two menus asks. The one that chooses the row to compare with asks nothing. */
+			const inMenus: [name: string, show: () => Promise<void>, entries: [words: RegExp, asks: unknown[][]][]][] = [
+				["a version's menu", () => panel.openSnapshotMenu(version!, at), [
+					[/^Compare with current$/, acts[0]![2]],
+					[/^Compare with previous revision$/, acts[3]![2]],
+					[/^Compare with File Saved /, [["snapshot", wells, "1000-0"], then]],
+					[/^Add label…$/, acts[4]![2]],
+					[/^Pin checkpoint$/, acts[5]![2]],
+					[/^Compare with… \(select as base\)$/, []],
+					[/^Delete snapshot…$/, acts[6]![2]],
+				]],
+				["a commit's menu", () => panel.openCommitMenu(commit!, at), [
+					[/^View commit diff \(2222222~1\.\.2222222\)$/, acts[2]![2]],
+					[/^Compare with current$/, acts[1]![2]],
+					[/^Compare with File Saved /, [["snapshot", wells, "1000-0"], atCommit]],
+					[/^Compare with… \(select as base\)$/, []],
+				]],
+			];
+			const does = async (act: () => Promise<void>, asks: unknown[][] = []) => {
+				closeReview();
+				panel.refreshAll();
+				await open(view.state.groups[0]!.active!);
+				asked.length = 0;
+				view.setState((s) => void (s.notices = []));
+				flush();
+				await act();
+				const reviews = asks.length > 0 && !String(asks[0]![0]).startsWith("history");
+				await view.until(() => (flush(), asked.length >= asks.length && (!reviews || Boolean(currentReviewSync()))));
+				await view.answered();
+				flush();
+				return { asked: [...asked], reviewed: currentReviewSync()?.path ?? null, notices: notices() };
+			};
+			const byMethod = (asks: unknown[][]) => asks.map((each) => JSON.stringify(each)).sort();
+
+			// With its file in front each does its work, on that file and on that row.
+			for (const [name, act, asks] of acts) {
+				const done = await does(act, asks);
+				expect([name, byMethod(done.asked), done.reviewed]).toEqual([name, byMethod(asks), String(asks[0]![0]).startsWith("history") ? null : wells]);
+			}
+			// So does each entry of a row's menu, and it does what it says.
+			for (const [name, show, entries] of inMenus) {
+				for (const [i, [, asks]] of entries.entries()) {
+					let says = "";
+					const done = await does(async () => {
+						panel.setBaseRev(panel.snapToRev(oldest!));
+						flush();
+						const shown = show();
+						flush();
+						const [drawn, end] = draw(() => elementsOf(RowMenu()).filter((each) => each.props.role === "menuitem"));
+						expect([name, drawn.map((each, at) => entries[at]?.[0].test(wordsOf(each).trim()))]).toEqual([name, entries.map(() => true)]);
+						says = wordsOf(drawn[i]);
+						drawn[i]!.props.onClick();
+						end();
+						await shown;
+						expect(rowMenuOpen()).toBe(false);
+					}, asks);
+					expect([name, says, byMethod(done.asked)]).toEqual([name, says, byMethod(asks)]);
+					if (!asks.length) expect(panel.baseRev()?.key).toBe(name === "a version's menu" ? "snap:2000-0" : `git:${sha(2)}`);
+				}
+			}
+
+			// With another in front none does a thing to either, and says why.
+			panel.setBaseRev(null);
+			await open(rain);
+			// The one that is open has the same name: the notice says which of the two it means.
+			const why = ["That entry is from the history of Wells/Depth.ssl, which is not the file that is open now."];
+			for (const [name, act] of [...acts, ...inMenus]) expect([name, await does(act), rowMenuOpen()]).toEqual([name, { asked: [], reviewed: null, notices: why }, false]);
+			// A version of each file is no pair.
+			const mixed = await does(() => panel.compareTwoRevs(panel.snapToRev(panel.snapshots()[0]!), panel.snapToRev(version!)));
+			expect(mixed).toEqual({ asked: [], reviewed: null, notices: ["Choose a revision of the same file to compare with."] });
+			// The file in front has rows of its own, and they are about it.
+			expect((await does(() => panel.showSnapshot(panel.snapshots()[0]!))).asked).toEqual([["snapshot", rain, "3000-0"]]);
+			// Over a file of another name the name alone says it.
+			view.files.disk.set("/ws/Rain/Snow.ssl", { text: "", mtime: 1 });
+			await open("/ws/Rain/Snow.ssl");
+			expect((await does(acts[0]![1])).notices).toEqual(["That entry is from the history of Depth.ssl, which is not the file that is open now."]);
+		} finally {
+			closeReview();
+			dispose();
+			view.resetAll();
+			await view.disconnectTestRpc();
+			if (!hadElements) delete g.HTMLElement;
 		}
-		expect(src).toMatch(/const compareTwoRevs = async \(a: HistoryRev, b: HistoryRev\) => \{\n\t\tconst path = fileOf\(a\);\n\t\tif \(!path\) return;\n\t\tif \(b\.forPath !== path\) return notify\(/);
-		expect(src).not.toMatch(/const path = activePath\(\);/);
 	});
 });

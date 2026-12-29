@@ -12,6 +12,8 @@ import { allOklchThemes } from "../src/shared/oklchTheme";
 import { DEFAULT_SETTINGS, type AgentReply, type Workspace } from "../src/shared/protocol";
 import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
+import { draw, elementsOf } from "./drawnTree";
+import { allDelivered } from "./late";
 
 // --- Capture full globalThis descriptors so afterAll restores 3-OS CI cleanliness (C2-10) ---
 const SAVED_GLOBAL_KEYS = ["window", "document", "self", "localStorage", "WebSocket", "location"] as const;
@@ -922,7 +924,7 @@ describe("Markdown Sanitization & Multi-Root Reply Links (B1, REQ-10, REQ-19, CT
 
 		// 1. Multi-root `<folderName>/<subpath>:line` resolves into secondary root `/ws-b/src/Helper.ssl`!
 		await clickLink("file-ref://SharedLib%2Fsrc%2FHelper.ssl%3A2");
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		expect(openedFiles.some((p) => p.replace(/\\/g, "/") === "/ws-b/src/Helper.ssl")).toBe(true);
 
 		// 2. Bare basename in secondary root resolves via `backend.files()` across ALL open folders!
@@ -930,13 +932,13 @@ describe("Markdown Sanitization & Multi-Root Reply Links (B1, REQ-10, REQ-19, CT
 		documents.clear();
 		openedFiles.length = 0;
 		await clickLink("file-ref://Helper.ssl%23L1");
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		expect(openedFiles.some((p) => p.replace(/\\/g, "/") === "/ws-b/src/Helper.ssl")).toBe(true);
 
 		// 3. Path traversal outside all roots is strictly blocked!
 		openedFiles.length = 0;
 		await clickLink("../../etc/passwd");
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		expect(openedFiles).toEqual([]);
 
 		// 4. XSS & attribute allowlist checks (CTR-09).
@@ -1629,8 +1631,9 @@ describe("Pass 1 QA Ratchets — Defects 1-4 (Red -> Green)", () => {
 			return null;
 		};
 		const settled = async () => {
-			for (let i = 0; i < 10; i++) await new Promise((done) => setTimeout(done, 2));
+			await allDelivered();
 			flush();
+			await allDelivered();
 		};
 		// Two while it works go out as one, with the panel out of sight as well.
 		during = () => (askWhenDone("And the tests?"), askWhenDone("Then the plan."), flush(), expect(composerNow().waiting).toBe("And the tests?\n\nThen the plan."));
@@ -1675,8 +1678,9 @@ describe("Pass 1 QA Ratchets — Defects 1-4 (Red -> Green)", () => {
 			return null;
 		};
 		const settled = async () => {
-			for (let i = 0; i < 10; i++) await new Promise((done) => setTimeout(done, 2));
+			await allDelivered();
 			flush();
+			await allDelivered();
 		};
 		try {
 			// Written at the first script, and the second is in front by the time that it goes.
@@ -2044,7 +2048,7 @@ describe("Pass 1 QA Ratchets — Defects 1-4 (Red -> Green)", () => {
 		const stepPromise = runStep(0);
 		// Wait until openReview() hits our deferred Replace confirmation dialog.
 		for (let i = 0; i < 40 && !resolveReplaceDialog; i++) {
-			await new Promise((r) => setTimeout(r, 5));
+			await allDelivered();
 		}
 		expect(typeof resolveReplaceDialog).toBe("function");
 
@@ -2122,7 +2126,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			workOptions: { ticketFiles: currentAgentContext().workOptions.ticketFiles },
 		});
 		for (let i = 0; i < 40 && !resolveRead; i++) {
-			await new Promise((r) => setTimeout(r, 5));
+			await allDelivered();
 		}
 		expect(typeof resolveRead).toBe("function");
 
@@ -2467,7 +2471,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 
 		// 1. Workspace switches while reviewProposedEdit reads the two sides -> must NOT open ReviewView!
 		const revPromise = reviewProposedEdit("```ssl\n:RETURN 2;\n```", fileA);
-		for (let i = 0; i < 40 && !reading; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !reading; i++) await new Promise((r) => setTimeout(r, 5));
 		expect(reading).toBe(true);
 		await openFolder(wsB.root);
 		flush();
@@ -2498,13 +2502,13 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			return null;
 		};
 		const cmdPromise = runCommand("agent-ask");
-		for (let i = 0; i < 40 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
 		expect(typeof resolveAsk).toBe("function");
 		await openFolder(wsA.root);
 		flush();
 		resolveAsk("Explain old workspace");
 		await cmdPromise;
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		expect(askCalls).toBe(0);
 	});
 
@@ -2827,6 +2831,50 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		expect(offersReview("\`\`\`ssl\n:RETURN 2;\n\`\`\`", "/ws-doc/src/A.ssl", ":RETURN 1;")).toBe(true);
 	});
 
+	test("[CTR-09] a reply in the conversation and a description in the Reference are drawn as they come from the sanitiser, and by no other way", async () => {
+		const { Reference } = await import("../src/view/panels/Reference");
+		const { buildReferenceEntries } = await import("../src/shared/referenceCatalog");
+		const path = resolve(import.meta.dir, "../src/view/agent/markdown.ts");
+		const real = { ...(await import("../src/view/agent/markdown")) };
+		const words = "Level <img src=x onerror=alert(1)> of ![gauge](https://example.test/a.png)";
+		const cleaned = (text: string) => `<p>Cleaned: ${text.length}</p>`;
+		// What it makes of a reply is asked elsewhere (r6bAgentViewAndTidy, and the running app). Here, that it is asked.
+		mock.module(path, () => ({ ...real, renderReply: cleaned }));
+		const ends: (() => void)[] = [];
+		const html = (elements: { props: any }[]) => elements.filter((each) => "innerHTML" in each.props).map((each) => each.props.innerHTML);
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root: "/ws-drawn" }); });
+			setAgent((s) => {
+				s.entries = [{ id: 1, role: "user", text: `Is this right: ${words}` }, { id: 2, role: "agent", text: words }, { id: 3, role: "agent", text: `${words}, still`, streaming: true }] as any;
+			});
+			flush();
+			const [feed, endFeed] = draw(() => elementsOf(AgentPanel(), ["FeedLine", "EntryView", "Question"]));
+			ends.push(endFeed);
+			// The two replies, one of them still being written. What somebody asked is words, not HTML.
+			expect(html(feed)).toEqual([cleaned(words), cleaned(`${words}, still`)]);
+			expect(feed.some((each) => each.type === "pre" && String(each.props.children).includes(words))).toBe(true);
+
+			// The panel as it is with an entry open: what shows only then is handed the entry, and what is in that its words.
+			const entry = buildReferenceEntries([{ label: "ReadDepth", kind: 3, detail: "", doc: words }])[0]!;
+			const all = (node: any, handed: unknown[]): { props: any }[] => {
+				if (Array.isArray(node)) return node.flatMap((each) => all(each, handed));
+				if (!node?.props) return [];
+				const { children } = node.props;
+				if ("each" in node.props) return [];
+				if (typeof children !== "function") return [node, ...all(children, handed)];
+				return handed.length ? all(children(() => handed[0]), handed.slice(1)) : [];
+			};
+			const [described, endReference] = draw(() => all(Reference(), [entry, words]));
+			ends.push(endReference);
+			expect(html(described)).toEqual([cleaned(words)]);
+		} finally {
+			mock.module(path, () => real);
+			for (const end of ends) end();
+			setAgent((s) => { s.entries = []; });
+			flush();
+		}
+	});
+
 	test("[REQ-06] the ticket a question names goes with it, over the one at hand, and stays for the conversation", async () => {
 		const { useProject, docs } = await import("../src/view/project");
 		const kept = snapshot(state).settings.activeTicket;
@@ -2848,13 +2896,88 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			flush();
 			createRoot((end) => { dispose = end; useProject(); });
 			flush();
-			for (let i = 0; i < 60 && !docs().length; i++) await new Promise((r) => setTimeout(r, 5));
+			for (let i = 0; i < 1000 && !docs().length; i++) await new Promise((r) => setTimeout(r, 5));
 			expect(docs()).toHaveLength(2);
 			expect(currentAgentContext().ticket).toBe("DEMO-1");
 			await askAbout("Fix demo-2: it shows 155 minutes", false, true);
 			expect(prompts[0]).toContain("Text of DEMO-2.md");
 			expect(prompts[0]).not.toContain("Text of DEMO-1.md");
 			expect(currentAgentContext().ticket).toBe("DEMO-2");
+			// What follows is still about it. Its text went to this session already, and nothing of the one at hand goes in its place.
+			await askAbout("And on a leap day?", false, true);
+			expect([prompts[1], currentAgentContext().ticket]).toEqual(["And on a leap day?", "DEMO-2"]);
+			// It ends with the conversation, whichever way that is ended: the next is about the one at hand again.
+			for (const end of [startNewThread, clearEntries, resetChatSession]) {
+				end();
+				flush();
+				expect(currentAgentContext().ticket).toBe("DEMO-1");
+				await askAbout("Is it done?", false, true);
+				expect(prompts.at(-1)).toContain("Text of DEMO-1.md");
+				expect(prompts.at(-1)).not.toContain("DEMO-2");
+				await askAbout("And DEMO-2?", false, true);
+				expect(currentAgentContext().ticket).toBe("DEMO-2");
+			}
+		} finally {
+			dispose();
+			setState((s) => { s.settings.activeTicket = kept; });
+			flush();
+		}
+	});
+
+	test("[REQ-06] the ticket that is shown while a question is typed is the one that goes with it: the one it names, unless somebody chose one or took it off", async () => {
+		const { useProject, docs } = await import("../src/view/project");
+		const { goesWithTicket } = await import("../src/view/agent/Agent");
+		const kept = snapshot(state).settings.activeTicket;
+		const keys = ["WELL-1", "WELL-2", "WELL-3"];
+		const prompts: string[] = [];
+		rpcHandler = (method, args) => {
+			if (method === "docs") return keys.map((key) => ({ path: `/ws-shown/docs/tickets/${key}.md`, name: `${key}.md`, group: "tickets", exists: true, ticket: key, title: `About ${key}` }));
+			if (method === "read") return { text: `# Text of ${String(args[0]).split("/").at(-1)}`, mtime: 1, binary: false };
+			if (method === "agent" && args[0] === "ask") return prompts.push(String((args[1] as any)[0].text)), { sessionID: `s-shown-${prompts.length}`, outcome: "succeeded", text: "Done." };
+			return method === "agentThreadsList" || method === "agent" ? [] : null;
+		};
+		let dispose = () => {};
+		/** The panel as it is drawn now. */
+		const panel = <T>(look: (all: { type: string; props: any }[]) => T): T => {
+			const [found, end] = draw(() => look(elementsOf(AgentPanel())));
+			end();
+			return found;
+		};
+		const ticketChips = (all: { props: any }[]) => all.filter((each) => /^Leave out WELL-/.test(each.props["aria-label"] ?? "")).map((each) => each.props);
+		try {
+			setState((s) => { s.workspace = makeWorkspace({ root: "/ws-shown" }); s.settings = { ...structuredClone(DEFAULT_SETTINGS), agentModel: "ollama/qwen3:14b", activeTicket: "WELL-1" }; });
+			setAgent((s) => {
+				s.status = { state: "ready", version: "2.6.7" } as any;
+				s.models = [{ providerID: "ollama", id: "qwen3:14b", name: "Qwen3", local: true, tools: true, variants: [] }] as any;
+				s.chatSession = null;
+			});
+			flush();
+			createRoot((end) => { dispose = end; useProject(); });
+			flush();
+			await until(() => docs().length === 3);
+			const takeOff = () => panel((all) => ticketChips(all)[0].onClick as () => void)();
+			for (const [chosen, question, goes] of [
+				[() => {}, "Is it done?", "WELL-1"],
+				[() => {}, "Fix well-2: its depth is in feet", "WELL-2"],
+				[() => goesWithTicket("WELL-3"), "Fix well-2: its depth is in feet", "WELL-3"],
+				[takeOff, "Fix well-2: its depth is in feet", ""],
+			] as const) {
+				startNewThread();
+				flush();
+				chosen();
+				flush();
+				panel((all) => all.find((each) => each.type === "textarea")!.props.onInput as (e: unknown) => void)({ currentTarget: { value: question } });
+				flush();
+				expect([question, panel((all) => ticketChips(all).map((chip) => chip["aria-label"]))]).toEqual([question, goes ? [`Leave out ${goes}`] : []]);
+				// The panel is there while it is asked: it is the panel that says what goes along.
+				const [, away] = draw(AgentPanel);
+				flush();
+				const before = prompts.length;
+				askOn(question);
+				await until(() => prompts.length > before && !snapshot(agent).busy);
+				away();
+				expect([question, keys.filter((key) => prompts.at(-1)!.includes(`Text of ${key}.md`))]).toEqual([question, goes ? [goes] : []]);
+			}
 		} finally {
 			dispose();
 			setState((s) => { s.settings.activeTicket = kept; });
@@ -2882,7 +3005,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 			flush();
 			createRoot((end) => { dispose = end; useProject(); });
 			flush();
-			for (let i = 0; i < 60 && docs()[0]?.group !== "schema"; i++) await new Promise((r) => setTimeout(r, 5));
+			for (let i = 0; i < 1000 && docs()[0]?.group !== "schema"; i++) await new Promise((r) => setTimeout(r, 5));
 			await askAbout("Which boxes were in the unit?", false, false);
 			expect(prompts[0]).toContain("Use these column names, and no others");
 			expect(prompts[0]).toContain("PLACED_AT");
@@ -3161,7 +3284,7 @@ describe("Cycle 2 Pass 1 QA View Ratchets (C2-01, C2-02, C2-05, C2-07, C2-08, C2
 		const answered = async () => {
 			await refreshGit();
 			flush();
-			await new Promise((r) => setTimeout(r, 5));
+			await allDelivered();
 			flush();
 		};
 		let dispose = () => {};
@@ -3928,7 +4051,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 				target: { closest: (sel: string) => (sel === "a" ? link : null) },
 				preventDefault() {},
 			} as any);
-			await new Promise((r) => setTimeout(r, 15));
+			await allDelivered();
 		};
 
 		for (const badHref of [
@@ -4024,12 +4147,12 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 
 		activeSocket!.push("settingsChanged", { scope: "user", kind: "settings" });
 		for (let i = 0; i < 40 && snapshot(agent).chatSession !== null; i++) {
-			await new Promise((r) => setTimeout(r, 10));
+			await allDelivered();
 		}
 		expect(snapshot(agent).chatSession).toBeNull();
 		expect(snapshot(agent).entries.some((e) => e.text === SESSION_BREAK)).toBe(true);
 		for (let i = 0; i < 40 && modelListCalls === 0; i++) {
-			await new Promise((r) => setTimeout(r, 10));
+			await allDelivered();
 		}
 		expect(modelListCalls).toBeGreaterThanOrEqual(1);
 
@@ -4206,7 +4329,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		};
 
 		syncWorkspaceThreads(canonical(ws.root), ws.root);
-		await new Promise((r) => setTimeout(r, 25));
+		await allDelivered();
 		// Seed cached stale entries on t2 in Tab 1.
 		setAgent((s) => {
 			s.activeThreadId = "t1";
@@ -4225,13 +4348,13 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		];
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t2" });
 		for (let i = 0; i < 40 && snapshot(agent).threads[0]?.title !== "Thread 2 Updated"; i++) {
-			await new Promise((r) => setTimeout(r, 10));
+			await allDelivered();
 		}
 		expect(snapshot(agent).threads[0]?.title).toBe("Thread 2 Updated");
 		const loadsBeforeSwitch = loadCalls;
 		switchThread("t2");
 		for (let i = 0; i < 40 && snapshot(agent).entries[0]?.text !== "Fresh from Tab 2"; i++) {
-			await new Promise((r) => setTimeout(r, 10));
+			await allDelivered();
 		}
 		expect(loadCalls).toBeGreaterThan(loadsBeforeSwitch);
 		expect(snapshot(agent).entries[0]?.text).toBe("Fresh from Tab 2");
@@ -4240,7 +4363,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		listData = [{ id: "t1", title: "Thread 1", updatedAt: 2000, createdAt: 1000, entryCount: 1 }];
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "delete", threadId: "t2" });
 		for (let i = 0; i < 40 && snapshot(agent).activeThreadId !== null; i++) {
-			await new Promise((r) => setTimeout(r, 10));
+			await allDelivered();
 		}
 		expect(snapshot(agent).activeThreadId).toBeNull();
 		expect(snapshot(agent).entries).toEqual([]);
@@ -4293,7 +4416,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 			target: { closest: (sel: string) => (sel === "a" ? link : null) },
 			preventDefault() {},
 		} as any);
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		expect(openedPaths).toContain("/b/repo-b/src/OnlyInB.ssl");
 	});
 
@@ -4405,7 +4528,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 			const rev = currentReviewSync();
 			expect(rev).not.toBeNull();
 			const acceptPromise = Promise.resolve(rev!.onAccept(":RETURN 2;\n")).catch((e: unknown) => e);
-			for (let i = 0; i < 40 && !resolveHistoryKeep; i++) await new Promise((r) => setTimeout(r, 5));
+			for (let i = 0; i < 1000 && !resolveHistoryKeep; i++) await new Promise((r) => setTimeout(r, 5));
 			expect(typeof resolveHistoryKeep).toBe("function");
 
 			// Same-Primary full workspace reset while historyKeep is awaiting!
@@ -4496,7 +4619,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		// 1. Peer save arrives while Tab 1 holds active `t1` (2 stale entries).
 		//    If Tab 1 immediately starts a new thread BEFORE reload settles, `agentThreadSave` must NOT overwrite Tab 2's 4 entries!
 		syncWorkspaceThreads(canonical(ws.root), ws.root);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		setAgent((s) => {
 			s.activeThreadId = "t1";
 			s.entries = staleEntries.map((e, i) => ({ ...e, id: i + 1 }));
@@ -4507,7 +4630,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t1" });
 		startNewThread();
 		if (releaseLoad) releaseLoad();
-		await new Promise((r) => setTimeout(r, 25));
+		await allDelivered();
 		expect(savedPayloads).toEqual([]);
 
 		// 2. When Tab 1 stays idle on `t1` and peer saves `t1`, Tab 1 reloads the fresh 4 entries from SQLite,
@@ -4522,13 +4645,13 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t1" });
 		for (let i = 0; i < 40 && !snapshot(agent).entries.some((e) => e.text === "Reply 2 from Tab 2"); i++) {
-			await new Promise((r) => setTimeout(r, 10));
+			await allDelivered();
 		}
 		expect(snapshot(agent).entries.some((e) => e.text === "Turn 2 from Tab 2")).toBe(true);
 		expect(snapshot(agent).entries.some((e) => e.text === "Reply 2 from Tab 2")).toBe(true);
 
 		startNewThread();
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		expect(savedPayloads).toEqual([]);
 	});
 
@@ -4598,7 +4721,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 			staleError: "stale",
 			closedEditorError: "closed",
 		});
-		for (let i = 0; i < 40 && !resolveKeep; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveKeep; i++) await new Promise((r) => setTimeout(r, 5));
 		expect(typeof resolveKeep).toBe("function");
 
 		const userModel = createFakeModel("# Question\n\nUser unsaved draft edit!", "markdown", makeUri("file", targetPath));
@@ -4681,7 +4804,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		};
 
 		syncWorkspaceThreads(canonical(ws.root), ws.root);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		// Seed unloaded summary for `t1` (entries: []) so `switchThread("t1")` sets `loadingThreadId = "t1"`.
 		setAgent((s) => {
 			s.status = { state: "ready", version: "2.3.2" };
@@ -4692,16 +4815,16 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		flush();
 
 		switchThread("t1");
-		for (let i = 0; i < 30 && !releaseFirstLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !releaseFirstLoad; i++) await new Promise((r) => setTimeout(r, 5));
 		expect(typeof releaseFirstLoad).toBe("function");
 
 		// Sibling Tab 2 saves `t1` BEFORE Tab 1's lazy switchThread load resolves.
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t1" });
 		for (let i = 0; i < 40 && !snapshot(agent).entries.some((e) => e.text === "Reply 2 from Tab 2"); i++) {
-			await new Promise((r) => setTimeout(r, 10));
+			await allDelivered();
 		}
 		releaseFirstLoad();
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBe("t1");
 		expect(snapshot(agent).entries.some((e) => e.text === "Reply 2 from Tab 2")).toBe(true);
 
@@ -4749,7 +4872,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		};
 
 		syncWorkspaceThreads(canonical(ws.root), ws.root);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		setAgent((s) => {
 			s.status = { state: "ready", version: "2.3.2" };
 			s.activeThreadId = "t1";
@@ -4760,10 +4883,10 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 
 		// (a) During an in-flight `channel: "automation"` (Tidy/Plan) turn, peer `save` on `t1` reloads fresh entries & keeps `activeThreadId === "t1"`.
 		const autoTurn1 = ask("Tidy step 1", { channel: "automation" });
-		for (let i = 0; i < 30 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t1" });
 		for (let i = 0; i < 40 && !snapshot(agent).entries.some((e) => e.text === "Chat A2 from Tab 2"); i++) {
-			await new Promise((r) => setTimeout(r, 10));
+			await allDelivered();
 		}
 		expect(snapshot(agent).activeThreadId).toBe("t1");
 		expect(snapshot(agent).entries.some((e) => e.text === "Chat A2 from Tab 2")).toBe(true);
@@ -4771,7 +4894,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		await autoTurn1;
 		// Starting a new thread after automation finishes must NOT emit a ghost duplicate save.
 		startNewThread();
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		expect(savedPayloads).toEqual([]);
 
 		// (b) During an automation turn, peer `delete` on active `t1` clears `s.entries` immediately so finishing + `startNewThread()` never resurrects `t1`.
@@ -4783,7 +4906,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		});
 		flush();
 		const autoTurn2 = ask("Tidy step 2", { channel: "automation" });
-		for (let i = 0; i < 30 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
 		listData = [];
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "delete", threadId: "t1" });
 		expect(snapshot(agent).activeThreadId).toBeNull();
@@ -4791,7 +4914,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		resolveAsk({ sessionID: "ses-auto-2", outcome: "succeeded", text: "ok" });
 		await autoTurn2;
 		startNewThread();
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		expect(savedPayloads).toEqual([]);
 
 		// (c) During a real interactive `channel: "chat"` busy turn, peer `save` detaches `activeThreadId` to `null` AND synchronously clears cached `entries: []` on `t1` in `s.threads`.
@@ -4804,7 +4927,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		});
 		flush();
 		const chatTurn = ask("Concurrent chat question", { keep: true, channel: "chat" });
-		for (let i = 0; i < 30 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t1" });
 		// Synchronous check BEFORE any refresh resolves: activeThreadId detached & cached entries invalidated!
 		expect(snapshot(agent).activeThreadId).toBeNull();
@@ -4842,7 +4965,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		flush();
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t-reuse" });
 		for (let i = 0; i < 40 && !snapshot(agent).entries.some((e) => e.text === "Reuse A1 reloaded from Tab 2"); i++) {
-			await new Promise((r) => setTimeout(r, 10));
+			await allDelivered();
 		}
 		expect(snapshot(agent).entries.some((e) => e.text === "Reuse A1 reloaded from Tab 2")).toBe(true);
 		const beforeCleanCheck = savedPayloads.length;
@@ -4866,7 +4989,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		});
 		flush();
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t-reuse-err" });
-		await new Promise((r) => setTimeout(r, 25));
+		await allDelivered();
 		const beforeStaleCheck = savedPayloads.length;
 		await persistCurrentThread();
 		expect(savedPayloads.length).toBe(beforeStaleCheck); // proves peerStaleActiveThreadId === "t-reuse-err" is active!
@@ -4919,7 +5042,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		};
 
 		syncWorkspaceThreads(canonical(ws.root), ws.root);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		setAgent((s) => {
 			s.status = { state: "ready", version: "2.3.2" };
 			s.activeThreadId = null;
@@ -4929,17 +5052,17 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		flush();
 
 		switchThread("t1");
-		for (let i = 0; i < 30 && !resolveThreadLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveThreadLoad; i++) await new Promise((r) => setTimeout(r, 5));
 		expect(typeof resolveThreadLoad).toBe("function");
 
 		// Start a background automation turn BEFORE `agentThreadLoad("t1")` resolves.
 		const autoPromise = ask("Tidy automation", { channel: "automation" });
-		for (let i = 0; i < 30 && !resolveAutoAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveAutoAsk; i++) await new Promise((r) => setTimeout(r, 5));
 		expect(snapshot(agent).busy).toBe(true);
 
 		// Resolve lazy-load WHILE automation turn is busy -> MUST still populate `s.entries`!
 		resolveThreadLoad({ id: "t1", title: "Original Q1", updatedAt: 2000, createdAt: 1000, entries: persistedHistory });
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBe("t1");
 		expect(snapshot(agent).entries.some((e) => e.text === "Original A1")).toBe(true);
 
@@ -4988,7 +5111,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		};
 
 		syncWorkspaceThreads(canonical(ws.root), ws.root);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		setAgent((s) => {
 			s.status = { state: "ready", version: "2.3.2" };
 			s.activeThreadId = null;
@@ -4999,9 +5122,9 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 
 		// Subcase A: Tab 1 lazy-loads pinned `t-pin`; peer `clear` arrives and `agentThreadsList` resolves with `[t-pin]` BEFORE `agentThreadLoad` resolves.
 		switchThread("t-pin");
-		for (let i = 0; i < 30 && !resolvePinnedLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolvePinnedLoad; i++) await new Promise((r) => setTimeout(r, 5));
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "clear" });
-		await new Promise((r) => setTimeout(r, 20)); // allow agentThreadsList() to resolve first!
+		await allDelivered(); // allow agentThreadsList() to resolve first!
 
 		// Sending `ask()` BEFORE `agentThreadLoad("t-pin")` completes MUST detach onto a fresh `thr_*` ID (NEVER overwrite `t-pin`!).
 		const earlyReply = await ask("Early question before pinned load finishes", { channel: "chat", keep: true });
@@ -5010,7 +5133,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		expect(savedPayloads.at(-1)?.id).not.toBe("t-pin");
 		expect(savedPayloads.some((p) => p.id === "t-pin")).toBe(false);
 		resolvePinnedLoad({ id: "t-pin", title: "Pinned Q1", updatedAt: 3000, createdAt: 1000, pinned: true, entries: pinnedHistory });
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 
 		// Subcase B: If user waits for `agentThreadLoad("t-pin")` to finish after peer `clear` confirmed survival, `t-pin` loads and continues cleanly!
 		resolvePinnedLoad = undefined as any;
@@ -5021,11 +5144,11 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		});
 		flush();
 		switchThread("t-pin");
-		for (let i = 0; i < 30 && !resolvePinnedLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolvePinnedLoad; i++) await new Promise((r) => setTimeout(r, 5));
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "clear" });
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		resolvePinnedLoad({ id: "t-pin", title: "Pinned Q1", updatedAt: 3000, createdAt: 1000, pinned: true, entries: pinnedHistory });
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBe("t-pin");
 		expect(snapshot(agent).entries.some((e) => e.text === "Pinned A2")).toBe(true);
 
@@ -5078,7 +5201,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		};
 
 		syncWorkspaceThreads(canonical(ws.root), ws.root);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		setAgent((s) => {
 			s.status = { state: "ready", version: "2.3.2" };
 			s.activeThreadId = "t-old";
@@ -5091,7 +5214,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		deferNextList = true;
 		listResolver = null;
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "clear" });
-		for (let i = 0; i < 30 && !listResolver; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !listResolver; i++) await new Promise((r) => setTimeout(r, 5));
 		expect(typeof listResolver).toBe("function");
 
 		const postClearReply = await ask("Brand new post-clear Q", { channel: "chat", keep: true });
@@ -5103,7 +5226,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 
 		// Now resolve the stale `agentThreadsList()` from peer clear with `[]`:
 		listResolver!([]);
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBe(postClearId);
 		expect(snapshot(agent).entries.some((e) => e.text === "Brand new post-clear Q")).toBe(true);
 		expect(snapshot(agent).threads.some((t) => t.id === postClearId)).toBe(true);
@@ -5118,7 +5241,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		deferNextAsk = true;
 		askResolver = null;
 		const busyChatPromise = ask("Concurrent chat during peer clear", { channel: "chat", keep: true });
-		for (let i = 0; i < 30 && !askResolver; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !askResolver; i++) await new Promise((r) => setTimeout(r, 5));
 		deferNextList = true;
 		listResolver = null;
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "clear" });
@@ -5135,9 +5258,9 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		expect(savedPayloads.at(-1)?.id).toBe(busyNewId);
 
 		// Stale `[]` list resolves -> MUST preserve `busyNewId` and its entries!
-		for (let i = 0; i < 30 && !listResolver; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !listResolver; i++) await new Promise((r) => setTimeout(r, 5));
 		listResolver!([]);
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBe(busyNewId);
 		expect(snapshot(agent).entries.some((e) => e.text === "Busy chat answer")).toBe(true);
 		expect(snapshot(agent).threads.some((t) => t.id === busyNewId)).toBe(true);
@@ -5155,13 +5278,13 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		deferNextList = true;
 		listResolver = null;
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "clear" });
-		for (let i = 0; i < 30 && !listResolver; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !listResolver; i++) await new Promise((r) => setTimeout(r, 5));
 		const staleClearListResolver = listResolver!;
 		immediateList = [{ id: "t-other", title: "Other", updatedAt: 2500, createdAt: 1000, pinned: true, entryCount: 2 }];
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "pin", threadId: "t-other" });
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		staleClearListResolver([]);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBeNull();
 		expect(snapshot(agent).entries).toEqual([]);
 		expect(snapshot(agent).threads.map((t) => t.id)).toEqual(["t-other"]);
@@ -5176,7 +5299,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		await persistCurrentThread(); // adds `t-local` to locallyMutatedThreads
 		immediateList = [{ id: "t-local", title: "Old Q1", updatedAt: 3000, createdAt: 1000, pinned: true, entryCount: 2 }];
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "pin", threadId: "t-local" });
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		expect(snapshot(agent).threads.find((t) => t.id === "t-local")?.pinned).toBe(true);
 	});
 
@@ -5228,7 +5351,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		};
 
 		syncWorkspaceThreads(canonical(ws.root), ws.root);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 
 		// (a1) Failed peer save reload on pinned active `t-pin` -> clearSavedThreads(true) MUST keep peerStaleActiveThreadId so startNewThread never overwrites SQLite!
 		loadMode = "reject";
@@ -5243,13 +5366,13 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		});
 		flush();
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t-pin" });
-		await new Promise((r) => setTimeout(r, 25));
+		await allDelivered();
 		clearSavedThreads(true);
 		expect(snapshot(agent).threads.map((t) => t.id)).toEqual(["t-pin"]);
 		expect(snapshot(agent).activeThreadId).toBe("t-pin");
 		await persistCurrentThread();
 		startNewThread();
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		expect(savedPayloads).toEqual([]);
 
 		// (a2) In-flight peer save reload on pinned active `t-pin` -> clearSavedThreads(true) MUST NOT cancel threadLoadSeq!
@@ -5265,17 +5388,17 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		});
 		flush();
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t-pin" });
-		for (let i = 0; i < 30 && !resolveLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveLoad; i++) await new Promise((r) => setTimeout(r, 5));
 		clearSavedThreads(true);
 		resolveLoad!({ id: "t-pin", title: "Pinned Q1", updatedAt: 4000, createdAt: 1000, pinned: true, entries: tab2Entries });
-		await new Promise((r) => setTimeout(r, 25));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBe("t-pin");
 		expect(snapshot(agent).entries.some((e) => e.text === "Pinned A2 from Tab 2")).toBe(true);
 
 		// (d) Freshly peer-synced `peerSyncedCleanThreadId` stays clean across clearSavedThreads(true) -> zero redundant ping-pong save!
 		clearSavedThreads(true);
 		startNewThread();
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		expect(savedPayloads).toEqual([]);
 
 		// (b) Lazy-loading pinned `t-pin` -> clearSavedThreads(true) MUST NOT cancel lazy-load or leave `t-pin` blank!
@@ -5291,11 +5414,11 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		});
 		flush();
 		switchThread("t-pin");
-		for (let i = 0; i < 30 && !resolveLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveLoad; i++) await new Promise((r) => setTimeout(r, 5));
 		clearSavedThreads(true);
 		expect(snapshot(agent).activeThreadId).toBe("t-pin");
 		resolveLoad!({ id: "t-pin", title: "Pinned Q1", updatedAt: 4000, createdAt: 1000, pinned: true, entries: tab2Entries });
-		await new Promise((r) => setTimeout(r, 25));
+		await allDelivered();
 		expect(snapshot(agent).entries.some((e) => e.text === "Pinned A2 from Tab 2")).toBe(true);
 
 		// (c) Peer unpinned & cleared `t-pin` (`peerClearPending = true`) -> local clearSavedThreads(true) MUST reconcile against SQLite and evict `t-pin` instead of resurrecting it!
@@ -5312,15 +5435,15 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		});
 		flush();
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "clear" });
-		for (let i = 0; i < 30 && !resolveList; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveList; i++) await new Promise((r) => setTimeout(r, 5));
 		const stalePreClearList = resolveList!;
 		clearSavedThreads(true);
 		// Immediate persist before post-clear reconciliation MUST be blocked (peerClearPending still true!)
 		await persistCurrentThread();
 		expect(savedPayloads).toEqual([]);
-		await new Promise((r) => setTimeout(r, 30));
+		await allDelivered();
 		stalePreClearList([]);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBeNull();
 		expect(snapshot(agent).entries).toEqual([]);
 		expect(snapshot(agent).threads).toEqual([]);
@@ -5379,7 +5502,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		};
 
 		syncWorkspaceThreads(canonical(wsOld.root), wsOld.root);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 
 		// (a) Peer `clear` in flight on old workspace -> Save Workspace As migrates key -> MUST clear peerClearPending, evict unpinned thread, and let surviving pinned thread continue under its own ID!
 		const wsNew1 = "/ws-c3p502-new-1.ssl-workspace";
@@ -5397,19 +5520,19 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		deferOldList = true;
 		resolveOldList = null;
 		activeSocket!.push("agentThreadsChanged", { workspaceId: wsOld.root, action: "clear" });
-		for (let i = 0; i < 30 && !resolveOldList; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveOldList; i++) await new Promise((r) => setTimeout(r, 5));
 
 		migrateWorkspaceThreadsKey(canonical(wsNew1), wsNew1);
-		await new Promise((r) => setTimeout(r, 30));
+		await allDelivered();
 		resolveOldList!([]);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBeNull();
 		expect(snapshot(agent).entries).toEqual([]);
 		expect(snapshot(agent).threads.map((t) => t.id)).toEqual(["t-pin"]);
 
 		// Continuing pinned `t-pin` after migration MUST NOT be blocked by a leaked `peerClearPending = true`!
 		switchThread("t-pin");
-		await new Promise((r) => setTimeout(r, 25));
+		await allDelivered();
 		const replyAfterMigrate = await ask("Continue pinned after Save Workspace As", { channel: "chat", keep: true });
 		expect(replyAfterMigrate?.outcome).toBe("succeeded");
 		expect(snapshot(agent).activeThreadId).toBe("t-pin");
@@ -5417,7 +5540,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 
 		// (b) In-flight `switchThread("t1")` lazy-load when `migrateWorkspaceThreadsKey` runs -> MUST re-dispatch against migrated DB and populate entries!
 		syncWorkspaceThreads(canonical(wsOld.root), wsOld.root, true);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		const wsNew2 = "/ws-c3p502-new-2.ssl-workspace";
 		listByRoot.set(wsNew2, [{ id: "t1", title: "Migrated Q1", updatedAt: 5000, createdAt: 1000, entryCount: 2 }]);
 		setAgent((s) => {
@@ -5429,20 +5552,20 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		deferOldLoad = true;
 		resolveOldLoad = null;
 		switchThread("t1");
-		for (let i = 0; i < 30 && !resolveOldLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveOldLoad; i++) await new Promise((r) => setTimeout(r, 5));
 
 		migrateWorkspaceThreadsKey(canonical(wsNew2), wsNew2);
 		for (let i = 0; i < 40 && !snapshot(agent).entries.some((e) => e.text === "Migrated A1 fresh"); i++) {
-			await new Promise((r) => setTimeout(r, 10));
+			await allDelivered();
 		}
 		resolveOldLoad!({ id: "t1", title: "Stale Old", updatedAt: 1000, createdAt: 1000, entries: oldEntries });
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBe("t1");
 		expect(snapshot(agent).entries.some((e) => e.text === "Migrated A1 fresh")).toBe(true);
 
 		// (c) In-flight peer `save` reload when `migrateWorkspaceThreadsKey` runs -> MUST re-dispatch against migrated DB and clear peerStaleActiveThreadId!
 		syncWorkspaceThreads(canonical(wsOld.root), wsOld.root, true);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		const wsNew3 = "/ws-c3p502-new-3.ssl-workspace";
 		listByRoot.set(wsOld.root, [{ id: "t1", title: "Old Q1", updatedAt: 2000, createdAt: 1000, entryCount: 2 }]);
 		listByRoot.set(wsNew3, [{ id: "t1", title: "Migrated Q1", updatedAt: 5000, createdAt: 1000, entryCount: 2 }]);
@@ -5455,14 +5578,14 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		deferOldLoad = true;
 		resolveOldLoad = null;
 		activeSocket!.push("agentThreadsChanged", { workspaceId: wsOld.root, action: "save", threadId: "t1" });
-		for (let i = 0; i < 30 && !resolveOldLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveOldLoad; i++) await new Promise((r) => setTimeout(r, 5));
 
 		migrateWorkspaceThreadsKey(canonical(wsNew3), wsNew3);
 		for (let i = 0; i < 40 && !snapshot(agent).entries.some((e) => e.text === "Migrated A1 fresh"); i++) {
-			await new Promise((r) => setTimeout(r, 10));
+			await allDelivered();
 		}
 		resolveOldLoad!({ id: "t1", title: "Stale Old", updatedAt: 1000, createdAt: 1000, entries: oldEntries });
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBe("t1");
 		expect(snapshot(agent).entries.some((e) => e.text === "Migrated A1 fresh")).toBe(true);
 	});
@@ -5515,7 +5638,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		};
 
 		syncWorkspaceThreads(canonical(ws.root), ws.root);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 
 		// (a) Automation turn starts while `agentThreadDelete("t1")` is awaiting -> delete MUST still prune `t1`, clear entries, and prevent resurrection!
 		setAgent((s) => {
@@ -5528,9 +5651,9 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		resolveDelete = null;
 		resolveAsk = null;
 		const delAutoPromise = deleteThread("t1");
-		for (let i = 0; i < 30 && !resolveDelete; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveDelete; i++) await new Promise((r) => setTimeout(r, 5));
 		const autoPromise = ask("Tidy step mid-delete", { channel: "automation" });
-		for (let i = 0; i < 30 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
 		resolveDelete!(true);
 		expect(await delAutoPromise).toBe(true);
 		expect(snapshot(agent).threads).toEqual([]);
@@ -5539,7 +5662,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		resolveAsk!({ sessionID: "ses-p503-auto", outcome: "succeeded", text: "ok" });
 		await autoPromise;
 		startNewThread();
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		expect(savedPayloads).toEqual([]);
 
 		// (b) Interactive chat turn starts while `agentThreadDelete("t1")` is awaiting -> delete MUST prune `t1` and detach activeThreadId so finishing saves to a new ID without resurrecting `t1`!
@@ -5552,9 +5675,9 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		resolveDelete = null;
 		resolveAsk = null;
 		const delChatPromise = deleteThread("t1");
-		for (let i = 0; i < 30 && !resolveDelete; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveDelete; i++) await new Promise((r) => setTimeout(r, 5));
 		const chatPromise = ask("Concurrent chat mid-delete", { channel: "chat", keep: true });
-		for (let i = 0; i < 30 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
 		resolveDelete!(true);
 		expect(await delChatPromise).toBe(true);
 		expect(snapshot(agent).threads.some((t) => t.id === "t1")).toBe(false);
@@ -5576,14 +5699,14 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		resolvePin = null;
 		resolveClearList = null;
 		const pinPromise = pinThread("t-clear", true);
-		for (let i = 0; i < 30 && !resolvePin; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolvePin; i++) await new Promise((r) => setTimeout(r, 5));
 		deferClearList = true;
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "clear" });
-		for (let i = 0; i < 30 && !resolveClearList; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveClearList; i++) await new Promise((r) => setTimeout(r, 5));
 		resolvePin!(true);
 		expect(await pinPromise).toBe(false);
 		resolveClearList!([]);
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBeNull();
 		expect(snapshot(agent).entries).toEqual([]);
 		expect(snapshot(agent).threads).toEqual([]);
@@ -5634,14 +5757,14 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		listByRoot.set(wsOld.root, [{ id: "t1", title: "Historical Q1", updatedAt: 2000, createdAt: 1000, entryCount: 2 }]);
 		listByRoot.set(wsNew1, [{ id: "t1", title: "Historical Q1", updatedAt: 2000, createdAt: 1000, entryCount: 2 }]);
 		syncWorkspaceThreads(canonical(wsOld.root), wsOld.root, true);
-		for (let i = 0; i < 40 && snapshot(agent).activeThreadId !== "t1"; i++) await new Promise((r) => setTimeout(r, 10));
+		for (let i = 0; i < 500 && snapshot(agent).activeThreadId !== "t1"; i++) await new Promise((r) => setTimeout(r, 10));
 		expect(snapshot(agent).activeThreadId).toBe("t1");
 		startNewThread();
 		expect(snapshot(agent).activeThreadId).toBeNull();
 		expect(snapshot(agent).entries).toEqual([]);
 
 		migrateWorkspaceThreadsKey(canonical(wsNew1), wsNew1);
-		await new Promise((r) => setTimeout(r, 30));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBeNull();
 		expect(snapshot(agent).entries).toEqual([]);
 		expect(snapshot(agent).threads.map((t) => t.id)).toEqual(["t1"]);
@@ -5650,19 +5773,19 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		const wsNew2 = "/ws-c3p601-new-2.ssl-workspace";
 		listByRoot.set(wsNew2, [{ id: "t1", title: "Historical Q1", updatedAt: 2000, createdAt: 1000, entryCount: 2 }]);
 		switchThread("t1");
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		clearEntries();
 		expect(snapshot(agent).activeThreadId).toBeNull();
 		expect(snapshot(agent).entries).toEqual([]);
 		migrateWorkspaceThreadsKey(canonical(wsNew2), wsNew2);
-		await new Promise((r) => setTimeout(r, 30));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBeNull();
 		expect(snapshot(agent).entries).toEqual([]);
 		expect(snapshot(agent).threads.map((t) => t.id)).toEqual(["t1"]);
 
 		// (c) `deleteThread("t1")` completed in SQLite right before `Save Workspace As…` -> migrated DB has `[]`, so `t1` MUST be evicted and never resurrected!
 		syncWorkspaceThreads(canonical(wsOld.root), wsOld.root, true);
-		for (let i = 0; i < 40 && snapshot(agent).activeThreadId !== "t1"; i++) await new Promise((r) => setTimeout(r, 10));
+		for (let i = 0; i < 500 && snapshot(agent).activeThreadId !== "t1"; i++) await new Promise((r) => setTimeout(r, 10));
 		await persistCurrentThread(); // also proves locallyMutatedThreads pre-migration doesn't resurrect deleted `t1`!
 		savedPayloads.length = 0;
 
@@ -5670,19 +5793,19 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		listByRoot.set(wsNew3, []); // `t1` was already deleted before migration!
 		resolveDelete = null;
 		const delPromise = deleteThread("t1");
-		for (let i = 0; i < 30 && !resolveDelete; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveDelete; i++) await new Promise((r) => setTimeout(r, 5));
 
 		deferNewList = true;
 		resolveNewList = null;
 		migrateWorkspaceThreadsKey(canonical(wsNew3), wsNew3);
-		for (let i = 0; i < 30 && !resolveNewList; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveNewList; i++) await new Promise((r) => setTimeout(r, 5));
 		resolveDelete!(true);
 		await delPromise;
 		// Persist BEFORE migrated DB list resolves MUST be blocked (pending delete guard)
 		await persistCurrentThread();
 		expect(savedPayloads).toEqual([]);
 		resolveNewList!([]);
-		await new Promise((r) => setTimeout(r, 25));
+		await allDelivered();
 		expect(snapshot(agent).threads).toEqual([]);
 		expect(snapshot(agent).activeThreadId).toBeNull();
 		expect(snapshot(agent).entries).toEqual([]);
@@ -5722,7 +5845,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		};
 
 		syncWorkspaceThreads(canonical(ws.root), ws.root);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 
 		// (a) `persistCurrentThread()` on a locally pinned thread MUST omit `pinned` from `backend.agentThreadSave` payload while preserving local `pinned: true`.
 		setAgent((s) => {
@@ -5742,7 +5865,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		deferList = true;
 		resolveList = null;
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "pin", threadId: "t-pin" });
-		for (let i = 0; i < 30 && !resolveList; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveList; i++) await new Promise((r) => setTimeout(r, 5));
 		setAgent((s) => {
 			s.entries = [...s.entries, { id: 99, role: "user", text: "New local entry during peer unpin" }];
 		});
@@ -5751,7 +5874,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		expect(savedPayloads.at(-1)?.pinned).toBeUndefined();
 
 		resolveList!([{ id: "t-pin", title: "Pin Q1", updatedAt: 2500, createdAt: 1000, pinned: false, entryCount: 2 }]);
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		const afterPeerUnpin = snapshot(agent).threads.find((t) => t.id === "t-pin");
 		expect(afterPeerUnpin?.pinned).toBeUndefined();
 		expect(afterPeerUnpin?.entries.some((e) => e.text === "New local entry during peer unpin")).toBe(true);
@@ -5760,10 +5883,10 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		deferList = true;
 		resolveList = null;
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "import" });
-		for (let i = 0; i < 30 && !resolveList; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveList; i++) await new Promise((r) => setTimeout(r, 5));
 		expect(await pinThread("t-pin", true)).toBe(true);
 		resolveList!([{ id: "t-pin", title: "Pin Q1", updatedAt: 2500, createdAt: 1000, pinned: false, entryCount: 2 }]);
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		expect(snapshot(agent).threads.find((t) => t.id === "t-pin")?.pinned).toBe(true);
 	});
 
@@ -5805,7 +5928,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		};
 
 		syncWorkspaceThreads(canonical(ws.root), ws.root);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 
 		// (a) Local `pinThread("t-pin", false)` in flight on active pinned `t-pin` + `clearSavedThreads(true)` -> SQLite deletes `t-pin`; reconcile MUST evict `t-pin` with zero resurrection!
 		postClearList = [];
@@ -5820,14 +5943,14 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 
 		resolvePin = null;
 		const unpinPromise = pinThread("t-pin", false);
-		for (let i = 0; i < 30 && !resolvePin; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolvePin; i++) await new Promise((r) => setTimeout(r, 5));
 		clearSavedThreads(true);
 		// Immediate persist before post-clear list finishes MUST be blocked!
 		await persistCurrentThread();
 		expect(savedPayloads).toEqual([]);
 		resolvePin!(true);
 		expect(await unpinPromise).toBe(false);
-		await new Promise((r) => setTimeout(r, 30));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBeNull();
 		expect(snapshot(agent).entries).toEqual([]);
 		expect(snapshot(agent).threads).toEqual([]);
@@ -5843,11 +5966,11 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		flush();
 		resolvePin = null;
 		const pinNewPromise = pinThread("t-new-pin", true);
-		for (let i = 0; i < 30 && !resolvePin; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolvePin; i++) await new Promise((r) => setTimeout(r, 5));
 		clearSavedThreads(true);
 		resolvePin!(true);
 		expect(await pinNewPromise).toBe(false);
-		await new Promise((r) => setTimeout(r, 30));
+		await allDelivered();
 		expect(snapshot(agent).threads.map((t) => ({ id: t.id, pinned: t.pinned }))).toEqual([{ id: "t-new-pin", pinned: true }]);
 
 		// (c) Sibling `action: "pin"` in flight (`peerRefreshInFlight === true`, `peerClearPending === false`) + `clearSavedThreads(true)` -> reconcile MUST evict peer-unpinned & deleted `t-peer-pin`!
@@ -5861,7 +5984,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		deferNextList = true;
 		resolveDeferredList = null;
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "pin", threadId: "t-peer-pin" });
-		for (let i = 0; i < 30 && !resolveDeferredList; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveDeferredList; i++) await new Promise((r) => setTimeout(r, 5));
 		// Even if Tab 1 saved entries on `t-peer-pin` before clicking Clear unpinned:
 		await persistCurrentThread();
 		savedPayloads.length = 0;
@@ -5869,9 +5992,9 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		clearSavedThreads(true);
 		await persistCurrentThread();
 		expect(savedPayloads).toEqual([]);
-		await new Promise((r) => setTimeout(r, 30));
+		await allDelivered();
 		stalePeerPinList([]);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBeNull();
 		expect(snapshot(agent).entries).toEqual([]);
 		expect(snapshot(agent).threads).toEqual([]);
@@ -5928,7 +6051,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		listByRoot.set(ws1.root, [{ id: "t1", title: "Epoch Q1", updatedAt: 2000, createdAt: 1000, pinned: true, entryCount: 2 }]);
 		listByRoot.set(ws2, [{ id: "t1", title: "Epoch Q1", updatedAt: 2000, createdAt: 1000, pinned: true, entryCount: 2 }]);
 		syncWorkspaceThreads(canonical(ws1.root), ws1.root, true);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		setAgent((s) => {
 			s.activeThreadId = "t1";
 			s.entries = entries1.map((e, i) => ({ ...e, id: i + 1 }));
@@ -5937,13 +6060,13 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		flush();
 
 		const oldPin = pinThread("t1", false);
-		for (let i = 0; i < 30 && pinResolvers.length < 1; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && pinResolvers.length < 1; i++) await new Promise((r) => setTimeout(r, 5));
 		migrateWorkspaceThreadsKey(canonical(ws2), ws2);
-		await new Promise((r) => setTimeout(r, 25)); // post-migration list resolves with `[t1 (pinned: true)]`
+		await allDelivered(); // post-migration list resolves with `[t1 (pinned: true)]`
 
 		// Start post-migration unpin #2 on W2, THEN settle stale W1 unpin #1!
 		const newPin = pinThread("t1", false);
-		for (let i = 0; i < 30 && pinResolvers.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && pinResolvers.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
 		pinResolvers[0]!(true);
 		expect(await oldPin).toBe(false);
 
@@ -5954,7 +6077,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		expect(savedPayloads).toEqual([]);
 		pinResolvers[1]!(true);
 		expect(await newPin).toBe(false);
-		await new Promise((r) => setTimeout(r, 30));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBeNull();
 		expect(snapshot(agent).entries).toEqual([]);
 		expect(snapshot(agent).threads).toEqual([]);
@@ -5965,7 +6088,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		listByRoot.set(ws2, [{ id: "t1", title: "Epoch Q1", updatedAt: 2000, createdAt: 1000, entryCount: 2 }]);
 		listByRoot.set(ws3, []);
 		syncWorkspaceThreads(canonical(ws1.root), ws1.root, true);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		setAgent((s) => {
 			s.activeThreadId = "t1";
 			s.entries = entries1.map((e, i) => ({ ...e, id: i + 30 }));
@@ -5974,26 +6097,26 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		flush();
 
 		const oldDel = deleteThread("t1");
-		for (let i = 0; i < 30 && delResolvers.length < 1; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && delResolvers.length < 1; i++) await new Promise((r) => setTimeout(r, 5));
 		migrateWorkspaceThreadsKey(canonical(ws2), ws2);
-		await new Promise((r) => setTimeout(r, 25));
+		await allDelivered();
 
 		const newDel = deleteThread("t1");
-		for (let i = 0; i < 30 && delResolvers.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && delResolvers.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
 		delResolvers[0]!(true);
 		expect(await oldDel).toBe(false);
 
 		deferRoot = ws3;
 		resolveDeferredList = null;
 		migrateWorkspaceThreadsKey(canonical(ws3), ws3);
-		for (let i = 0; i < 30 && !resolveDeferredList; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveDeferredList; i++) await new Promise((r) => setTimeout(r, 5));
 		// Persist BEFORE W3 list resolves MUST be blocked because W2's delete token was NOT wiped by W1's settle!
 		await persistCurrentThread();
 		expect(savedPayloads).toEqual([]);
 		delResolvers[1]!(true);
 		await newDel;
 		resolveDeferredList!([]);
-		await new Promise((r) => setTimeout(r, 25));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBeNull();
 		expect(snapshot(agent).entries).toEqual([]);
 		expect(snapshot(agent).threads).toEqual([]);
@@ -6037,7 +6160,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		};
 
 		syncWorkspaceThreads(canonical(ws.root), ws.root);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 
 		// (a) Interleaved peer refresh resolves with pre-clear `[t-pin]` WHILE `agentThreadsClear(true)` is still in flight -> `peerClearPending` MUST stay set and post-clear reconcile MUST evict `t-pin`!
 		listData = [{ id: "t-pin", title: "Clear Q1", updatedAt: 2000, createdAt: 1000, pinned: true, entryCount: 2 }];
@@ -6052,13 +6175,13 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		resolvePin = null;
 		resolveClear = null;
 		const unpinP = pinThread("t-pin", false);
-		for (let i = 0; i < 30 && !resolvePin; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolvePin; i++) await new Promise((r) => setTimeout(r, 5));
 		clearSavedThreads(true);
-		for (let i = 0; i < 30 && !resolveClear; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveClear; i++) await new Promise((r) => setTimeout(r, 5));
 
 		// Sibling event triggers `agentThreadsList` BEFORE `agentThreadsClear(true)` settles, returning pre-clear `[t-pin]`:
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "pin", threadId: "t-pin" });
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		// `peerClearPending` MUST still block `persistCurrentThread()` while clear RPC is in flight!
 		await persistCurrentThread();
 		expect(savedPayloads).toEqual([]);
@@ -6068,7 +6191,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		resolvePin!(true);
 		await unpinP;
 		resolveClear!(1);
-		await new Promise((r) => setTimeout(r, 30));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBeNull();
 		expect(snapshot(agent).entries).toEqual([]);
 		expect(snapshot(agent).threads).toEqual([]);
@@ -6085,13 +6208,13 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		resolvePin = null;
 		rejectClear = null;
 		const pinP2 = pinThread("t-pin", false);
-		for (let i = 0; i < 30 && !resolvePin; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolvePin; i++) await new Promise((r) => setTimeout(r, 5));
 		clearSavedThreads(true);
-		for (let i = 0; i < 30 && !rejectClear; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !rejectClear; i++) await new Promise((r) => setTimeout(r, 5));
 		rejectClear!(new Error("SQLITE_BUSY transient failure"));
 		resolvePin!(false);
 		await pinP2;
-		await new Promise((r) => setTimeout(r, 30));
+		await allDelivered();
 
 		// `peerClearPending` MUST be cleared now -> `ask()` continues and saves under `id: "t-pin"` (NOT forked)!
 		const reply = await ask("Follow-up after failed clear", { channel: "chat", keep: true });
@@ -6150,7 +6273,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 
 		// (a) Active chat `ask("Q2")` + in-flight `deleteThread("t1")` + `migrateWorkspaceThreadsKey(wsNew1)` -> MUST detach `activeThreadId = null`, save reply under fresh `thr_*`, and keep entries on screen after `[]` resolves!
 		syncWorkspaceThreads(canonical(wsOld.root), wsOld.root, true);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		setAgent((s) => {
 			s.status = { state: "ready", version: "2.3.2" };
 			s.activeThreadId = "t1";
@@ -6162,14 +6285,14 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		resolveAsk = null;
 		resolveNewList = null;
 		const delP = deleteThread("t1");
-		for (let i = 0; i < 30 && !resolveDelete; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveDelete; i++) await new Promise((r) => setTimeout(r, 5));
 		const chatP1 = ask("Busy Q2 during delete+migrate", { channel: "chat", keep: true });
-		for (let i = 0; i < 30 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
 
 		migrateWorkspaceThreadsKey(canonical(wsNew1), wsNew1);
 		// Synchronous detach BEFORE list resolves!
 		expect(snapshot(agent).activeThreadId).toBeNull();
-		for (let i = 0; i < 30 && !resolveNewList; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveNewList; i++) await new Promise((r) => setTimeout(r, 5));
 		resolveDelete!(true);
 		await delP;
 
@@ -6184,14 +6307,14 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 
 		// Migrated DB list resolves with `[]` -> MUST keep `savedId1` and `Completed A2 reply` intact!
 		resolveNewList!([]);
-		await new Promise((r) => setTimeout(r, 25));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBe(savedId1);
 		expect(snapshot(agent).entries.some((e) => e.text === "Completed A2 reply")).toBe(true);
 		expect(snapshot(agent).threads.some((t) => t.id === savedId1)).toBe(true);
 
 		// (b) Active chat `ask("Q3")` + in-flight `pinThread("t2", true)` + `migrateWorkspaceThreadsKey(wsNew2)` -> reply MUST be persisted and kept on screen when `[t1, t2]` resolves!
 		syncWorkspaceThreads(canonical(wsOld.root), wsOld.root, true);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		setAgent((s) => {
 			s.activeThreadId = "t1";
 			s.entries = oldEntries.map((e, i) => ({ ...e, id: i + 40 }));
@@ -6205,13 +6328,13 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		resolveAsk = null;
 		resolveNewList = null;
 		const chatP2 = ask("Busy Q3 during pin+migrate", { channel: "chat", keep: true });
-		for (let i = 0; i < 30 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
 		const pinP = pinThread("t2", true);
-		for (let i = 0; i < 30 && !resolvePin; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolvePin; i++) await new Promise((r) => setTimeout(r, 5));
 
 		migrateWorkspaceThreadsKey(canonical(wsNew2), wsNew2);
 		expect(snapshot(agent).activeThreadId).toBeNull();
-		for (let i = 0; i < 30 && !resolveNewList; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveNewList; i++) await new Promise((r) => setTimeout(r, 5));
 		resolvePin!(true);
 		await pinP;
 
@@ -6226,7 +6349,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 			{ id: "t1", title: "Chat Q1", updatedAt: 2000, createdAt: 1000, entryCount: 2 },
 			{ id: "t2", title: "Other", updatedAt: 1500, createdAt: 1000, pinned: true, entryCount: 2 },
 		]);
-		await new Promise((r) => setTimeout(r, 25));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBe(savedId2);
 		expect(snapshot(agent).entries.some((e) => e.text === "Completed A3 reply")).toBe(true);
 		expect(snapshot(agent).threads.some((t) => t.id === savedId2)).toBe(true);
@@ -6268,7 +6391,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		};
 
 		syncWorkspaceThreads(canonical(ws.root), ws.root);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 
 		// (a) `deleteThread("t1")` in flight + `switchThread("t2")` / `startNewThread()` / `persistCurrentThread()` before delete resolves -> ZERO resurrection save for `t1`, and switching back to `t1` is ignored!
 		setAgent((s) => {
@@ -6283,7 +6406,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		flush();
 		resolveDelete = null;
 		const delP1 = deleteThread("t1");
-		for (let i = 0; i < 30 && !resolveDelete; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveDelete; i++) await new Promise((r) => setTimeout(r, 5));
 
 		await persistCurrentThread();
 		expect(savedPayloads).toEqual([]);
@@ -6309,7 +6432,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		savedPayloads.length = 0;
 		resolveDelete = null;
 		const delP2 = deleteThread("t1");
-		for (let i = 0; i < 30 && !resolveDelete; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveDelete; i++) await new Promise((r) => setTimeout(r, 5));
 
 		const fastReply = await ask("Fast Q2 during delete", { channel: "chat", keep: true });
 		expect(fastReply?.outcome).toBe("succeeded");
@@ -6336,7 +6459,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		savedPayloads.length = 0;
 		rejectDelete = null;
 		const delFailP = deleteThread("t-fail");
-		for (let i = 0; i < 30 && !rejectDelete; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !rejectDelete; i++) await new Promise((r) => setTimeout(r, 5));
 		rejectDelete!(new Error("transient sqlite error"));
 		expect(await delFailP).toBe(false);
 		await persistCurrentThread();
@@ -6389,7 +6512,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		};
 
 		syncWorkspaceThreads(canonical(ws.root), ws.root);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 
 		// (a) `clearSavedThreads(true)` with NO local pin in flight (`needPostClearReconcile === false`) + peer `action: "pin"` arriving while clear is in flight!
 		listItems = [{ id: "t-pin", title: "Peer Clear Race Q1", updatedAt: 2000, createdAt: 1000, pinned: false, entryCount: 2 }];
@@ -6403,11 +6526,11 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 
 		resolveClear = null;
 		clearSavedThreads(true);
-		for (let i = 0; i < 30 && !resolveClear; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveClear; i++) await new Promise((r) => setTimeout(r, 5));
 
 		// Tab 2's unpin event arrives WHILE `agentThreadsClear(true)` is still awaiting:
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "pin", threadId: "t-pin" });
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		// MUST be guarded during clear RPC:
 		await persistCurrentThread();
 		expect(savedPayloads).toEqual([]);
@@ -6416,13 +6539,13 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		deferNextList = true;
 		resolveList = null;
 		resolveClear!(1);
-		for (let i = 0; i < 30 && !resolveList; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveList; i++) await new Promise((r) => setTimeout(r, 5));
 		// MUST STILL be guarded while `finishClear()`'s post-clear list is in flight:
 		await persistCurrentThread();
 		expect(savedPayloads).toEqual([]);
 
 		resolveList!([]);
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBeNull();
 		expect(snapshot(agent).entries).toEqual([]);
 		expect(snapshot(agent).threads).toEqual([]);
@@ -6439,9 +6562,9 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		resolveClear = null;
 		resolveAsk = null;
 		clearSavedThreads(true);
-		for (let i = 0; i < 30 && !resolveClear; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveClear; i++) await new Promise((r) => setTimeout(r, 5));
 		const chatP = ask("Busy chat after clear before peer pin", { channel: "chat", keep: true });
-		for (let i = 0; i < 30 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveAsk; i++) await new Promise((r) => setTimeout(r, 5));
 
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "pin", threadId: "t-pin" });
 		// Synchronous detach!
@@ -6455,7 +6578,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 
 		listItems = [];
 		resolveClear!(1);
-		await new Promise((r) => setTimeout(r, 30));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBe(freshChatId);
 		expect(snapshot(agent).entries.some((e) => e.text === "Busy reply preserved")).toBe(true);
 		expect(snapshot(agent).threads.some((t) => t.id === freshChatId)).toBe(true);
@@ -6470,12 +6593,12 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		});
 		flush();
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t-newer" });
-		await new Promise((r) => setTimeout(r, 25));
+		await allDelivered();
 		expect(snapshot(agent).activeThreadId).toBeNull();
 		expect(snapshot(agent).entries).toEqual([]);
 		expect(snapshot(agent).threads.map((t) => t.id)).toEqual(["t-newer"]);
 		startNewThread();
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		expect(savedPayloads).toEqual([]);
 	});
 
@@ -6508,7 +6631,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		};
 
 		syncWorkspaceThreads(canonical(ws.root), ws.root);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 
 		// (a) Deferred `switchThread("t1")` load + `await pinThread("t1", true)` resolves first + late load resolves with `pinned: false` -> `pinned: true` MUST survive, and `clearSavedThreads(true)` preserves `t1`!
 		setAgent((s) => {
@@ -6519,12 +6642,12 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		flush();
 		resolveLoad = null;
 		switchThread("t1");
-		for (let i = 0; i < 30 && !resolveLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveLoad; i++) await new Promise((r) => setTimeout(r, 5));
 		expect(await pinThread("t1", true)).toBe(true);
 		expect(snapshot(agent).threads.find((t) => t.id === "t1")?.pinned).toBe(true);
 
 		resolveLoad!({ id: "t1", title: "Pin Race Q1", updatedAt: 2000, createdAt: 1000, pinned: false, entries: oldEntries });
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		expect(snapshot(agent).entries.some((e) => e.text === "Pin Race A1")).toBe(true);
 		expect(snapshot(agent).threads.find((t) => t.id === "t1")?.pinned).toBe(true);
 
@@ -6541,20 +6664,20 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		flush();
 		resolveLoad = null;
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t1" });
-		for (let i = 0; i < 30 && !resolveLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveLoad; i++) await new Promise((r) => setTimeout(r, 5));
 		expect(await pinThread("t1", true)).toBe(true);
 		resolveLoad!({ id: "t1", title: "Pin Race Q1", updatedAt: 3000, createdAt: 1000, pinned: false, entries: updatedEntries });
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		expect(snapshot(agent).entries.some((e) => e.text === "Pin Race A2 from Tab 2")).toBe(true);
 		expect(snapshot(agent).threads.find((t) => t.id === "t1")?.pinned).toBe(true);
 
 		// Symmetric unpin case: `await pinThread("t1", false)` resolves first + late load resolves with `pinned: true` -> unpinned (`undefined`) preserved!
 		resolveLoad = null;
 		activeSocket!.push("agentThreadsChanged", { workspaceId: ws.root, action: "save", threadId: "t1" });
-		for (let i = 0; i < 30 && !resolveLoad; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveLoad; i++) await new Promise((r) => setTimeout(r, 5));
 		expect(await pinThread("t1", false)).toBe(true);
 		resolveLoad!({ id: "t1", title: "Pin Race Q1", updatedAt: 4000, createdAt: 1000, pinned: true, entries: updatedEntries });
-		await new Promise((r) => setTimeout(r, 20));
+		await allDelivered();
 		expect(snapshot(agent).threads.find((t) => t.id === "t1")?.pinned).toBeUndefined();
 	});
 
@@ -6591,7 +6714,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		};
 
 		syncWorkspaceThreads(canonical(wsOld.root), wsOld.root);
-		await new Promise((r) => setTimeout(r, 15));
+		await allDelivered();
 		setAgent((s) => {
 			s.activeThreadId = "t1";
 			s.chatSession = "ses-tab1-keep";
@@ -6605,11 +6728,11 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-02, C3-05, C3-10..C3-14)", ()
 		deferOldList = true;
 		resolveOldPeerList = null;
 		activeSocket!.push("agentThreadsChanged", { workspaceId: wsOld.root, action: "save", threadId: "t2" });
-		for (let i = 0; i < 30 && !resolveOldPeerList; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !resolveOldPeerList; i++) await new Promise((r) => setTimeout(r, 5));
 
 		migrateWorkspaceThreadsKey(canonical(wsNew), wsNew);
 		resolveOldPeerList!([]); // stale post-commit old-root reply arrives AFTER workspaceChanged -> opSync !== sync drops it!
-		await new Promise((r) => setTimeout(r, 30));
+		await allDelivered();
 
 		expect(snapshot(agent).activeThreadId).toBe("t1");
 		expect(snapshot(agent).chatSession).toBe("ses-tab1-keep");
@@ -6744,7 +6867,7 @@ describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme A
 
 		// 3. During an active interactive ask(), session binding routes reasoning deltas, permission & form prompts
 		const askPromise = ask("Explain guards", { show: "Explain guards", variant: "high", permissionProfile: "interactive" });
-		for (let i = 0; i < 30 && !finishAsk; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 1000 && !finishAsk; i++) await new Promise((r) => setTimeout(r, 5));
 		activeSocket!.push("agent", { type: "session", data: { sessionID: "ses_live" } });
 		activeSocket!.push("agent", {
 			type: "permission.asked",
@@ -6912,7 +7035,7 @@ describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme A
 
 		servedSettings = { ...servedSettings, agentReasoningVariant: "high" };
 		activeSocket!.push("settingsChanged", {});
-		await new Promise((r) => setTimeout(r, 25));
+		await allDelivered();
 		flush();
 		expect(snapshot(agent).chatSession).toBeNull();
 
@@ -6922,7 +7045,7 @@ describe("ADR 0057 Agent View, Reasoning, Slash Commands, Approvals & 27-Theme A
 		flush();
 		servedSettings = { ...servedSettings, agentUseBackgroundService: true };
 		activeSocket!.push("settingsChanged", {});
-		await new Promise((r) => setTimeout(r, 25));
+		await allDelivered();
 		flush();
 		expect(snapshot(agent).chatSession).toBeNull();
 

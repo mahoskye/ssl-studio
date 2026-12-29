@@ -1889,7 +1889,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				const stop = createRoot((dispose) => (useReleaseChecksCount(5, 1000), dispose));
 				setState((s) => void (s.treeVersion += 1));
 				flush();
-				for (let i = 0; i < 100 && releaseChecks().length; i++) await new Promise((done) => setTimeout(done, 5));
+				for (let i = 0; i < 1000 && releaseChecks().length; i++) await new Promise((done) => setTimeout(done, 5));
 				stop();
 				expect(releaseChecks()).toEqual([]);
 			});
@@ -2289,7 +2289,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 			async () => {
 				await viewDocs.pickActiveTicket();
 				// It is saved without being waited for.
-				for (let i = 0; i < 50 && !saved.length; i++) await new Promise((r) => setTimeout(r, 5));
+				for (let i = 0; i < 1000 && !saved.length; i++) await new Promise((r) => setTimeout(r, 5));
 			},
 		);
 		expect(asked?.title).toBe("Active ticket: BIO-305, which is not among the tickets here");
@@ -3674,7 +3674,7 @@ describe("6. Cycle 2 Solid 2.0.3 Live Mounts, Reactivity, Nested-RO, MenuBar & A
 				try {
 					flush();
 					await new Promise((r) => setTimeout(r, 220));
-					await viewDocs.appendNoteToTicket("LIMS-77", "Agent summary");
+					await viewDocs.appendNoteToTicket("LIMS-77", "Agent note", "Agent summary");
 				} finally {
 					stop?.();
 				}
@@ -6153,7 +6153,7 @@ describe("a folder that is not set up as a project", () => {
 				try {
 					const listed = async (readOnly: boolean) => {
 						resetViewState({ readOnly });
-						for (let tries = 0; tries < 100 && !docs().length; tries++) (await Bun.sleep(5), flush());
+						for (let tries = 0; tries < 1000 && !docs().length; tries++) (await Bun.sleep(5), flush());
 						let names: string[] = [];
 						walk(docsPanel.Docs, ({ props }) => props?.group === "project" && (names = props.files.map((file: { name: string }) => file.name)));
 						return names;

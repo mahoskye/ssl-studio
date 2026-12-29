@@ -64,20 +64,18 @@ describe("the reading view", () => {
 			const { page, told, went } = make();
 			let arrived = 0;
 			// What stands above is higher than it was taken for, once it is drawn.
-			const way = bringInto(page, () => (page.scrollTop < 3000 ? 3400 : 4396), () => arrived++);
+			bringInto(page, () => (page.scrollTop < 3000 ? 3400 : 4396), () => arrived++);
 			run();
-			expect([went, page.scrollTop, arrived, way.stays(), told.size]).toEqual([[[3400, "instant"], [4396, "smooth"]], 4396, 1, true, 0]);
-			page.scrollTop = 4300;
-			expect(way.stays()).toBe(false);
+			expect([went, page.scrollTop, arrived, told.size]).toEqual([[[3400, "instant"], [4396, "smooth"]], 4396, 1, 0]);
 			// Whoever turns the wheel on the way wants to be elsewhere.
 			const other = make();
 			let top = 9000;
-			const left = bringInto(other.page, () => (top += 500), () => arrived++);
+			bringInto(other.page, () => (top += 500), () => arrived++);
 			run(2);
 			other.told.get("wheel")!();
 			const at = other.went.length;
 			run();
-			expect([other.went.length, arrived, left.stays()]).toEqual([at, 1, true]);
+			expect([other.went.length, arrived]).toEqual([at, 1]);
 			// One that is not to be had does not go on for ever.
 			const never = make();
 			const now = performance.now;

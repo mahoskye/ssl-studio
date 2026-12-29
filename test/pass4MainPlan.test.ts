@@ -571,10 +571,13 @@ describe("accepting a build after the chart was changed", () => {
 		await open.onAccept(open.proposed);
 		flush();
 	}
+	const until = async (ok: () => boolean) => {
+		for (let i = 0; i < 5000 && !ok(); i++) await new Promise((r) => setTimeout(r, 1));
+		expect(ok()).toBe(true);
+	};
 	/** The review the last accept opened by itself, for the next script. */
 	async function theNextReview() {
-		await new Promise((r) => setTimeout(r, 25));
-		flush();
+		await until(() => (flush(), review() !== null));
 		return review()!;
 	}
 	/** The plan doc written again for the chart as it now stands, which a rebuild needs: it changes Mark, and no more. */

@@ -64,6 +64,18 @@ describe("reading and printing a plan", () => {
 		expect(parsePlan('{"version":1,"nodes":[{"id":"a","kind":"odd","text":"x"}],"edges":[]}').error).toContain("unknown kind");
 		expect(parsePlan('{"version":1,"nodes":[],"edges":[{"from":"a"}]}').error).toContain('"to"');
 	});
+	test("the reason and the place it gives are the same, as an editor counts lines and columns", () => {
+		const lines = ["{", '  "version": 1,', '  "nodes": [', '    { "id": "n1", "kind": "start", "text": "Dépth; \\"W-02\\"" }', '    { "id": "n2", "kind": "end", "text": "End" }', "  ],", '  "edges": []', "}"];
+		for (const eol of ["\n", "\r\n"]) {
+			const text = lines.join(eol);
+			expect(parsePlan(text)).toEqual({ error: "Not valid JSON: line 5, column 5: A comma or ] is expected here.", at: { line: 5, column: 5 } });
+			const odd = text.replace('" }', '" },').replace('"end"', '"stop"');
+			expect(parsePlan(odd)).toEqual({ error: 'Node n2 has an unknown kind: "stop".', at: { line: 5, column: 1 } });
+			expect(parsePlan(odd.replace('"stop"', '"end"')).error).toBeUndefined();
+		}
+		// Nothing is written yet, or no place is named: there is none to go to.
+		expect([parsePlan("").at, parsePlan('{"version":2,"nodes":[],"edges":[]}').at]).toEqual([undefined, undefined]);
+	});
 });
 
 describe("editing the chart", () => {

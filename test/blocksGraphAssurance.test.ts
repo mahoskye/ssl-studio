@@ -373,9 +373,22 @@ describe("Blocks Model — Projection, Coverage, Raw Spans & Cards", () => {
 		expect(dedentForDisplay("\t\ta;\n\t\t\tb;")).toBe("a;\n\tb;");
 
 		// openingFolds threshold (<=300 keeps procedures open, >300 auto-folds procedures once)
-		const smallFolds = blocksOpeningFolds(root, 120);
+		const smallFolds = blocksOpeningFolds(root, 300);
 		const bigFolds = blocksOpeningFolds(root, 301);
-		expect(bigFolds.length).toBeGreaterThan(smallFolds.length);
+		// Up to 300 lines the banner alone. In a longer file each procedure, and each comment that stands beside them.
+		expect([smallFolds, blocksOpeningFolds(root, 1)]).toEqual([["comment"], ["comment"]]);
+		expect(bigFolds).toEqual(["comment", "doc:procedure:ValidateBatch", "region:Intake/comment", "procedure:ValidateBatch", "procedure:NormalizeCode", "procedure:FormatLabel"]);
+		// The banner is the comment on the first line and no other: one further down is about what stands under it. What is
+		// in a folded procedure is not folded once more, so that it is all there when the procedure is unfolded.
+		const wells = treeFromSyntax([":DECLARE nLevel;", "/* The level of a well;", ":PROCEDURE ReadLevel;", "/* In metres;", "nLevel := 4;", ":ENDPROC;"], [
+			{ kind: "statement", keyword: "DECLARE", range: range1(1, 1) },
+			{ kind: "comment", range: range1(2, 2) },
+			{ kind: "procedure", name: "ReadLevel", range: range1(3, 6), children: [{ kind: "comment", range: range1(4, 4) }, { kind: "statement", range: range1(5, 5) }] },
+		]);
+		const inside = wells.children.find((c) => c.kind === "procedure")!.children;
+		expect(inside.filter((c) => c.kind === "comment" && c.fold)).toHaveLength(1);
+		const shown = (lineCount: number) => blocksOpeningFolds(wells, lineCount);
+		expect([shown(6), shown(301)]).toEqual([[], ["comment", "procedure:ReadLevel"]]);
 
 		const mem: FoldMemory = new Map();
 		expect(openFolds(mem, "/a.ssl", root, 350)).toBe(true);
@@ -1256,7 +1269,7 @@ describe("Call Graph — Loading, Pre-Layout Pairwise, Unfold Gate, Canvas & Imp
 			testScripts: ["Lib/tests/HelpersTest.ssl"],
 			governingDocs: [{ label: "TKT-201: Sample Intake", group: "tickets", path: "/primary/docs/tickets/TKT-201.md", reason: "Referenced in ticket", ticket: "TKT-201" }],
 			schemaTables: [{ name: "SAMPLE_BATCH", path: "/primary/docs/schema/SAMPLE_BATCH.md" }],
-		});
+		}, (path) => path);
 		expect(md).toContain("## Impact Analysis");
 		expect(checkTables(md)).toEqual([]);
 
@@ -1317,7 +1330,7 @@ describe("Cycle 3 Adversarial Pure-Model Ratchets (C3-BG-04, C3-BG-05, C3-BG-08,
 				{ label: "Proto Doc", group: "constructor", path: "/ws/docs/proto.md", reason: "proto" },
 				{ label: "Own Doc", group: "toString", path: "/ws/docs/own.md", reason: "own" },
 			],
-		});
+		}, (path) => path);
 		expect(md).toContain("| 1 | Procedure |");
 		expect(md).toContain("| constructor | Proto Doc (proto) |");
 		expect(md).toContain("| toString | Own Doc (own) |");
@@ -1386,7 +1399,7 @@ describe("Cycle 3 Adversarial Pure-Model Ratchets (C3-BG-04, C3-BG-05, C3-BG-08,
 			targetLabel: "MyTarget\n## Injected Heading\n- spoofed bullet",
 			schemaTables: [{ name: "TBL`ONE\n## FakeTable", path: "docs/schema/T.md\n## EvilPath" }],
 			testScripts: ["tests/Test`One.ssl\n- spoofed test"],
-		});
+		}, (path) => path);
 		const lines = md.split("\n");
 		expect(lines[0]).toBe("## Impact Analysis: MyTarget ## Injected Heading - spoofed bullet");
 		expect(lines.some((l) => l.startsWith("## Injected") || l.startsWith("## FakeTable") || l.startsWith("## EvilPath"))).toBe(false);

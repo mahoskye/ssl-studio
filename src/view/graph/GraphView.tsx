@@ -25,7 +25,7 @@ import { level } from "../../shared/houseStyle";
 import { backend } from "../backend";
 import { linksTo } from "../linksTo";
 import { regionColor } from "../editor/regions";
-import { canonical, documents, folderForPath, isCallGraphScriptPath, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openAtName, openFile, openToSide, primaryFolder, readOnlyFolderForPath, relativeInWorkspace, restartLsp, scriptsChanged, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
+import { canonical, documents, folderForPath, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openAtName, openFile, openToSide, primaryFolder, readOnlyFolderForPath, relativeInWorkspace, restartLsp, scriptsChanged, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { relativeInWorkspace as relativeInWs } from "../../shared/workspaceFile";
 import { canvasMeasure, clearLabels, clearOf, fitShare, fitView, legibleScale, mapArea, nodeClicks, outOfSight, nearest, placeEdgeBadges, recall, remember, reveal, smoothEdgePath, wheelZoom, zoomAt, type Click, type Point } from "./canvas";
@@ -36,11 +36,13 @@ import { Menu, type MenuItem } from "../Menu";
 import { savePicture } from "./picture";
 import { graphHas, registerGraphBridge, setGraphFocusId, setGraphHas } from "./graphBridge";
 import { lspAnswering } from "../lsp/session";
-import { aroundFocus, buildImpactPickTargets, callList, choices, computeImpactAnalysis, formatImpactMarkdown, hasOwnBox, resolveImpactSeedMode, sameStep, dirId, graphIdle, keptFolds, resolveWorkspaceDisplayPath, withoutUnresolved, fold, gather, isFolderEnd, FOLD_ABOVE, foldId, isDir, isFold, RELATION_WORDS, scriptOf, ticketSubgraphFilter, topLabel, uncalledSaid, uncalledScripts, UNRESOLVED, visible, type Direction, type DrawnEdge, type Filter, type FocusLink, type Graph, type ImpactDocSummary, type ImpactNode, type ImpactPickTarget, type ImpactReport, type ListedProc, relationOf, type Relation } from "./model";
+import { aroundFocus, buildImpactPickTargets, callList, choices, computeImpactAnalysis, formatImpactMarkdown, hasOwnBox, impactMarkdownBody, resolveImpactSeedMode, sameStep, dirId, graphIdle, keptFolds, resolveWorkspaceDisplayPath, withoutUnresolved, fold, gather, isFolderEnd, FOLD_ABOVE, foldId, isDir, isFold, RELATION_WORDS, scriptOf, ticketSubgraphFilter, topLabel, uncalledSaid, uncalledScripts, UNRESOLVED, visible, type Direction, type DrawnEdge, type Filter, type FocusLink, type Graph, type ImpactDocSummary, type ImpactNode, type ImpactPickTarget, type ImpactReport, type ListedProc, relationOf, type Relation } from "./model";
 import { asksFirst, chosenKey, layoutGate, openedFoldedNote, openingFolds, openingSize, pictureSize, shownWords, sizeOf, unfoldQuestion, type Chosen, type PictureSize } from "./unfold";
 import { baseName, dirName, joinPath } from "../../shared/paths";
 import { submenuOrInline, type RowMenuEntry } from "../../shared/contextMenu";
 import { byName } from "../../shared/nameOrder";
+import { isDataSourceName } from "../../shared/lexicalTokens";
+import { tabLabels } from "../editor/tabs";
 
 type Box = {
 	id: string;
@@ -206,6 +208,15 @@ export function GraphView() {
 	/** The node the keyboard is on: the one Tab lands on, and the arrow keys move from. */
 	const [current, setCurrent] = createSignal<string | null>(null);
 	const rel = (path: string) => (path === UNRESOLVED ? UNRESOLVED : relativeInWorkspace(path));
+	/** A file as a document names it: the documents of a project are read on every kind of computer. */
+	const inDocument = (path: string) => rel(path).replace(/\\/g, "/");
+	const isWholeScript = (id: string) => id.endsWith("#");
+	const procedureName = (id: string) => id.slice(id.lastIndexOf("#") + 1);
+	/** What an impact is asked of: a script by its place in the project, a procedure with the script it is in. */
+	const impactLabel = (id: string) => {
+		const path = inDocument(id.slice(0, id.lastIndexOf("#")));
+		return isWholeScript(id) ? path : `${procedureName(id)} (${path})`;
+	};
 	const scriptRootFor = (scriptPath: string) => folderForPath(scriptPath)?.path ?? state.workspace?.root;
 	const scriptMatchesRef = (scriptPath: string, ref: string) => codeMatchesRef(scriptPath, ref, scriptRootFor(scriptPath), rel(scriptPath));
 	const governingDocsFor = (allDocs: readonly DocFile[], scriptPath: string, links: readonly { path: string; line?: number }[] = []) =>
@@ -655,7 +666,7 @@ export function GraphView() {
 		// Also include any workspace test scripts in the call graph that directly call a seed script.
 		for (const caller of base.upstream) {
 			if (isTestScript(caller.path)) {
-				testScriptSet.add(rel(caller.path).replace(/\\/g, "/"));
+				testScriptSet.add(inDocument(caller.path));
 			}
 		}
 
@@ -710,7 +721,7 @@ export function GraphView() {
 		}
 		const seed = resolveImpactSeedMode(explicitKey?.trim() || ticketHighlightKey()?.trim() || state.settings.activeTicket?.trim() || "", filter());
 		if (seed.kind === "focus") {
-			runImpactAnalysis([seed.id], focusName() || seed.id);
+			runImpactAnalysis([seed.id], impactLabel(seed.id));
 			return;
 		}
 		const startWs = currentFoldKey();
@@ -741,11 +752,11 @@ export function GraphView() {
 			if (!picked || closed || currentFoldKey() !== startWs || workspaceResetEpoch() !== startEpoch || currentFoldersSig() !== startFolders) return;
 			if (!graph()) return;
 			if (picked.kind === "script") {
-				runImpactAnalysis([`${picked.path}#`], rel(picked.path));
+				runImpactAnalysis([`${picked.path}#`], impactLabel(`${picked.path}#`));
 				return;
 			}
 			if (picked.kind === "proc") {
-				runImpactAnalysis([picked.id], `${picked.name} (${baseName(picked.path)})`);
+				runImpactAnalysis([picked.id], impactLabel(picked.id));
 				return;
 			}
 			key = picked.key;
@@ -781,13 +792,14 @@ export function GraphView() {
 	const copyImpactMarkdown = async () => {
 		const report = impactReport();
 		if (!report) return;
-		const md = formatImpactMarkdown(report);
+		const md = formatImpactMarkdown(report, inDocument);
 		const copied = (await backend.clipboard(md).catch(() => false)) || (await navigator.clipboard?.writeText(md).then(() => true, () => false));
 		notify(copied ? "Copied Impact Analysis Markdown." : "Could not reach the clipboard.", copied ? "info" : "error");
 	};
 
 	const appendImpactToTicket = async () => {
 		const report = impactReport();
+		const asked = impactSeeds();
 		if (!report) return;
 		if (isPrimaryReadOnly()) {
 			const folder = readOnlyFolderForPath(state.workspace?.root) ?? primaryFolder();
@@ -836,7 +848,9 @@ export function GraphView() {
 		if (!key || !stillHere()) return;
 		const { appendNoteToTicket } = await import("../projectDocs");
 		if (!stillHere()) return;
-		await appendNoteToTicket(key, formatImpactMarkdown(report));
+		const [only, ...more] = asked?.ids ?? [];
+		const subject = only && !more.length && !isWholeScript(only) ? procedureName(only) : (report.targetLabel ?? key);
+		await appendNoteToTicket(key, `Impact of ${subject}`, impactMarkdownBody(report, inDocument));
 	};
 
 	const toggleTicketSubgraph = () => {
@@ -938,7 +952,6 @@ export function GraphView() {
 		scriptsChanged.listen(({ path, epoch }) => {
 			if (closed || epoch !== workspaceResetEpoch()) return;
 			if (!untrack(() => state.workspace?.root) || !untrack(() => isInsideWorkspace(path))) return;
-			if (!isCallGraphScriptPath(path)) return;
 			scriptChangeSeq++;
 			if (untrack(graph)) setScriptsStale(true);
 		}),
@@ -1840,7 +1853,7 @@ export function GraphView() {
 								return {
 									value: m,
 									label: baseName(m.path),
-									icon: /\.ds$/i.test(m.path) ? "database" : "file",
+									icon: isDataSourceName(m.path) ? "database" : "file",
 									detail: rel(m.path).replace(/\\/g, "/"),
 									description: plural(procCount, "procedure"),
 								};
@@ -1882,7 +1895,7 @@ export function GraphView() {
 			]);
 			if (!stillHere()) return;
 			const gov = governingDocsFor(docs(), boxPath, links);
-			const isDs = /\.ds$/i.test(boxPath);
+			const isDs = isDataSourceName(boxPath);
 			const OPEN_ITEM = isDs ? "Open data source" : "Open script";
 			const OPEN_SIDE = "Open to the side";
 			const FOCUS_NODE = "Focus callers & callees";
@@ -1963,11 +1976,7 @@ export function GraphView() {
 				if (opener?.isConnected) queueMicrotask(() => nodeEls.get(cursor() ?? "")?.focus());
 			} else if (picked === IMPACT) {
 				const seedId = !target.id || target.kind === "script" || target.kind === "fold" ? `${boxPath}#` : target.id;
-				const label =
-					!target.id || target.kind === "script" || target.kind === "fold"
-						? rel(boxPath)
-						: `${target.label || target.id.slice(target.id.lastIndexOf("#") + 1)} (${baseName(boxPath)})`;
-				runImpactAnalysis([seedId], label);
+				runImpactAnalysis([seedId], impactLabel(seedId));
 			} else if (picked === PATH || picked === RELATIVE || picked === NAME) {
 				const cmds = await import("../commands");
 				if (!stillHere()) return;
@@ -3043,6 +3052,8 @@ export function GraphView() {
 			</Show>
 			<Show when={impactOpen() && impactReport()}>
 				{(report) => {
+					// Two scripts of one name are told apart by the folder, as two tabs are.
+					const fileLabels = createMemo(() => tabLabels(report().affectedScripts, state.workspace));
 					const targetTicket = () => impactSeeds()?.ticketKey?.trim() || state.settings.activeTicket?.trim() || ticketHighlightKey()?.trim() || "";
 					const renderImpactRow = (n: ImpactNode) => (
 						<li
@@ -3085,11 +3096,11 @@ export function GraphView() {
 									overflow: "hidden",
 									"text-overflow": "ellipsis",
 									"white-space": "nowrap",
-									"max-width": "130px",
+									"max-width": "190px",
 								}}
 								title={rel(n.path)}
 							>
-								{baseName(n.path)}
+								{fileLabels().get(n.path) ?? baseName(n.path)}
 							</span>
 							<button
 								type="button"

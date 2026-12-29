@@ -714,15 +714,27 @@ function clipMdText(raw: string, max: number): string {
 	return `${raw.slice(0, Math.max(1, max - 1)).trimEnd()}…`;
 }
 
-function formatImpactTargetCell(node: Pick<ListedProc, "name" | "path">): string {
-	const file = node.path ? node.path.split(/[\\/]/).pop() ?? node.path : "";
-	const name = escapeMdCell(node.name);
-	const cleanFile = escapeMdCell(file);
-	const codeName = formatMdInlineCode(node.name, true);
-	const withFile = cleanFile && cleanFile.toLowerCase() !== name.toLowerCase() ? `${codeName} (${cleanFile})` : codeName;
-	if (withFile.length <= 98) return withFile;
-	const plain = cleanFile && cleanFile.toLowerCase() !== name.toLowerCase() ? `${name} (${cleanFile})` : name;
-	return clipMdText(plain, 94);
+/**
+ * A path that is too long for its place, without some of the folders in its middle. Its first part stays, which is the
+ * name of the project's folder where several are open: two files of one name are told apart by that or by the end.
+ */
+function shortPath(path: string, max: number): string {
+	const [first, ...rest] = path.split("/");
+	if (path.length <= max || rest.length < 2) return path;
+	do rest.shift();
+	while (rest.length > 1 && `${first}/…/${rest.join("/")}`.length > max);
+	return `${first}/…/${rest.join("/")}`;
+}
+
+/** A procedure and the file it is in. What stands for a whole file has only the one name. */
+function formatImpactTargetCell(node: Pick<ListedProc, "name" | "path">, named: (path: string) => string): string {
+	const file = node.path ? escapeMdCell(named(node.path)) : "";
+	const isFile = file.split("/").pop()!.toLowerCase() === escapeMdCell(node.name).toLowerCase();
+	const cell = (name: string, path: string) => (isFile ? formatMdInlineCode(path) : path ? `${formatMdInlineCode(name, true)} (${path})` : formatMdInlineCode(name, true));
+	const whole = cell(node.name, file);
+	if (whole.length <= 98) return whole;
+	const name = clipMdText(sanitizeMdLine(node.name), 50);
+	return clipMdText(cell(name, shortPath(file, 98 - (isFile ? 2 : formatMdInlineCode(name, true).length + 3))), 98);
 }
 
 const IMPACT_KIND_LABEL: Record<string, string> = Object.assign(Object.create(null), {
@@ -744,11 +756,8 @@ const DOC_GROUP_LABEL: Record<string, string> = Object.assign(Object.create(null
 	project: "Project",
 });
 
-/**
- * Formats an `ImpactReport` into crisp, ADR 0008-compliant Markdown
- * (every table has <= 4 columns, headings <= 16 chars, non-last cells <= 20 chars, last cell <= 100 chars).
- */
-export function formatImpactMarkdown(analysis: ImpactReport): string {
+/** What an impact report is about, on one line. */
+function impactTarget(analysis: ImpactReport): string {
 	const rawTarget =
 		analysis.targetLabel?.trim() ||
 		(analysis.seeds.length === 1
@@ -756,12 +765,22 @@ export function formatImpactMarkdown(analysis: ImpactReport): string {
 			: analysis.seedScripts.length === 1
 				? analysis.seedScripts[0]!.split(/[\\/]/).pop() ?? analysis.seedScripts[0]!
 				: `${analysis.seedScripts.length} scripts`);
-	const target = sanitizeMdLine(rawTarget);
+	return sanitizeMdLine(rawTarget);
+}
 
+/**
+ * Formats an `ImpactReport` into crisp, ADR 0008-compliant Markdown
+ * (every table has <= 4 columns, headings <= 16 chars, non-last cells <= 20 chars, last cell <= 100 chars).
+ * `named` says how the project names a file: the report is read by others, on other machines.
+ */
+export function formatImpactMarkdown(analysis: ImpactReport, named: (path: string) => string): string {
+	return `## Impact Analysis: ${impactTarget(analysis)}\n\n${impactMarkdownBody(analysis, named)}`;
+}
+
+/** The report without its heading: a note on a ticket has one of its own. */
+export function impactMarkdownBody(analysis: ImpactReport, named: (path: string) => string): string {
 	const lines: string[] = [
-		`## Impact Analysis: ${target}`,
-		"",
-		`- **Target**: ${target} (${analysis.seeds.length} ${analysis.seeds.length === 1 ? "node" : "nodes"} across ${analysis.seedScripts.length} ${analysis.seedScripts.length === 1 ? "script" : "scripts"})`,
+		`- **Target**: ${impactTarget(analysis)}, ${analysis.seeds.length} ${analysis.seeds.length === 1 ? "node" : "nodes"} across ${analysis.seedScripts.length} ${analysis.seedScripts.length === 1 ? "script" : "scripts"}`,
 		`- **Blast radius**: ${analysis.upstream.length} upstream ${analysis.upstream.length === 1 ? "caller" : "callers"} (${analysis.entryPoints.length} entry ${analysis.entryPoints.length === 1 ? "point" : "points"}), ${analysis.downstream.length} downstream ${analysis.downstream.length === 1 ? "callee" : "callees"}, ${analysis.dataSources.length} data ${analysis.dataSources.length === 1 ? "source" : "sources"} (max ${analysis.maxHops} hops)`,
 		`- **Affected scripts**: ${analysis.affectedScripts.length}`,
 	];
@@ -773,7 +792,7 @@ export function formatImpactMarkdown(analysis: ImpactReport): string {
 		lines.push("| Hop | Role | Caller |", "| --- | --- | --- |");
 		for (const n of analysis.upstream) {
 			const role = n.entryPoint ? "Entry point" : "Caller";
-			lines.push(`| ${n.hop} | ${role} | ${formatImpactTargetCell(n)} |`);
+			lines.push(`| ${n.hop} | ${role} | ${formatImpactTargetCell(n, named)} |`);
 		}
 	}
 
@@ -787,7 +806,7 @@ export function formatImpactMarkdown(analysis: ImpactReport): string {
 		lines.push("| Hop | Kind | Target |", "| --- | --- | --- |");
 		for (const n of downAll) {
 			const kind = Object.hasOwn(IMPACT_KIND_LABEL, n.kind) ? IMPACT_KIND_LABEL[n.kind]! : "Procedure";
-			lines.push(`| ${n.hop} | ${kind} | ${formatImpactTargetCell(n)} |`);
+			lines.push(`| ${n.hop} | ${kind} | ${formatImpactTargetCell(n, named)} |`);
 		}
 	}
 
@@ -796,7 +815,7 @@ export function formatImpactMarkdown(analysis: ImpactReport): string {
 		lines.push("None referenced.");
 	} else {
 		for (const t of analysis.schemaTables) {
-			const cleanPath = t.path ? sanitizeMdLine(t.path) : "";
+			const cleanPath = t.path ? sanitizeMdLine(named(t.path)) : "";
 			lines.push(`- ${formatMdInlineCode(t.name)}${cleanPath ? ` (${cleanPath})` : ""}`);
 		}
 	}

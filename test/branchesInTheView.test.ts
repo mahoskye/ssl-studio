@@ -5,6 +5,7 @@ import { createRoot, flush, snapshot, untrack } from "solid-js";
 import { stashName } from "../src/shared/gitStatus";
 import { DEFAULT_SETTINGS, type GitBranchesResult } from "../src/shared/protocol";
 import { connectTestRpc, dialogs, disconnectTestRpc, documents, files, first, openFile, resetAll, setState, state, textOf, until } from "./viewWithFakeServer";
+import { allAnswered } from "./late";
 
 const { gitCheckoutAtForRepo, gitCreateBranchForRepo, gitMergeBranchForRepo, gitStashForRepo, gitSwitchBranchForRepo, runCommand } = await import("../src/view/commands");
 const { gitRepos, openConflict, refreshGit, showSide } = await import("../src/view/git");
@@ -53,6 +54,22 @@ describe("branches", () => {
 		await gitSwitchBranchForRepo("/ws");
 		expect(offered).toContain("feature/a");
 		expect(called("gitCheckout")).toEqual([["feature/b", "/ws", "origin", false]]);
+	});
+
+	test("[REQ-34] a command that comes before git has said which repositories there are waits for it, and asks which of two is meant", async () => {
+		setState((s) => void (s.workspace = { root: "/ws", name: "ws", folders: ["/ws", "/wells"].map((path) => ({ path, name: path.slice(1), primary: path === "/ws" })) }));
+		flush();
+		const before = first.answers;
+		let answer = (_: unknown) => {};
+		first.answers = (method, args) => (method === "gitRepos" ? new Promise((done) => (answer = done)) : before(method, args));
+		const lists: string[] = [];
+		dialogs.quickPick = ({ title }) => (lists.push(title!), null);
+		const merge = gitMergeBranchForRepo();
+		await allAnswered();
+		expect(lists).toEqual([]);
+		answer(["/ws", "/wells"].map((root) => ({ root, name: root.slice(1), folderRoots: [root], readOnly: false, status: { branch: "main", files: [] } })));
+		await merge;
+		expect(lists).toEqual(["Select repository — Merge Branch"]);
 	});
 
 	test("In a repository without a commit the branch of the same name on the remote can be gone to", async () => {
@@ -286,8 +303,8 @@ test("[REQ-09] A repository with stashes has one row that says how many, and ope
 		walk(props.children);
 	};
 	const settle = async () => {
-		for (let i = 0; i < 6; i++) {
-			await new Promise((done) => setTimeout(done, 2));
+		for (let i = 0; i < 3; i++) {
+			await allAnswered();
 			flush();
 		}
 	};
@@ -367,7 +384,8 @@ test("Whether lines are wrapped is asked of what is in front: a comparison of a 
 	await openReview({ title: "a.ssl", path: "/ws/a.ssl", original: "one\n", proposed: "two\n" } as any);
 	flush();
 	await wrap.run();
-	await new Promise((done) => setTimeout(done, 5));
+	await until(() => called("saveSettings").length > 0);
+	await allAnswered();
 	expect(called("saveSettings").length).toBe(1);
 	expect(said().filter((words) => words.includes("always wrapped")).length).toBe(1);
 });

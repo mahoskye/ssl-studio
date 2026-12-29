@@ -215,6 +215,16 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-28` | Search by letters | Typed name taken | Small letters look for a name; only one with its capitals is first as a new one (`REQ-08`). |
 | `2026-12-28` | Ends like another | The longer was taken | `Rivers.Gauge` is new beside `OldRivers.Gauge`, and is the first in the list (`REQ-08`). |
 | `2026-12-28` | Chart closed | Accepting refused | A build is accepted also when the tab of its chart was closed during the review (`REQ-13`). |
+| `2026-12-28` | Flowchart read in | Cut at a semicolon | Semicolons in a shape or on an arrow are words; lines not understood are named (`REQ-11`). |
+| `2026-12-28` | Open shape read in | Took the next step | A shape whose bracket is missing takes nothing in, and its line is named (`REQ-11`). |
+| `2026-12-28` | Unreadable chart | No place, no keys | `Fix it in the source` goes to the place that the message names (`STATE-01`). |
+| `2026-12-28` | Problem of a chart | Always line 1 | A chart that cannot be read is marked in the line that its message names (`REQ-12`). |
+| `2026-12-28` | Bar of a selection | Over a stage's name | It keeps clear of the chosen steps and of the name of their stage (`REQ-06`). |
+| `2026-12-28` | Query on a chart | Refused, no reason | A `.sql` file is refused with the reason: only a `.ds` file is a data source (`REQ-08`). |
+| `2026-12-28` | Day a test passed | The day in UTC | It has the day of this computer (`REQ-10`). |
+| `2026-12-28` | Mermaid read in | Refused | Steps may stand on the first line, and front matter above the chart (`REQ-11`). |
+| `2026-12-28` | Arrow at a subgraph | One more step | It is at the only step the subgraph begins or ends with; else its line is named (`REQ-11`). |
+| `2026-12-28` | Key in a new chart | Lost | Arrow keys pressed while a chart is still being laid out are taken once it is (`REQ-07`). |
 
 ## 6. Verification & Traceability
 

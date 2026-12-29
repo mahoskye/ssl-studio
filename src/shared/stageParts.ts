@@ -51,12 +51,15 @@ export function partsBetween(before: string, after: string): PartChange[] | null
 }
 
 /**
- * Whether these are the changes between the two texts: all of them made in the one give the other. A diff editor goes on
- * showing the changes of the texts before for a moment, and their line numbers mean other lines in the new ones.
+ * Whether these are the changes between the two texts: each has lines that differ, and all of them made in the one give the
+ * other. A diff editor goes on showing the changes of the texts before for a moment, and their line numbers mean other
+ * lines in the new ones, or one that was just staged and is no change any more.
  */
 export function fitTexts(changes: readonly PartChange[], before: string, after: string): boolean {
+	const [old, now] = [linesOf(before).lines, linesOf(after).lines];
+	const differs = ({ from, fromEnd, to, toEnd }: PartChange) => old.slice(from - 1, fromEnd - 1).join("\n") !== now.slice(to - 1, toEnd - 1).join("\n") || fromEnd - from !== toEnd - to;
 	try {
-		return sameLines(withChanges(before, after, changes), after);
+		return changes.every(differs) && sameLines(withChanges(before, after, changes), after);
 	} catch {
 		return false;
 	}

@@ -6,7 +6,6 @@ import { getSearchQuery, searchPanelOpen } from "@codemirror/search";
 import { Annotation, Facet, StateEffect, StateField, type EditorState, type Text, type Transaction } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import DOMPurify from "dompurify";
-import { marked } from "marked";
 import { linkWritten } from "../../shared/docLinks";
 import { linesWithoutTasks } from "../../shared/markdownBlocks";
 import { insertLinkEdit, toggleCheckboxLines, type UndoChange } from "../../shared/markdownEdit";
@@ -19,7 +18,7 @@ import { dirName, relativePath } from "../../shared/paths";
 import type { DocFile } from "../../shared/protocol";
 import { docs } from "../project";
 import { canonical, state as appState } from "../state";
-import { finishMarkdown, type NameResolver, type TicketRef } from "./markdownHtml";
+import { documentMarkdown, finishMarkdown, type NameResolver, type TicketRef } from "./markdownHtml";
 
 export type HoverTarget =
 	| { kind: "href"; href: string; anchor: HTMLElement }
@@ -1518,8 +1517,8 @@ export function renderInlineHtml(markdown: string, filePath: string, inlineOnly 
 		};
 	};
 	const parsed = inlineOnly
-		? (marked.parseInline(markdown, { async: false, gfm: true, breaks }) as string)
-		: (marked.parse(markdown, { async: false, gfm: true, breaks }) as string);
+		? (documentMarkdown.parseInline(markdown, { async: false, gfm: true, breaks }) as string)
+		: (documentMarkdown.parse(markdown, { async: false, gfm: true, breaks }) as string);
 	const raw = sanitizeRendered(parsed);
 	return finishMarkdown(raw, { tickets, named });
 }

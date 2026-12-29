@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { branchLabel, changeLetter, chosenSaid, commitAsks, commitProblem, GIT_ACTIONS, parseStatus, rowActions, stagedOf, stepUnderWay, unstagedOf } from "../src/shared/gitStatus";
+import { branchLabel, byPath, changeLetter, chosenSaid, commitAsks, commitProblem, GIT_ACTIONS, parseStatus, rowActions, stagedOf, stepUnderWay, unstagedOf } from "../src/shared/gitStatus";
 import { lineChanges } from "../src/shared/lineDiff";
 
 const said = (...entries: string[]) => entries.join("\0") + "\0";
@@ -59,24 +59,37 @@ describe("what git says of the files", () => {
 	test("new, removed and not yet followed", () => {
 		const status = parseStatus(said(`1 A. N... 000000 100644 100644 ${H} ${H} new.ssl`, `1 .D N... 100644 100644 000000 ${H} ${H} gone.ssl`, `1 D. N... 100644 000000 000000 ${H} ${H} staged-gone.ssl`, "? notes.md"));
 		expect(status.files).toEqual([
-			{ path: "new.ssl", staged: "added", unstaged: null },
 			{ path: "gone.ssl", staged: null, unstaged: "deleted" },
-			{ path: "staged-gone.ssl", staged: "deleted", unstaged: null },
+			{ path: "new.ssl", staged: "added", unstaged: null },
 			{ path: "notes.md", staged: null, unstaged: "untracked" },
+			{ path: "staged-gone.ssl", staged: "deleted", unstaged: null },
 		]);
 	});
 
 	test("a name with spaces is the whole of what is left", () => {
 		const status = parseStatus(said(`1 .M N... 100644 100644 100644 ${H} ${H} docs/Due dates and holidays.md`, "? a new file.txt"));
-		expect(status.files.map((file) => file.path)).toEqual(["docs/Due dates and holidays.md", "a new file.txt"]);
+		expect(status.files.map((file) => file.path)).toEqual(["a new file.txt", "docs/Due dates and holidays.md"]);
 	});
 
 	test("a renamed file has the name it had, from the entry after it", () => {
 		const status = parseStatus(said(`2 R. N... 100644 100644 100644 ${H} ${H} R100 src/New name.ssl`, "src/Old name.ssl", "? after.md"));
 		expect(status.files).toEqual([
-			{ path: "src/New name.ssl", staged: "renamed", unstaged: null, from: "src/Old name.ssl" },
 			{ path: "after.md", staged: null, unstaged: "untracked" },
+			{ path: "src/New name.ssl", staged: "renamed", unstaged: null, from: "src/Old name.ssl" },
 		]);
+	});
+
+	test("the files are by path, folder by folder, whatever git said of them first", () => {
+		const changed = (path: string) => `1 .M N... 100644 100644 100644 ${H} ${H} ${path}`;
+		const staged = (path: string) => `1 M. N... 100644 100644 100644 ${H} ${H} ${path}`;
+		const conflict = (path: string) => `u UU N... 100644 100644 100644 100644 ${H} ${H} ${H} ${path}`;
+		const status = parseStatus(said(staged("Rain.ssl"), changed("docs/a1.md"), changed("docs/specs/a.md"), staged("docs-old/a.md"), changed("src/Gauge10.ssl"), changed("src/gauge2.ssl"), conflict("docs/b.md"), "? docs/a0.md", "? docs/a2.md", "? src/Gauge1.ssl", "? wells/", "? AGENTS.md"));
+		// A folder's own files come before the folders in it, and names are ordered as one counts, whatever their capitals.
+		expect(status.files.map((file) => file.path)).toEqual(["AGENTS.md", "Rain.ssl", "docs/a0.md", "docs/a1.md", "docs/a2.md", "docs/b.md", "docs/specs/a.md", "docs-old/a.md", "src/Gauge1.ssl", "src/gauge2.ssl", "src/Gauge10.ssl", "wells/"]);
+		expect([stagedOf(status), unstagedOf(status)].map((files) => files.length)).toEqual([2, 10]);
+		expect(status.files[3]).toEqual({ path: "docs/a1.md", staged: null, unstaged: "modified" });
+		// The backend's paths are whole ones, with \ on Windows.
+		expect(["C:\\w\\src\\b\\x.ssl", "C:\\w\\src\\z.ssl", "C:\\w\\a.md", "C:\\w\\src\\A.ssl"].sort(byPath)).toEqual(["C:\\w\\a.md", "C:\\w\\src\\A.ssl", "C:\\w\\src\\z.ssl", "C:\\w\\src\\b\\x.ssl"]);
 	});
 
 	test("a merge git could not finish is a conflict, not staged", () => {

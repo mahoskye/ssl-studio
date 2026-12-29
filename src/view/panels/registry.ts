@@ -5,6 +5,7 @@ import { createSignal, snapshot } from "solid-js";
 import { hasOutline } from "../../shared/outline";
 import { recall, remember } from "../graph/canvas";
 import { ICON } from "../icons";
+import { keyboardIsGreyed } from "../keyboardHome";
 import { dockedView } from "../layout";
 import { isPlanPath } from "../plan/model";
 import { activeDoc, activePath, focusEditor, onWorkspaceFullReset, planMode, setState, state, workspaceKey, type PanelId } from "../state";
@@ -203,7 +204,7 @@ export function showPanel(id: PanelId, quiet = false) {
 			s.rightView = id;
 			s.settings.layout.left = true;
 		});
-		if (!quiet) setTimeout(() => focusPanel(id), 0);
+		if (!quiet) handOver(id);
 		return;
 	}
 	setNarrowHosted(null);
@@ -212,8 +213,21 @@ export function showPanel(id: PanelId, quiet = false) {
 		s[viewKey(side)] = id;
 		s.settings.layout[side] = true;
 	});
-	// Once the panel is drawn. Asking for a panel that is already showing still takes the keyboard to it.
-	if (!quiet) setTimeout(() => focusPanel(id), 0);
+	// Asking for a panel that is already showing still takes the keyboard to it.
+	if (!quiet) handOver(id);
+}
+
+/**
+ * Takes the keyboard to a panel once it is drawn. Its box can have the keyboard before that, as that of Search has, and
+ * somebody has typed in it by then: with its words chosen now, they would go with the next key.
+ */
+function handOver(id: PanelId) {
+	const box = () => document.querySelector<HTMLInputElement>(`[data-panel="${id}"] [data-autofocus]`);
+	const before = box()?.value;
+	setTimeout(() => {
+		const now = box();
+		if (!now || now !== document.activeElement || now.value === before) focusPanel(id);
+	}, 0);
 }
 
 /**
@@ -243,6 +257,17 @@ export const panelOn = (side: Side): PanelId | null =>
 		PANELS.filter((panel) => sideOf(panel.id) === side && isPanelAvailable(panel.id)).map((panel) => panel.id),
 	);
 
+/** Something was put away: a keyboard that was in it goes to the editor. Not that of a button which is there still, and only greyed out. */
+export const toEditor = () => queueMicrotask(() => (!document.activeElement || document.activeElement === document.body) && !keyboardIsGreyed() && focusEditor());
+
+/** Puts the bottom panel away, by its cross, by its key or by the menu. */
+export function hideBottom() {
+	setState((s) => {
+		s.settings.layout.bottom = false;
+	});
+	toEditor();
+}
+
 /**
  * Shows or hides a side as a part of the window. The keyboard stays where it is, unless it was in the side that
  * went: then it goes to the editor. A side that is open but has no room is brought back, not shut.
@@ -255,7 +280,7 @@ export function toggleSide(side: Side) {
 			setState((s) => {
 				s.settings.layout.left = false;
 			});
-			queueMicrotask(() => (!document.activeElement || document.activeElement === document.body) && focusEditor());
+			toEditor();
 			return;
 		}
 		const target = panelOn("right");
@@ -264,13 +289,14 @@ export function toggleSide(side: Side) {
 	}
 	if (side === "left" && narrowPanels() && narrowHosted() && cur.settings.layout.left && !crowdedOut("left")) {
 		setNarrowHosted(null);
+		toEditor();
 		return;
 	}
 	if (cur.settings.layout[side] && !crowdedOut(side)) {
 		setState((s) => {
 			s.settings.layout[side] = false;
 		});
-		queueMicrotask(() => (!document.activeElement || document.activeElement === document.body) && focusEditor());
+		toEditor();
 		return;
 	}
 	setLastShown(side);

@@ -2,6 +2,7 @@
 // (`git status --porcelain=v2 --branch --show-stash -z`): the branch, and each file that
 // differs, with what is staged for the next commit and what is not. No
 // process and no file system: git's text in, a list out.
+import { byName } from "./nameOrder";
 import { OS } from "./osWords";
 import type { RowMenuEntry } from "./contextMenu";
 
@@ -25,6 +26,8 @@ export type GitFile = {
 	gone?: "here" | "there" | "both";
 	/** For a file in conflict: none of those marks is left in it. It only has to be staged. */
 	settled?: true;
+	/** The folder of the project in whose repository's list it stands: each step on it is that repository's (src/view/git.ts). */
+	root?: string;
 };
 
 export type GitStatus = {
@@ -75,9 +78,20 @@ const BOTH_HAVE_IT = new Set(["UU", "AA"]);
 /** The states of one that only one side still has: by git's two letters, ours first. */
 const GONE: Record<string, GitFile["gone"]> = { DU: "here", UA: "here", UD: "there", AU: "there", DD: "both" };
 
+/** The order of changed files, as VS Code lists them: by path, folder by folder, the files of a folder before the folders in it. */
+export function byPath(one: string, other: string): number {
+	const [a, b] = [one.split(/[\\/]/), other.split(/[\\/]/)];
+	for (let at = 0; ; at++) {
+		const [endsA, endsB] = [at === a.length - 1, at === b.length - 1];
+		if (endsA !== endsB) return endsA ? -1 : 1;
+		const order = byName(a[at]!, b[at]!);
+		if (order || endsA) return order;
+	}
+}
+
 /**
- * git's answer as a status. Lines it does not know are passed over: a newer git may say more. Whether git's marks
- * are left in a file in conflict is for who can read it.
+ * git's answer as a status, its files by path: git lists the new ones after all the others. Lines it does not know are
+ * passed over: a newer git may say more. Whether git's marks are left in a file in conflict is for who can read it.
  */
 export function parseStatus(text: string): GitStatus {
 	const status: GitStatus = { branch: "", detached: false, initial: false, ahead: 0, behind: 0, files: [] };
@@ -133,6 +147,7 @@ export function parseStatus(text: string): GitStatus {
 		} else if (entry.startsWith("? ")) status.files.push({ path: entry.slice(2), staged: null, unstaged: "untracked" });
 	}
 	if (status.detached) status.branch = oid.slice(0, 7);
+	status.files.sort((a, b) => byPath(a.path, b.path));
 	return status;
 }
 

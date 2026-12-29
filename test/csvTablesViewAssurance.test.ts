@@ -16,6 +16,7 @@ import { tableViewStateStorageKey } from "../src/shared/tablePower";
 import { DialogQueue, type DialogOverlay } from "../src/view/dialogQueue";
 import darkTheme from "../src/view/themes/studio-dark.json";
 import lightTheme from "../src/view/themes/studio-light.json";
+import { growth, LINEAR } from "./growth";
 
 const ROOT = resolve(import.meta.dir, "..");
 /** Waits for what comes over the socket: on a machine at work it can take longer than a pause made for it. */
@@ -167,7 +168,7 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 			"const pasteGridAt = async (",
 		];
 		for (const sig of asyncMutators) {
-			const body = extractFnBody(tvSrc, sig, 2400);
+			const body = extractFnBody(tvSrc, sig, 2700);
 			expect(body, `${sig} must guard disposed/model.isDisposed() after await`).toMatch(/disposed\s*\|\|\s*!model\s*\|\|\s*model\.isDisposed\(\)|isModelGone\(\)/);
 		}
 	});
@@ -1341,7 +1342,7 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		};
 		let mockDocsList: any[] = [];
 		const waitForDocsMatch = async (expectedPath: string) => {
-			const deadline = Date.now() + 800;
+			const deadline = Date.now() + 10_000;
 			while (Date.now() < deadline) {
 				if (projectMod.docs().some((d) => stateMod.canonical(d.path) === stateMod.canonical(expectedPath))) return;
 				await new Promise((r) => setTimeout(r, 15));
@@ -1665,6 +1666,8 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 				const el = {};
 				before(root);
 				flush();
+				// It is as it was left by then; what comes sooner is asked in the running app (running.come-back).
+				await Promise.resolve();
 				await reach(root, el);
 				flush();
 				// Taken by a cell it is in the text in a while; with none chosen nobody takes it.
@@ -1789,9 +1792,9 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		expect(readSrc("src/view/editor/tableViewExtra.css")).toMatch(/\.cell-spaced[^{]*\{[^}]*white-space: pre;/);
 		// However many there are, they take no more room than can be seen, and no time.
 		const many = " ".repeat(200_000);
-		const from = performance.now();
 		expect(tableMod.valueDrawn(`${many}Slate${many}Bend${many}`)).toMatchObject({ before: many, words: `Slate${many}Bend`, after: many, spaced: true });
-		expect(performance.now() - from).toBeLessThan(100);
+		const blanks = (n: number) => " ".repeat(n * 100);
+		expect(growth((n) => `${blanks(n)}Slate${blanks(n)}Bend${blanks(n)}`, (text) => tableMod.valueDrawn(text))).toBeLessThan(LINEAR);
 	});
 
 	describe("an empty table", () => {

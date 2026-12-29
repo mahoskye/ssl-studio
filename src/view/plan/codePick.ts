@@ -3,6 +3,7 @@
 // an `Of`, and a chart that says only `Of` means neither.
 import { snapshot, untrack } from "solid-js";
 import { CODE_FILE, scriptCallName } from "../../shared/callPath";
+import { isDataSourceName } from "../../shared/lexicalTokens";
 import { dirName } from "../../shared/paths";
 import { backend } from "../backend";
 import { quickPick, type QuickPickOption } from "../dialogs";
@@ -27,7 +28,7 @@ export const shortProcedureName = (name: string) => name.split(".").slice(-2).jo
 const ofFile = (path: string): QuickPickOption | null => {
 	const rel = relativeInWorkspace(path).replace(/\\/g, "/");
 	if (!CODE_FILE.test(path) || HIDDEN.test(`/${rel}`)) return null;
-	return { label: codeName(path), value: codeName(path), detail: dirName(rel), description: /\.ds(\.txt)?$/i.test(path) ? "data source" : "script", icon: "file-code" };
+	return { label: codeName(path), value: codeName(path), detail: dirName(rel), description: isDataSourceName(path) ? "data source" : "script", icon: "file-code" };
 };
 
 const ofSymbol = (symbol: WorkspaceSymbol): QuickPickOption | null => {

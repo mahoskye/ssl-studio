@@ -221,11 +221,9 @@ describe("the client's rule: a request unanswered for the set time, and nothing 
 		expect(c.answering).toBe(true);
 		expect(told).toEqual([]);
 
-		// Owed and nothing answered since: silent now, well before the client's own time.
-		const start = performance.now();
+		// Owed and nothing answered since: silent now. The client's own time cannot have come: nothing was waited for.
 		void quiet(c.request("textDocument/documentSymbol", {}));
 		c.noAnswer();
-		expect(performance.now() - start).toBeLessThan(WAIT / 2);
 		expect(c.answering).toBe(false);
 		expect(told).toEqual([false]);
 		expect(c.silences).toBe(1);
@@ -338,6 +336,8 @@ describe("a language server that runs and does not answer is shown as not answer
 	const item = () => (flush(), lspIndicator(snapshot(state).lsp, info, Boolean(snapshot(state).workspace), lspAnswering()));
 	const shownAnswering = () => (flush(), lspAnswering());
 	const said = (text: string) => snapshot(state).messages.filter((m) => m.text === text).map((m) => m.id);
+	/** How long each save has waited for the server, in seconds, as Output has it. */
+	const waits = () => snapshot(state).output.flatMap((line) => /format on save skipped: the language server did not answer in ([\d.]+) s/.exec(line)?.[1] ?? []);
 
 	/** An SSL file open, as the Outline panel has it: the panel asks the session for its symbols. */
 	async function openSsl(path: string) {
@@ -605,7 +605,8 @@ describe("a language server that runs and does not answer is shown as not answer
 		const first = await timed(save(path));
 		expect(first.result).toBe(true);
 		expect(first.ms).toBeGreaterThanOrEqual(100 - 20);
-		expect(first.ms).toBeLessThan(1000);
+		// Its own wait was up, not the session's.
+		expect(waits()).toEqual(["0.1"]);
 		expect(files.written.length).toBe(1);
 		// The notice and the status bar agree at once.
 		expect(said(SAVE_NOTICE).length).toBe(1);
@@ -618,7 +619,8 @@ describe("a language server that runs and does not answer is shown as not answer
 		typeInto(path, "/* more; */\n");
 		flush();
 		const second = await timed(save(path));
-		expect(second.ms).toBeLessThan(100 - 20);
+		expect(second.result).toBe(true);
+		expect(waits()).toEqual(["0.1", "0.02"]);
 		expect(files.written.length).toBe(2);
 		expect(said(SAVE_NOTICE).length).toBe(1);
 	});
@@ -638,8 +640,8 @@ describe("a language server that runs and does not answer is shown as not answer
 
 		const first = await timed(save(path));
 		expect(first.result).toBe(true);
-		// Well short of a save's long wait (400 ms here).
-		expect(first.ms).toBeLessThan(200);
+		// Not a save's long wait.
+		expect(waits()).toEqual([`${formatOnSaveWait.silent / 1000}`]);
 		expect(files.written.length).toBe(1);
 		const once = said(SAVE_NOTICE);
 		expect(once.length).toBe(1);

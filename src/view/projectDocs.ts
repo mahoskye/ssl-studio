@@ -5,7 +5,6 @@
 // be undone, and a file that exists is never written over.
 import { OS } from "../shared/osWords";
 import { appMade } from "./editor/appMade";
-import { marked } from "marked";
 import { CATALOG_FILE, catalogBlock, catalogEndMissing, catalogList, catalogStale, catalogUnderOpenFence, closedFences, hasCatalogPlace, withCatalog, type CatalogItem } from "../shared/catalog";
 import { addCsvColumn, csvCell, csvDelimiterForPath, csvRow, parseCsv, type Table } from "../shared/csv";
 import { localDay } from "../shared/dates";
@@ -135,6 +134,7 @@ import { exportPlace, placeSaid } from "./exportPlace";
 import { recall, remember } from "./graph/canvas";
 import { tasks, taskTally, toggleTask } from "../shared/tasks";
 import type { LinkMend } from "../shared/docChecks";
+import { exportedFence } from "../shared/markdownFences";
 import { bareNameTarget, isPictureName, linkFile, linkWritten, ownLinkEdits, rewriteHeadingReferences, withLinkFiles, type LinkEdit } from "../shared/docLinks";
 import { byName } from "../shared/nameOrder";
 import { parsePlan, printPlan, isPlanPath } from "./plan/model";
@@ -151,7 +151,7 @@ import {
 	workText,
 	type WorkTextOptions,
 } from "../shared/workContext";
-import { finishMarkdown, loadKatex } from "./editor/markdownHtml";
+import { documentMarkdown, finishMarkdown, loadKatex } from "./editor/markdownHtml";
 import { linksTo } from "./linksTo";
 import { commentsIn, type InComment } from "./lsp/facts";
 import { activeDoc, activePath, applyText, canonical, changingOnDisk, documents, fileRemoved, fileRenamed, focusEditor, folderForPath, foldersToBrowse, historyChanged, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, isWorkspaceSettingsReadOnly, log, mention, notify, openFile, pathInWorkspace, READ_ONLY_HERE, relativeInWorkspace, revert, save, saveSetting, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
@@ -1530,12 +1530,35 @@ function normalizeMovePairs(rawPairs: readonly { from: string; to: string }[]): 
 		.sort((a, b) => b.fromCanon.length - a.fromCanon.length);
 }
 
-/** Rewrites a single plain (non-URL-encoded) workspace or relative path ref when it falls inside `pairs`. */
+/** What something leads to: as it was, and as it is now. */
+type Led = { from: string; to: string; moved: boolean };
+
+/** What leads to `rest` of a file or folder that was moved is led to that file; one that was renamed is known by the name it had. */
+const ledBy = ({ from, to }: { from: string; to: string }, rest = ""): Led => {
+	const moved = canonical(dirName(from)) !== canonical(dirName(to));
+	return moved ? { from: from + rest, to: to + rest, moved } : { from, to, moved };
+};
+
+/** The names of these files, the first few where there are many. */
+function namesSaid(paths: readonly string[]): string {
+	const names = [...new Set(paths.map(baseName))];
+	const [said, last] = names.length > 3 ? [names.slice(0, 3), `${names.length - 3} more`] : [names.slice(0, -1), names.at(-1)!];
+	return said.length ? `${said.join(", ")} and ${last}` : last;
+}
+
+/** What a question calls that which was led to: by the names it had, and that it has moved where it has. */
+function ledSaid(led: readonly Led[]): string {
+	const many = new Set(led.map((each) => baseName(each.from))).size > 1;
+	return namesSaid(led.map((each) => each.from)) + (led.some((each) => each.moved) ? `, which ${many ? "have" : "has"} moved` : "");
+}
+
+/** Rewrites a single plain (non-URL-encoded) workspace or relative path ref when it falls inside `pairs`. What it leads to is added to `led`. */
 function rewritePlainPathRef(
 	rawRef: string,
 	docPath: string,
 	pairs: readonly NormalizedMovePair[],
 	wsRoot: string,
+	led: Led[],
 ): string | null {
 	const trimmed = rawRef.trim();
 	if (!trimmed || /^(?:https?:|mailto:|#)/i.test(trimmed)) return null;
@@ -1561,7 +1584,9 @@ function rewritePlainPathRef(
 				nextPath = `${leadSlash ? "/" : ""}${rel}`;
 			}
 			const nextFull = `${nextPath}${fragPart}`;
-			return nextFull !== trimmed ? nextFull : null;
+			if (nextFull === trimmed) return null;
+			led.push(ledBy(pair, canonRes.slice(pair.fromCanon.length)));
+			return nextFull;
 		}
 	}
 	return null;
@@ -1598,6 +1623,7 @@ function rewriteRegistryPathsInCsv(
 	regPath: string,
 	pairs: readonly NormalizedMovePair[],
 	wsRoot: string,
+	led: Led[] = [],
 ): { text: string; hits: number } {
 	const parsed = parseCsv(csvText, { prefer: csvDelimiterForPath(regPath) });
 	if (!parsed.header.length || !parsed.rows.length) return { text: csvText, hits: 0 };
@@ -1622,7 +1648,7 @@ function rewriteRegistryPathsInCsv(
 			if (!cell) continue;
 			const raw = cell.text.trim();
 			if (!raw) continue;
-			const nextVal = rewritePlainPathRef(raw, regPath, pairs, wsRoot);
+			const nextVal = rewritePlainPathRef(raw, regPath, pairs, wsRoot, led);
 			if (nextVal && nextVal !== raw) {
 				edits.push({ start: cell.start, end: cell.end, replacement: csvCell(nextVal, parsed.delimiter) });
 			}
@@ -1877,13 +1903,17 @@ async function followPaths(
 
 	const holders = [...new Set(incomingPairs.map((x) => x.link.path))];
 	const where = holders.length === 1 ? relativeTo(wsRoot, holders[0]!) : `${holders.length} documents`;
+	const leadTo = incomingPairs.map(({ link, pair }) => ledBy(pair, link.rest));
+	const own = [...ownByFile.keys()];
 	const said = [
 		incomingCount
 			? madeOf
 				? `${incomingCount === 1 ? "One link" : `${incomingCount} links`} in ${where} ${incomingCount === 1 ? "leads" : "lead"} to ${baseName(primary.from)}, and not to ${baseName(primary.to)}, which was made of it.`
-				: `${incomingCount === 1 ? "One place" : `${incomingCount} places`} in ${where} still ${incomingCount === 1 ? "says" : "say"} the old name, ${baseName(primary.from)}.`
+				: leadTo.some((each) => each.moved)
+					? `${incomingCount === 1 ? "One link" : `${incomingCount} links`} in ${where} ${incomingCount === 1 ? "leads" : "lead"} to ${ledSaid(leadTo)}.`
+					: `${incomingCount === 1 ? "One place" : `${incomingCount} places`} in ${where} still ${incomingCount === 1 ? "says" : "say"} the old name, ${ledSaid(leadTo)}.`
 			: "",
-		ownCount ? `${ownCount === 1 ? "One link" : `${ownCount} links`} in ${baseName(primary.to)} ${ownCount === 1 ? "is" : "are"} written from where it was: ${ownSaid([...ownByFile.values()].flat())}.` : "",
+		ownCount ? `${ownCount === 1 ? "One link" : `${ownCount} links`} in ${namesSaid(own)} ${ownCount === 1 ? "is" : "are"} written from where ${own.length === 1 ? "it was" : "they were"}: ${ownSaid([...ownByFile.values()].flat())}.` : "",
 	]
 		.filter(Boolean)
 		.join(" ");
@@ -1920,7 +1950,7 @@ async function followPaths(
 	}
 	if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
 	setState((s) => { s.treeVersion += 1; });
-	if (done) notify(`${done} ${done === 1 ? "place was" : "places were"} written anew for ${baseName(primary.to)}.`);
+	if (done) notify(`${done} ${done === 1 ? "place was" : "places were"} written anew for ${namesSaid([...leadTo.map((each) => each.to), ...own])}.`);
 	const left = total - done - skippedOrFailed;
 	if (left > 0) notify(`${left} of them ${left === 1 ? "is" : "are"} not where ${left === 1 ? "it was" : "they were"}: the document has changed since. Mend ${left === 1 ? "it" : "them"} in the text.`, "error");
 }
@@ -1943,12 +1973,13 @@ async function followPlanPaths(rawPairs: readonly { from: string; to: string }[]
 	const planDocs = allDocs.filter((d) => d.exists && isPlanPath(d.path) && !isPathReadOnly(d.path));
 	if (!planDocs.length) return;
 
+	const led: Led[] = [];
 	const rewritePlanText = (rawText: string, planPath: string): { nextText: string; hits: number } | null => {
 		const parsed = parsePlan(rawText);
 		if (!parsed.plan) return null;
 		let hits = 0;
 		const plan = parsed.plan;
-		const rewriteRef = (rawRef: string) => rewritePlainPathRef(rawRef, planPath, pairs, wsRoot);
+		const rewriteRef = (rawRef: string) => rewritePlainPathRef(rawRef, planPath, pairs, wsRoot, led);
 
 		const rewriteEntryList = (list: unknown): unknown => {
 			if (!Array.isArray(list)) return list;
@@ -2066,9 +2097,8 @@ async function followPlanPaths(rawPairs: readonly { from: string; to: string }[]
 
 	if (!updates.length || !sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
 	const totalHits = updates.reduce((sum, u) => sum + u.hits, 0);
-	const primary = pairs[0]!;
 	const where = updates.length === 1 ? relativeTo(wsRoot, updates[0]!.path) : `${updates.length} plans`;
-	const said = `${totalHits === 1 ? "One path" : `${totalHits} paths`} in ${where} (targets / scripts / node docs) still ${totalHits === 1 ? "points" : "point"} to ${baseName(primary.from)}.`;
+	const said = `${totalHits === 1 ? "One path" : `${totalHits} paths`} in ${where} (targets / scripts / node docs) still ${totalHits === 1 ? "points" : "point"} to ${ledSaid(led)}.`;
 	const go = updates.length === 1 ? "Update plan" : `Update ${updates.length} plans`;
 	if ((await choose(said, [go])) !== go) return;
 	if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
@@ -2097,7 +2127,7 @@ async function followPlanPaths(rawPairs: readonly { from: string; to: string }[]
 	if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
 	if (written) {
 		setState((s) => { s.treeVersion += 1; });
-		notify(`Updated ${writtenHits} ${writtenHits === 1 ? "path" : "paths"} in ${written} ${written === 1 ? "plan" : "plans"} for ${baseName(primary.to)}.`);
+		notify(`Updated ${writtenHits} ${writtenHits === 1 ? "path" : "paths"} in ${written} ${written === 1 ? "plan" : "plans"} for ${namesSaid(led.map((each) => each.to))}.`);
 	}
 }
 
@@ -2127,11 +2157,12 @@ async function followRegistryPaths(
 	if (!uniqueRegPaths.size) return;
 
 	const updates: { path: string; hits: number }[] = [];
+	const led: Led[] = [];
 	for (const regPath of uniqueRegPaths.values()) {
 		if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
 		const before = await current(regPath);
 		if (before === null) continue;
-		const res = rewriteRegistryPathsInCsv(before, regPath, pairs, wsRoot);
+		const res = rewriteRegistryPathsInCsv(before, regPath, pairs, wsRoot, led);
 		if (res.hits > 0 && res.text !== before) {
 			updates.push({ path: regPath, hits: res.hits });
 		}
@@ -2139,9 +2170,8 @@ async function followRegistryPaths(
 	if (!updates.length || !sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
 
 	const totalHits = updates.reduce((sum, u) => sum + u.hits, 0);
-	const primary = pairs[0]!;
 	const where = updates.length === 1 ? relativeTo(wsRoot, updates[0]!.path) : `${updates.length} registries`;
-	const said = `${totalHits === 1 ? "One path cell" : `${totalHits} path cells`} in ${where} still ${totalHits === 1 ? "references" : "reference"} ${baseName(primary.from)}. Status and notes will be preserved.`;
+	const said = `${totalHits === 1 ? "One path cell" : `${totalHits} path cells`} in ${where} still ${totalHits === 1 ? "references" : "reference"} ${ledSaid(led)}. Status and notes will be preserved.`;
 	const go = updates.length === 1 ? "Update registry" : `Update ${updates.length} registries`;
 	if ((await choose(said, [go])) !== go) return;
 	if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
@@ -2169,7 +2199,7 @@ async function followRegistryPaths(
 	if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
 	if (written) {
 		setState((s) => { s.treeVersion += 1; });
-		notify(`Updated ${writtenHits} ${writtenHits === 1 ? "path cell" : "path cells"} in ${written} ${written === 1 ? "registry" : "registries"} for ${baseName(primary.to)}.`);
+		notify(`Updated ${writtenHits} ${writtenHits === 1 ? "path cell" : "path cells"} in ${written} ${written === 1 ? "registry" : "registries"} for ${namesSaid(led.map((each) => each.to))}.`);
 	}
 }
 
@@ -2210,9 +2240,9 @@ async function followCodeCommentLinks(
 	if (!updates.length || !sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
 
 	const totalHits = updates.reduce((sum, u) => sum + u.count, 0);
-	const primary = pairs[0]!;
+	const led = updates.flatMap(({ hits }) => hits.map(({ link, pair }) => ledBy(pair, link.rest)));
 	const where = updates.length === 1 ? relativeTo(wsRoot, updates[0]!.path) : `${updates.length} code files`;
-	const said = `${totalHits === 1 ? "One comment link" : `${totalHits} comment links`} in ${where} still ${totalHits === 1 ? "references" : "reference"} ${baseName(primary.from)}. Only comments will be edited.`;
+	const said = `${totalHits === 1 ? "One comment link" : `${totalHits} comment links`} in ${where} still ${totalHits === 1 ? "references" : "reference"} ${ledSaid(led)}. Only comments will be edited.`;
 	const go = updates.length === 1 ? "Update comment" : `Update ${totalHits} comments`;
 	if ((await choose(said, [go])) !== go) return;
 	if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
@@ -2240,7 +2270,7 @@ async function followCodeCommentLinks(
 	if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
 	if (written) {
 		setState((s) => { s.treeVersion += 1; });
-		notify(`Updated ${writtenHits} ${writtenHits === 1 ? "comment reference" : "comment references"} across ${written} ${written === 1 ? "file" : "files"} for ${baseName(primary.to)}.`);
+		notify(`Updated ${writtenHits} ${writtenHits === 1 ? "comment reference" : "comment references"} across ${written} ${written === 1 ? "file" : "files"} for ${namesSaid(led.map((each) => each.to))}.`);
 	}
 }
 
@@ -2449,7 +2479,16 @@ async function followNames(rawPairs: readonly { from: string; to: string }[], li
 	if (follow.length) {
 		const holders = [...new Set(follow.map((place) => place.path))];
 		const where = holders.length === 1 ? relativeTo(wsRoot, holders[0]!) : `${holders.length} documents`;
-		const said = `${follow.length === 1 ? "One link by name" : `${follow.length} links by name`} in ${where} no longer ${follow.length === 1 ? "means what it" : "mean what they"} meant, now that ${baseName(primary.from)} is ${baseName(primary.from) === baseName(primary.to) ? `in ${relativeTo(wsRoot, dirName(primary.to)) || "the project's folder"}` : baseName(primary.to)}.`;
+		// The files that the names meant. A name that one of the files took from another document meant neither.
+		const meant = new Set(
+			follow.map(({ name }) => {
+				const path = docByName(name, before, wsRoot)?.path;
+				return pairs.find((p) => (path ? under(path, p.fromCanon) : baseName(p.fromCanon).toLowerCase() === baseName(name).toLowerCase())) ?? primary;
+			}),
+		);
+		const [{ from, to }] = [...meant] as [{ from: string; to: string }];
+		const became = meant.size > 1 ? `${namesSaid([...meant].map((each) => each.from))} have moved` : `${baseName(from)} is ${baseName(from) === baseName(to) ? `in ${relativeTo(wsRoot, dirName(to)) || "the project's folder"}` : baseName(to)}`;
+		const said = `${follow.length === 1 ? "One link by name" : `${follow.length} links by name`} in ${where} no longer ${follow.length === 1 ? "means what it" : "mean what they"} meant, now that ${became}.`;
 		const go = follow.length === 1 ? "Update it" : "Update them";
 		if ((await choose(said, [go])) === go && sameWorkspace(wsRoot, startWsKey, startEpoch)) {
 			let done = 0;
@@ -2482,7 +2521,7 @@ async function followNames(rawPairs: readonly { from: string; to: string }[], li
 			}
 			if (!sameWorkspace(wsRoot, startWsKey, startEpoch)) return;
 			setState((s) => { s.treeVersion += 1; });
-			if (done) notify(`${done} ${done === 1 ? "link by name was" : "links by name were"} written anew for ${baseName(primary.to)}.`);
+			if (done) notify(`${done} ${done === 1 ? "link by name was" : "links by name were"} written anew for ${namesSaid([...meant].map((each) => each.to))}.`);
 			const left = follow.length - done - skippedOrFailed;
 			if (left > 0) notify(`${left} of them ${left === 1 ? "is" : "are"} not where ${left === 1 ? "it was" : "they were"}: the document has changed since. Mend ${left === 1 ? "it" : "them"} in the text.`, "error");
 		}
@@ -4091,8 +4130,8 @@ export async function promoteQuestionToDecision(questionPath: string): Promise<v
 	if (toneOf(doc?.status ?? fm.values.status?.toString()) === "waiting" && !isPathReadOnly(questionPath)) await setStatus(questionPath, "answered");
 }
 
-/** Appends a dated note (e.g. an Agent reply) to a ticket's Markdown document. */
-export async function appendNoteToTicket(key: string, noteMarkdown: string): Promise<void> {
+/** Puts a note at the end of a ticket's document, under a heading that says what it is and of which day: "Agent note" is what the agent wrote. */
+export async function appendNoteToTicket(key: string, what: string, noteMarkdown: string): Promise<void> {
 	if (!ready()) return;
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
@@ -4103,7 +4142,7 @@ export async function appendNoteToTicket(key: string, noteMarkdown: string): Pro
 	const before = await current(target.path);
 	if (before === null || !sameWorkspace(startRoot, startWsKey, startEpoch) || isPrimaryReadOnly() || isPathReadOnly(target.path)) return;
 	const sep = before.endsWith("\n") ? "\n" : "\n\n";
-	const next = `${before}${sep}## Agent note (${today()})\n\n${noteMarkdown.trim()}\n`;
+	const next = `${before}${sep}## ${what} (${today()})\n\n${noteMarkdown.trim()}\n`;
 	try {
 		await put(target.path, next, true);
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
@@ -4867,11 +4906,9 @@ async function rasterizeMermaidPngsForDocx(markdown: string): Promise<Record<str
 			if (new RegExp(`^[ \\t]{0,3}${outerFence.ch}{${outerFence.len},}[ \\t]*$`).test(line)) outerFence = null;
 			continue;
 		}
-		const fenceOpen = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)(?:[ \t]+.*)?$/.exec(line);
-		if (fenceOpen && !(fenceOpen[1]![0] === "`" && line.slice(line.indexOf(fenceOpen[1]!) + fenceOpen[1]!.length).includes("`"))) {
-			const delim = fenceOpen[1]![0]!;
-			const len = fenceOpen[1]!.length;
-			const lang = fenceOpen[2]!.toLowerCase();
+		const fenceOpen = exportedFence(line);
+		if (fenceOpen) {
+			const { delim, len, lang } = fenceOpen;
 			if (lang === "mermaid" || lang === "mmd") {
 				const closeRe = new RegExp(`^[ \\t]{0,3}${delim}{${len},}[ \\t]*$`);
 				const block: string[] = [];
@@ -4915,10 +4952,51 @@ async function rasterizeMermaidPngsForDocx(markdown: string): Promise<Record<str
 	return out;
 }
 
+/**
+ * A formula in MathML with the lines that `\\` ends in it. MathML has a sign for the end of a line that no browser knows,
+ * and all stood in one. A table is drawn: each line is a row of it.
+ */
+function inLines(math: Element | null): Element | null {
+	// One with a number beside it is in a table already.
+	const words = math?.querySelector(":scope > semantics > mrow, :scope > semantics > mtable[width='100%'] > mtr > mtd > mrow");
+	if (!math || !words) return math;
+	/** The parts of each line. A colour, a size or a style goes on to the end of what it is written in: each line has it again. */
+	const linesOf = (box: Element) => {
+		const lines: Element[][] = [[]];
+		for (const part of [...box.children]) {
+			if (part.localName === "mspace" && part.getAttribute("linebreak") === "newline") lines.push([]);
+			else if (part.localName !== "mstyle") lines.at(-1)!.push(part);
+			else
+				for (const [nth, inner] of linesOf(part).entries()) {
+					if (nth) lines.push([]);
+					const style = part.cloneNode() as Element;
+					style.append(...inner);
+					if (inner.length) lines.at(-1)!.push(style);
+				}
+		}
+		return lines;
+	};
+	const lines = linesOf(words).filter((line) => line.length);
+	if (lines.length < 2) {
+		words.replaceChildren(...lines.flat());
+		return math;
+	}
+	const made = (name: string, ...parts: Element[]) => {
+		const element = document.createElementNS("http://www.w3.org/1998/Math/MathML", name);
+		element.append(...parts);
+		return element;
+	};
+	const table = made("mtable", ...lines.map((line) => made("mtr", made("mtd", ...line))));
+	// What stands in a table is drawn small, as it is in a line of text, unless the table says otherwise.
+	if (math.getAttribute("display") === "block") table.setAttribute("displaystyle", "true");
+	words.replaceChildren(table);
+	return math;
+}
+
 export async function renderCleanHtmlForExport(
 	markdown: string,
 	docPath: string,
-	options?: { bundledAnchors?: ReadonlyMap<string, string>; exportDestPath?: string },
+	options?: { bundledAnchors?: ReadonlyMap<string, string>; exportDestPath?: string; copied?: boolean; printed?: boolean },
 ): Promise<string> {
 	const expanded = await expandTransclusionsForExport(markdown, docPath);
 	const rawBody = transformMarkdownFootnotes(frontMatter(expanded).body.replace(/\r\n/g, "\n"), "html");
@@ -4941,11 +5019,9 @@ export async function renderCleanHtmlForExport(
 			rebuilt.push(line);
 			continue;
 		}
-		const fenceOpen = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)(?:[ \t]+.*)?$/.exec(line);
-		if (fenceOpen && !(fenceOpen[1]![0] === "`" && line.slice(line.indexOf(fenceOpen[1]!) + fenceOpen[1]!.length).includes("`"))) {
-			const delim = fenceOpen[1]![0]!;
-			const len = fenceOpen[1]!.length;
-			const lang = fenceOpen[2]!.toLowerCase();
+		const fenceOpen = exportedFence(line);
+		if (fenceOpen) {
+			const { delim, len, lang } = fenceOpen;
 			if (lang === "mermaid" || lang === "mmd") {
 				const closeRe = new RegExp(`^[ \\t]{0,3}${delim}{${len},}[ \\t]*$`);
 				const block: string[] = [];
@@ -4978,7 +5054,7 @@ export async function renderCleanHtmlForExport(
 		rebuilt.push(withWikiImgs);
 	}
 
-	const rawHtml = marked.parse(rebuilt.join("\n"), { async: false, gfm: true }) as string;
+	const rawHtml = documentMarkdown.parse(rebuilt.join("\n"), { async: false, gfm: true }) as string;
 	// Route export HTML through the hardened `sanitizeRendered` policy (strips `<style>`, `<form>`, `background`,
 	// `srcset`, CSS `url(...)`, raw `<svg>`, `<math>`, and unsafe `data:image/svg+xml` payloads; C3-D1).
 	const clean = sanitizeRendered(rawHtml);
@@ -5012,6 +5088,13 @@ export async function renderCleanHtmlForExport(
 	}
 	const box = appMade(document.createElement("div"));
 	box.innerHTML = finished;
+
+	// KaTeX draws a formula with its own styles and letters, which the page has not. Beside that it writes the formula as
+	// MathML, which a browser draws by itself.
+	for (const formula of box.querySelectorAll(".md-math")) {
+		const math = inLines(formula.querySelector(".katex-mathml > math"));
+		if (math) formula.replaceChildren(math);
+	}
 
 	// Replace Codicon Private Use Area glyphs inside `.md-callout-icon` with crisp inline SVG icons for offline HTML & PDF export.
 	const svgIcon = (path: string) =>
@@ -5051,10 +5134,32 @@ export async function renderCleanHtmlForExport(
 		}
 	}
 
+	/** The file that a link leads to. */
+	const fileOf = (href: string) => {
+		const file = linkFile(href);
+		return file.startsWith("/") && wsRoot ? resolvePath(wsRoot, file.slice(1)) : resolvePath(dirName(docPath), file);
+	};
+
+	// What is pasted elsewhere has no document beside it and no headings of its own: only a whole address leads somewhere from there.
+	// What is printed has its headings, but no document beside it either: in a PDF such a link led to the app's own address.
+	if (options?.copied || options?.printed) {
+		for (const link of box.querySelectorAll("a[href]")) {
+			const to = link.getAttribute("href")!.trim();
+			if (options.printed && to.startsWith("#")) continue;
+			const heading = to.indexOf("#");
+			if (options.printed && heading > 0 && linkFile(to) && canonical(fileOf(to)) === canonical(docPath)) {
+				link.setAttribute("href", to.slice(heading));
+				continue;
+			}
+			// The way back from a footnote has no words, only an arrow.
+			if (to.startsWith("#fnref-")) link.remove();
+			else if (!/^(?:[a-z][a-z\d+.-]+:|\/\/)/i.test(to)) link.replaceWith(...link.childNodes);
+		}
+	}
+
 	// Rewrite intra-packet doc links to `#section-slug` anchors and rebase relative workspace `.md`/file links when exported to another folder.
 	if (options?.bundledAnchors?.size || options?.exportDestPath) {
 		const existingIds = new Set(Array.from(box.querySelectorAll<HTMLElement>("[id]")).map((el) => el.id));
-		const srcDir = dirName(docPath);
 		const destDir = options.exportDestPath ? dirName(options.exportDestPath) : "";
 		for (const anchor of box.querySelectorAll<HTMLAnchorElement>("a[href]")) {
 			const rawHref = anchor.getAttribute("href")?.trim() ?? "";
@@ -5063,10 +5168,8 @@ export async function renderCleanHtmlForExport(
 			const filePart = hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref;
 			const fragPart = hashIdx >= 0 ? rawHref.slice(hashIdx + 1) : "";
 			if (!filePart) continue;
-			const decoded = linkFile(filePart);
-			const resolved = decoded.startsWith("/") && wsRoot ? resolvePath(wsRoot, decoded.slice(1)) : resolvePath(srcDir, decoded);
-			const targetCanon = canonical(resolved);
-			const bundledSlug = options.bundledAnchors?.get(targetCanon);
+			const resolved = fileOf(filePart);
+			const bundledSlug = options.bundledAnchors?.get(canonical(resolved));
 			if (bundledSlug) {
 				const targetFrag = fragPart && existingIds.has(fragPart) ? fragPart : bundledSlug;
 				anchor.setAttribute("href", `#${targetFrag}`);
@@ -5231,9 +5334,9 @@ async function rasterizeVectorAndWebpImagesForDocx(markdown: string, baseDocPath
 			if (new RegExp(`^[ \\t]{0,3}${outerFence.ch}{${outerFence.len},}[ \\t]*$`).test(line)) outerFence = null;
 			continue;
 		}
-		const fenceOpen = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)(?:[ \t]+.*)?$/.exec(line);
-		if (fenceOpen && !(fenceOpen[1]![0] === "`" && line.slice(line.indexOf(fenceOpen[1]!) + fenceOpen[1]!.length).includes("`"))) {
-			outerFence = { ch: fenceOpen[1]![0]!, len: fenceOpen[1]!.length };
+		const fenceOpen = exportedFence(line);
+		if (fenceOpen) {
+			outerFence = { ch: fenceOpen.delim, len: fenceOpen.len };
 			continue;
 		}
 		for (const m of line.matchAll(/!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) {
@@ -5251,9 +5354,10 @@ async function rasterizeVectorAndWebpImagesForDocx(markdown: string, baseDocPath
 
 	const { loadImageUrl } = await import("./editor/imageResolve");
 	const out: Record<string, string> = {};
-	const rasterizeUrl = (url: string, isSvg: boolean): Promise<string | null> =>
-		new Promise((resolve) => {
-			const img = new Image();
+	const rasterizeUrl = (url: string, isSvg: boolean): Promise<string> =>
+		new Promise((resolve, reject) => {
+			// Not `new Image()`: while a chart is drawn, here or for this same document, that one takes no address (cmMermaid.ts).
+			const img = document.createElement("img");
 			img.onload = () => {
 				try {
 					const natW = img.naturalWidth || img.width || 800;
@@ -5267,16 +5371,16 @@ async function rasterizeVectorAndWebpImagesForDocx(markdown: string, baseDocPath
 					canvas.width = w;
 					canvas.height = h;
 					const ctx = canvas.getContext("2d");
-					if (!ctx) return resolve(null);
+					if (!ctx) return reject(new Error("there is nothing to draw it on"));
 					ctx.drawImage(img, 0, 0, w, h);
-					const pngUrl = canvas.toDataURL("image/png");
-					const b64 = pngUrl.replace(/^data:image\/png;base64,/i, "");
-					resolve(b64 || null);
-				} catch {
-					resolve(null);
+					const [, b64] = /^data:image\/png;base64,(.+)$/i.exec(canvas.toDataURL("image/png")) ?? [];
+					if (b64) resolve(b64);
+					else reject(new Error("nothing was drawn"));
+				} catch (why) {
+					reject(why);
 				}
 			};
-			img.onerror = () => resolve(null);
+			img.onerror = () => reject(new Error("the file is no picture that can be read"));
 			img.src = url;
 		});
 
@@ -5284,15 +5388,15 @@ async function rasterizeVectorAndWebpImagesForDocx(markdown: string, baseDocPath
 		try {
 			const decoded = linkFile(rawRef);
 			const loaded = await loadImageUrl(decoded, baseDocPath);
-			if (!loaded?.url) continue;
+			if (!loaded?.url) throw new Error("no picture was found there");
 			const isSvg = /\.svg$/i.test(decoded) || loaded.url.startsWith("data:image/svg+xml");
 			const b64 = await rasterizeUrl(loaded.url, isSvg);
-			if (!b64) continue;
 			out[rawRef] = b64;
 			const clean = decoded.replace(/\\/g, "/");
 			if (clean && clean !== rawRef) out[clean] = b64;
-		} catch {
-			// Skip unrasterizable image gracefully.
+		} catch (why) {
+			// The document says where it belongs, and Output why it is not there.
+			log(`${rawRef} is not a picture in the Word document: ${why instanceof Error ? why.message : why}.`, "docs", "warn");
 		}
 	}
 	return out;
@@ -5620,7 +5724,7 @@ export async function exportDocAs(
 		return;
 	}
 
-	const bodyHtml = await renderCleanHtmlForExport(text, path);
+	const bodyHtml = await renderCleanHtmlForExport(text, path, { copied, printed: !copied });
 	if (!stillSame()) return;
 
 	if (format === "html-copy") {
@@ -7690,10 +7794,12 @@ export async function importLegacyDoc(
 		return;
 	}
 
+	// A document finds its pictures in its own folder of the workspace, not in another one.
+	const owner = folderForPath(destDir)?.path ?? startRoot;
 	const configuredAttach = state.settings.attachmentsFolder?.trim();
 	const attachmentsDir = configuredAttach
-		? resolvePath(startRoot, configuredAttach.replace(/\\/g, "/").replace(/^\/+/, ""))
-		: joinPath(docsFolder(), "attachments");
+		? resolvePath(owner, configuredAttach.replace(/\\/g, "/").replace(/^\/+/, ""))
+		: joinPath(canonical(owner) === canonical(startRoot) ? docsFolder() : joinPath(owner, "docs"), "attachments");
 
 	try {
 		let res = await backend.importDocFile({ sourcePath, destDir, attachmentsDir, onConflict: "prompt" });

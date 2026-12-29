@@ -65,6 +65,9 @@ export type WorkspaceFolder = {
 	readOnly?: boolean;
 };
 
+/** A folder in which the system does not tell of every change, and its reason. */
+export type Unwatched = { folder: string; why: string };
+
 export type Workspace = {
 	/** Primary folder's absolute path (always matches the primary folder in `folders`). */
 	root: string;
@@ -76,6 +79,8 @@ export type Workspace = {
 	workspaceFile?: string;
 	/** Ordered list of open folders (always non-empty on live workspaces; exactly one `primary: true`). */
 	folders?: WorkspaceFolder[];
+	/** The folders of which the system does not tell every change another program makes: it takes no more files to watch, or none there. */
+	unwatched?: Unwatched[];
 };
 
 export type WorkspaceGitRepo = {
@@ -292,12 +297,15 @@ export type HistoryStats = {
 	dbBytes: number;
 };
 
+/** What text typed in Settings or Customizations is called by, before its place there: `settings:user:json:/…/settings.json`. */
+export const IN_SETTINGS = "settings:";
+
 /**
  * A document's text that is not on disk, as the app keeps it while its folder is not open (ADR 0042), so that
  * closing the window loses nothing and asks nothing.
  */
 export type KeptText = {
-	/** The file, or `untitled:Name` for a document that has no file yet. */
+	/** The file, `untitled:Name` for a document that has no file yet, or `settings:…` for what is typed in Settings. */
 	path: string;
 	/** The document's text. */
 	text: string;
@@ -593,6 +601,12 @@ export interface BackendApi {
 	files(): Promise<string[]>;
 	/** Sizes in bytes of workspace files (missing ones are left out). */
 	sizes(paths: string[]): Promise<Record<string, number>>;
+	/**
+	 * In the folders that are not watched whole: tells with `fileChanged` of each file that changed since it was looked at
+	 * last, and asks the system once more to tell of them itself. `unwatched` says it when it does. In all folders: tells with
+	 * `folderReplaced` of each that is gone or another one since.
+	 */
+	watchAgain(): Promise<void>;
 	read(path: string): Promise<FileText>;
 	/**
 	 * Writes a file's text, in the encoding it has. Text is not written over a file that is not text, unless
@@ -612,10 +626,14 @@ export interface BackendApi {
 	gitStatus(repoRoot?: string): Promise<GitStatus | null>;
 	/** Git status for every folder/repository in the open workspace (deduplicated by shared repo top-level). */
 	gitRepos(): Promise<WorkspaceGitRepo[]>;
-	/** A file's text in the last commit ("head") or as it is staged ("index"); null when it was not there, or was not text. */
-	gitBase(path: string, from: GitBaseOf): Promise<string | null>;
+	/**
+	 * A file's text in the last commit ("head") or as it is staged ("index"); null when it was not there, or was not text.
+	 * In this and all below that are asked of a file `repoRoot` names the repository that is meant, by a folder of the project in
+	 * it: a file may lie in two, of which one has its folder within the other's. Without it, it is the innermost folder's.
+	 */
+	gitBase(path: string, from: GitBaseOf, repoRoot?: string): Promise<string | null>;
 	/** Recent Git commits touching `path` (following renames). Empty outside a repository. */
-	gitLog(path: string, limit?: number): Promise<GitCommit[]>;
+	gitLog(path: string, limit?: number, repoRoot?: string): Promise<GitCommit[]>;
 	/** Local Git commits whose subject/body mentions `ticketKey`, with changed file paths (ADR 0022). */
 	gitTicketLog(ticketKey: string, limit?: number, repoRoot?: string): Promise<TicketGitCommit[]>;
 	/** The commits since a time (in ms) that renamed or removed files, with only those files, newest first. */
@@ -625,7 +643,7 @@ export interface BackendApi {
 	/** Initializes a new local Git repository in the workspace folder (or `repoRoot`) when none encloses it (ADR 0022). */
 	gitInit(repoRoot?: string): Promise<GitActionResult>;
 	/** A file's text at a specific Git commit SHA (using its path in that commit when renamed). Null when binary or absent. */
-	gitShow(path: string, sha: string, repoPath?: string): Promise<string | null>;
+	gitShow(path: string, sha: string, repoPath?: string, repoRoot?: string): Promise<string | null>;
 	/** Local unified diff (staged or working tree), optionally filtered to specific workspace paths and byte-capped (ADR 0022). */
 	gitDiff(options?: { staged?: boolean; paths?: string[]; maxBytes?: number; repoRoot?: string }): Promise<string>;
 	/** Local Git tags sorted newest first (ADR 0022). */
@@ -641,9 +659,9 @@ export interface BackendApi {
 	/** What the branch that is checked out brings, or another: by its name, or a remote's by its whole one ("refs/remotes/origin/labels"). */
 	gitOwnChanges(repoRoot?: string, of?: string): Promise<GitOwnChanges | null>;
 	/** A file before and after a commit; with `since`, before all that was committed after that one. */
-	gitCommitFile(path: string, sha: string, repoPath?: string, since?: string): Promise<{ before: string | null; after: string | null }>;
+	gitCommitFile(path: string, sha: string, repoPath?: string, since?: string, repoRoot?: string): Promise<{ before: string | null; after: string | null }>;
 	/** Single-line Git blame attribution (`git blame -L line,line --porcelain`). Null outside a repo or on untracked lines. */
-	gitBlameLine(path: string, line: number): Promise<GitBlameLine | null>;
+	gitBlameLine(path: string, line: number, repoRoot?: string): Promise<GitBlameLine | null>;
 	/** Local Git branches sorted with current branch first. Null outside a repository. */
 	gitBranches(repoRoot?: string): Promise<GitBranchesResult | null>;
 	/** Switches to an existing local Git branch. */
@@ -681,11 +699,11 @@ export interface BackendApi {
 	gitAmend(message: string, sha: string, repoRoot?: string): Promise<string>;
 	/** Takes the last commit (`sha`) back, with what it held left staged, and gives its message; refused once a remote has it. */
 	gitUndoCommit(sha: string, repoRoot?: string): Promise<string>;
-	/** Puts files into the next commit as they are now; takes them out of it again. */
-	gitStage(paths: string[]): Promise<void>;
-	gitUnstage(paths: string[]): Promise<void>;
+	/** Puts files into the next commit as they are now; takes them out of it again. Refused where one of them is another repository's than the one that is named. */
+	gitStage(paths: string[], repoRoot?: string): Promise<void>;
+	gitUnstage(paths: string[], repoRoot?: string): Promise<void>;
 	/** Puts chosen lines of a file's changes into the next commit, or takes them out of it. The file in the folder stays as it is (ADR 0087). */
-	gitStageParts(path: string, parts: StageParts): Promise<void>;
+	gitStageParts(path: string, parts: StageParts, repoRoot?: string): Promise<void>;
 	/** Commits what is staged. Says what git said of it, in a line. */
 	gitCommit(message: string, repoRoot?: string): Promise<string>;
 	/** A commit's whole message. */
@@ -694,11 +712,11 @@ export interface BackendApi {
 	 * Lets a file's changes that are not staged go: a followed file goes back to what git has of it, and a file git
 	 * does not follow goes to the trash. The file as it was is kept in its local history first.
 	 */
-	gitDiscard(path: string): Promise<void>;
+	gitDiscard(path: string, repoRoot?: string): Promise<void>;
 	/** Settles a file in conflict with one side of it, whole, and stages it. A text as it was is kept in its local history first. */
-	gitTakeSide(path: string, side: "current" | "incoming"): Promise<void>;
+	gitTakeSide(path: string, side: "current" | "incoming", repoRoot?: string): Promise<void>;
 	/** The two sides of a file in conflict, and which of them the folder holds. Null when it is not in conflict. */
-	gitSides(path: string): Promise<GitSides | null>;
+	gitSides(path: string, repoRoot?: string): Promise<GitSides | null>;
 	/** A picture's bytes, for showing it: its kind ("image/png") and the bytes in base64. */
 	image(path: string): Promise<{ type: string; base64: string }>;
 	/** Saves a binary picture (base64 payload) inside the workspace (e.g. clipboard paste or drag-and-drop into Markdown). */
@@ -773,11 +791,12 @@ export interface BackendApi {
 	 * Keeps the text of documents that is not on disk, and forgets what was kept for the paths in `drop`: those
 	 * saved since, discarded, or closed (ADR 0042). `root` is the folder the documents belong to: the open one, or
 	 * one that was open in this run, since what is typed while another folder is being opened still belongs to the
-	 * folder being left. Done when all of it is written; fails when a text could not be.
+	 * folder being left. Done when all of it is written; fails when a text could not be. With `IN_SETTINGS` as `root`
+	 * it is what is typed in Settings and Customizations, which belongs to no folder and is kept with none open too.
 	 */
 	unsavedKeep(root: string, keep: KeptText[], drop: string[]): Promise<void>;
-	/** The unsaved text kept for the open folder, to be shown again as it was left. */
-	unsavedKept(): Promise<KeptText[]>;
+	/** The unsaved text kept for the open folder, to be shown again as it was left; with `IN_SETTINGS`, what was typed there. */
+	unsavedKept(from?: typeof IN_SETTINGS): Promise<KeptText[]>;
 	/** README.md, AGENTS.md and project.toml, then the Markdown and plans in the project's docs and plans folders. */
 	docs(options?: { templatesFolder?: string }): Promise<DocFile[]>;
 	/** Folders whose doc listing exceeded the deterministic cap, with exact total file counts. */
@@ -961,6 +980,10 @@ export type BackendEvents = {
 	lsp: string;
 	lspState: LspState;
 	fileChanged: { path: string };
+	/** This folder of the project is gone, or another one stands in its place: what is in it now is told of by this alone. */
+	folderReplaced: { path: string };
+	/** Of these folders the system does not tell every change (`Workspace.unwatched`): of none, once they are watched again. */
+	unwatched: { folders: Unwatched[] };
 	agent: { type: string; data: unknown };
 	/**
 	 * The window was asked to close while files had unsaved edits, or while a view may hold text still being typed:

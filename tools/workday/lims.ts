@@ -4,7 +4,7 @@
 import { Database } from "bun:sqlite";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
 
 export type Answer = { ok: boolean; result?: any; error?: string; warnings: string[] };
 
@@ -19,13 +19,16 @@ export function runnerPython(): string {
 	return python;
 }
 
+/** The runner as `python -m ssl_runner`, but without its picture of every table before and after a call. Nothing here
+ *  looks at those pictures, and with ten thousand rows they took two seconds of each call. */
+const QUICK = "import runpy, ssl_runner.evidence as e; e.database_snapshot = lambda connection: {}; runpy.run_module('ssl_runner', run_name='__main__', alter_sys=True)";
 /** Longer than any call of a small project takes: a script that loops is stopped, and says so. */
 const LONGEST_CALL_MS = 60_000;
 type Runner = { ask: (line: string) => Promise<string>; stop: () => void };
 
 /** A runner that stays up and takes one request a line: starting one takes longer than most calls do. */
 function startRunner(): Runner {
-	const run = Bun.spawn([runnerPython(), "-u", "-m", "ssl_runner", "batch"], { cwd: RUNNER, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+	const run = Bun.spawn([runnerPython(), "-u", "-c", QUICK, "batch"], { cwd: RUNNER, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
 	run.unref();
 	const lines = run.stdout.pipeThrough(new TextDecoderStream() as any).getReader() as ReadableStreamDefaultReader<string>;
 	let rest = "";
@@ -68,7 +71,7 @@ async function ask(line: string): Promise<string> {
 	return answer ?? `Stopped after ${LONGEST_CALL_MS / 1000} seconds.`;
 }
 
-/** The scripts and data sources under a folder, by category: the name of the folder each is in. */
+/** The scripts and data sources under a folder, by category: the name of the folder each is in. Several folders stand as in PATH. */
 export function scriptsIn(folder: string): { category: string; name: string; kind: ".ssl" | ".ds"; path: string }[] {
 	const out: ReturnType<typeof scriptsIn> = [];
 	const walk = (at: string) => {
@@ -82,7 +85,7 @@ export function scriptsIn(folder: string): { category: string; name: string; kin
 			}
 		}
 	};
-	walk(folder);
+	for (const one of folder.split(delimiter)) walk(one);
 	return out;
 }
 
@@ -183,7 +186,8 @@ if (import.meta.main) {
 	const [what, name, given] = args;
 	const { LIMS_CODE, LIMS_SETUP, LIMS_DB, LIMS_CLOCK } = process.env;
 	if (!LIMS_CODE || !LIMS_SETUP || !LIMS_DB || !LIMS_CLOCK) throw new Error("lims is started by a working day (tools/workday/README.md).");
-	const setup = readFileSync(LIMS_SETUP, "utf8");
+	// A project that begins with nothing has no tables of its own before somebody writes them.
+	const setup = LIMS_SETUP.split(delimiter).filter((file) => existsSync(file)).map((file) => readFileSync(file, "utf8")).join("\n");
 	const say = (a: Answer) => {
 		console.log(a.ok ? show(a.result) : `Error. ${a.error}`);
 		for (const w of a.warnings) console.log(`warning: ${w}`);

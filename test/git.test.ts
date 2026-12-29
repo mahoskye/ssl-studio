@@ -162,8 +162,8 @@ describe.skipIf(!hasGit)("git, asked about a workspace", () => {
 		expect(await git.follows(file)).toBe(true);
 		await git.stage([file]);
 		expect((await git.status())!.files).toEqual([
-			{ path: twin, staged: null, unstaged: "modified" },
 			{ path: file, staged: "modified", unstaged: null },
+			{ path: twin, staged: null, unstaged: "modified" },
 		]);
 		await git.unstage([file]);
 		expect((await git.status())!.files.find((each) => each.path === file)).toEqual({ path: file, staged: null, unstaged: "modified" });
