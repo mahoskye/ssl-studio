@@ -285,9 +285,12 @@ function notifyMarked(as: "changed" | "gone", paths: readonly string[], text: st
 	if (as === "changed") leavesInTime(nextMessage - 1);
 }
 
-/** For a notice that the language server is not running: so until it runs. */
-export function notifyServerDown(text: string) {
-	notify(text, "error", undefined, () => (state.lsp.state === "running" ? null : text));
+/** That the language server is needed `to` do something and does not run, or is on its way: said until it runs. */
+export function notifyServerDown(to: string) {
+	const starts = () => state.lsp.state === "starting" || state.lsp.state === "restarting";
+	const text = () => (starts() ? `The language server is starting. When it runs, ask again to ${to}.` : `The language server is not running; restart it to ${to}.`);
+	const [first, kind] = untrack(() => [text(), starts() ? "info" : "error"] as const);
+	notify(first, kind, undefined, () => (state.lsp.state === "running" ? null : text()));
 }
 
 /** The number of the notice just given, for whoever may have to take it back. */

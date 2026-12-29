@@ -133,3 +133,17 @@ test("while the language server is yet to be started, the outline says that it i
 	await app.sees("DepthOf", OUTLINE);
 	expect(await said()).toBe("");
 }));
+
+test("Format and Fix All asked for while the language server is yet to be started say that it is starting, and nothing of a restart", inApp({ files: WELLS, env: { SSL_STUDIO_HOLDS_LSP: "1" } }, async (app) => {
+	const notices = async () => (await app.front()).notices.join(" | ");
+	await app.open("Depths.ssl");
+	await app.keys("mod+shift+i");
+	await app.until("Format says something", async () => (await notices()) !== "");
+	expect(await notices()).toContain("The language server is starting. When it runs, ask again to format SSL files.");
+	await app.command("SSL: Fix All");
+	await app.until("so does Fix All", async () => (await notices()).includes("ask again to run SSL Quick Fixes."));
+	expect(await notices()).not.toContain("not running");
+	// Said until it runs, and then it formats.
+	writeFileSync(join(app.base, "lsp-may-start"), "");
+	await app.until("the notices are gone", async () => (await notices()) === "");
+}));

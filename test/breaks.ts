@@ -30982,6 +30982,17 @@ export const breaks: readonly Break[] = [
 	},
 	{
 		task: "write",
+		what: "Format asked for while the language server starts says that it is not running and is to be restarted",
+		spec: "code-editor-lsp-and-formatting",
+		id: "REQ-01",
+		file: "src/view/state.ts",
+		find: 'const starts = () => state.lsp.state === "starting" || state.lsp.state === "restarting";',
+		replace: "const starts = () => false;",
+		test: "test/running.code-follow.test.ts",
+		name: "Format and Fix All asked for while the language server is yet to be started say that it is starting, and nothing of a restart",
+	},
+	{
+		task: "write",
 		what: "On a Mac Cmd+G asks for a line instead of finding the next match",
 		spec: "shell-chrome-menus-and-navigation",
 		id: "REQ-13",
