@@ -1132,6 +1132,18 @@ export function edgeAtLine(text: string, line: number, column?: number): { from:
 	return at ? { from: at.from, to: at.to } : null;
 }
 
+/** What of the plan holds each place of its text: asked for many places, the text is read once. */
+export function heldAt(text: string, plan: Plan): (line: number, column: number) => { node: PlanNode } | { edge: { from: string; to: string } } | null {
+	const { nodes, edges } = scanPlanJson(text);
+	const byId = new Map(plan.nodes.map((node) => [node.id, node]));
+	return (line, column) => {
+		const node = byId.get(entryAt(nodes, line, column)?.id ?? "");
+		if (node) return { node };
+		const edge = entryAt(edges, line, column);
+		return edge ? { edge: { from: edge.from, to: edge.to } } : null;
+	};
+}
+
 /** Where a finding points in the text. */
 export function findingLine(text: string, plan: Plan, finding: Finding): number {
 	const scanned = scanPlanJson(text);

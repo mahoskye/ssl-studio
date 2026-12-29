@@ -765,7 +765,7 @@ describe("6. DOCX Round-Trip, Stakeholder Exports (Q3), Security Caps & Hygiene 
 		expect(html).toContain("<title>Spec</title>");
 	});
 
-	test("[REQ-19][REQ-21][CTR-01]: Q3 Stakeholder Packets & Deployment Manifests stay unclipped/multi-column while Runbook orders FKs and detects drift", () => {
+	test("[REQ-19][REQ-21][CTR-01]: Q3 Stakeholder Packets & Deployment Manifests stay unclipped while Runbook orders FKs and detects drift", () => {
 		const packet = assembleTicketPacketMarkdown({
 			projectName: "LIMS Core",
 			generatedOn: "2026-12-04",
@@ -792,9 +792,8 @@ describe("6. DOCX Round-Trip, Stakeholder Exports (Q3), Security Caps & Hygiene 
 			ticketFiles: [],
 			totalTicketFiles: 0,
 		});
-		// Q3: 6-column registry table and full SHA-256 hash remain intact without ADR 0008 truncation
-		expect(packet).toContain("| path | kind | size | sha256 | status | note |");
-		expect(packet).toContain("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+		// Q3: the row and its full SHA-256 stay whole, on a line of its own: six columns are no table of a document (ADR 0134)
+		expect(packet).toContain("\n- **src/calc_due.ssl** — kind: ssl; size: 128; sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef; status: verified; note: CAB approved\n");
 
 		const runbook = assembleDeploymentRunbook({
 			sqlTables: [
