@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { addAfter, addBranch, addCall, addEnd, addPlanTest, canEnd, checkPlan, checkRefs, connect, duplicateNode, findingLine, hasManualLayout, insertOnEdge, isPlanPath, newPlan, nodeAtLine, nodeLines, parsePlan, planTestsOf, printPlan, removeEdge, removeNode, removePlanTest, renameGroup, resetPlanLayout, reverseEdge, setDecision, setEdgeLabel, setEdgeRoute, setGroup, setGroupOffset, setKind, setNodeOffset, setText, updatePlanTest, type Plan, toEnd } from "../src/view/plan/model";
+import { addAfter, addBranch, addCall, addEnd, addPlanTest, canEnd, checkPlan, checkRefs, connect, duplicateNode, edgeAtLine, findingLine, hasManualLayout, insertOnEdge, isPlanPath, newPlan, nodeAtLine, nodeLines, nodePlace, parsePlan, planTestsOf, printPlan, removeEdge, removeNode, removePlanTest, renameGroup, resetPlanLayout, reverseEdge, setDecision, setEdgeLabel, setEdgeRoute, setGroup, setGroupOffset, setKind, setNodeOffset, setText, updatePlanTest, type Plan, toEnd } from "../src/view/plan/model";
 import { copySteps, pasteSteps } from "../src/view/plan/assist";
 
 const sample = readFileSync(join(import.meta.dir, "../fixtures/workspace/design/Release.plan.json"), "utf8");
@@ -89,13 +89,13 @@ describe("editing the chart", () => {
 		const { plan } = addAfter(newPlan("t"), "n2");
 		expect(flow(plan)).toEqual(["n1>n3", "n3>n2"]);
 	});
-	test("a branch makes a step a decision, labels both ways, and runs to the end", () => {
+	test("a branch makes a step a decision, labels both ways, and ends open", () => {
 		const step = addAfter(newPlan("t"), "n1").plan;
 		const { plan, select } = addBranch(step, "n3")!;
 		expect(plan.nodes.find((n) => n.id === "n3")!.kind).toBe("decision");
-		expect(flow(plan)).toEqual(["n3>n2:yes", "n1>n3", "n3>n4:no", "n4>n2"]);
+		expect(flow(plan)).toEqual(["n3>n2:yes", "n1>n3", "n3>n4:no"]);
 		expect(select).toBe("n4");
-		expect(codes(plan)).toEqual([]);
+		expect(codes(plan)).toEqual(["plan-dead-end"]);
 	});
 	test("more branches get their own labels, and adding after a decision branches", () => {
 		const step = addAfter(newPlan("t"), "n1").plan;
@@ -110,7 +110,7 @@ describe("editing the chart", () => {
 		expect(three.edges.filter((e) => e.from === "n3").map((e) => e.label)).toEqual(["yes", "no", "option 3"]);
 	});
 	test("a process gets an end for each of its outcomes", () => {
-		// The new branch runs to the end that is there, and this one ends by itself.
+		// The step of the new way is open, and gets an end of its own.
 		const step = addAfter(newPlan("t"), "n1").plan;
 		const branched = addBranch(step, "n3")!.plan;
 		const own = addEnd(branched, "n4", "Refused")!;
@@ -125,7 +125,7 @@ describe("editing the chart", () => {
 		expect(addEnd(step, "n2")).toBeNull();
 		// Put on a way, that way ends there, and keeps its words.
 		const cut = insertOnEdge(branched, "n3", "n4", "end", "Refused")!.plan;
-		expect(flow(cut)).toEqual(["n3>n2:yes", "n1>n3", "n3>n5:no", "n4>n2"]);
+		expect(flow(cut)).toEqual(["n3>n2:yes", "n1>n3", "n3>n5:no"]);
 	});
 	test("a step that nothing comes after can become an end, and no other", () => {
 		const branched = addBranch(addAfter(newPlan("t"), "n1").plan, "n3")!.plan;
@@ -164,8 +164,8 @@ describe("editing the chart", () => {
 	test("removing a decision leaves its branches for you to reconnect", () => {
 		const two = addBranch(addAfter(newPlan("t"), "n1").plan, "n3")!.plan;
 		const { plan } = removeNode(two, "n3");
-		expect(flow(plan)).toEqual(["n4>n2"]);
-		expect(codes(plan)).toEqual(["plan-dead-end", "plan-unreachable", "plan-unreachable"]);
+		expect(flow(plan)).toEqual([]);
+		expect(codes(plan)).toEqual(["plan-dead-end", "plan-unreachable", "plan-unreachable", "plan-dead-end"]);
 	});
 	test("connecting labels a decision's new branch, and refuses repeats and loops to itself", () => {
 		const two = addBranch(addAfter(newPlan("t"), "n1").plan, "n3")!.plan;
@@ -313,6 +313,25 @@ describe("between the chart and its text", () => {
 		const line = nodeLines(spread, plan).get("n2")!;
 		expect(spread.split("\n")[line - 1]).toContain('"n2"');
 		expect(nodeAtLine(spread, plan, line + 1)).toBe("n2");
+	});
+	test("in a plan on one line each node and arrow is found by its place in it, and nothing at its beginning", () => {
+		const line = JSON.stringify(plan);
+		const places = plan.nodes.map(({ id }) => nodePlace(line, plan, id)!);
+		expect(places.map((place) => place.line)).toEqual(plan.nodes.map(() => 1));
+		expect(places.map((place) => nodeAtLine(line, plan, place.line, place.column))).toEqual(plan.nodes.map(({ id }) => id));
+		expect([nodeAtLine(line, plan, 1, 1), nodeAtLine(line, plan, 1, line.length + 1)]).toEqual([null, null]);
+		expect(plan.edges.map(({ from, to }) => edgeAtLine(line, 1, line.indexOf(`{"from":"${from}","to":"${to}"`) + 2))).toEqual(plan.edges.map(({ from, to }) => ({ from, to })));
+		// Two in one line of several, and one that begins there and ends further down.
+		const two = '{ "version": 1, "title": "L", "nodes": [\n{ "id": "a", "kind": "start", "text": "A" }, { "id": "b", "kind": "step",\n"text": "B" }, { "id": "c", "kind": "end", "text": "C" }\n], "edges": [] }';
+		const of = parsed(two);
+		expect([nodeAtLine(two, of, 2, 1), nodeAtLine(two, of, 2, 3), nodeAtLine(two, of, 2, 50), nodeAtLine(two, of, 3, 5), nodeAtLine(two, of, 3, 20)]).toEqual(["a", "a", "b", "b", "c"]);
+		// Alone in its line, it is chosen from anywhere in it.
+		const third = nodePlace(sample, plan, "n3")!;
+		expect([third.column, nodeAtLine(sample, plan, third.line, 1), nodeAtLine(sample, plan, third.line, 500)]).toEqual([1, "n3", "n3"]);
+		// The end of a line as Windows writes it is no more of the line than any other.
+		const windows = sample.replaceAll("\n", "\r\n");
+		expect([nodeAtLine(windows, plan, third.line, 1), nodeAtLine(windows, plan, third.line, 500)]).toEqual(["n3", "n3"]);
+		expect([nodePlace(line, plan, "n99"), nodePlace(line, plan, null)]).toEqual([null, null]);
 	});
 	test("a finding points at its node or edge", () => {
 		expect(findingLine(sample, plan, { severity: "warning", code: "x", message: "", node: "n4" })).toBe(nodeLines(sample, plan).get("n4")!);

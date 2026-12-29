@@ -544,7 +544,8 @@ export class CalloutWidget extends WidgetType implements BoxWidget {
 				}
 				return;
 			}
-			appMade(bodyEl).innerHTML = renderInlineHtml(ctrl.bodyMarkdown, ctrl.filePath, false, true);
+			// Its lines are as they are written while they can be edited, and flow together where they are read.
+			appMade(bodyEl).innerHTML = renderInlineHtml(ctrl.bodyMarkdown, ctrl.filePath, false, !ctrl.readMode);
 			hydrateImagesInElement(bodyEl, ctrl.filePath);
 			hydrateMathInElement(bodyEl);
 			void colourCode(bodyEl);

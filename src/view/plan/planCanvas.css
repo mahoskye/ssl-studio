@@ -49,6 +49,37 @@
 	display: none;
 }
 
+/* While a step is being connected: what to do next, in the place of the title. */
+.plan-linking {
+	flex: 0 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-size: var(--text-base);
+	color: var(--strong-fg);
+}
+
+.plan-linking-stop {
+	flex: none;
+	min-height: 22px;
+	padding: 0 var(--space-3);
+	border: 1px solid var(--input-border);
+	border-radius: var(--radius-md);
+	font-size: var(--text-sm);
+	color: var(--fg);
+}
+
+.plan-linking-stop:hover {
+	background: var(--hover);
+	color: var(--strong-fg);
+}
+
+/* The line has the room of what is not asked for meanwhile. Finding a step stays: it can be the one that is meant. */
+.plan-topbar.linking > :is(.plan-dir-switch, .plan-status-menu, .plan-reset-pill, .graph-more) {
+	display: none;
+}
+
 .plan-topbar .graph-find-box {
 	flex: 0 1 190px;
 	min-width: 110px;
@@ -839,22 +870,6 @@
 	box-sizing: border-box;
 }
 
-.plan-hint {
-	position: absolute;
-	top: var(--space-4);
-	left: 50%;
-	transform: translateX(-50%);
-	z-index: 9;
-	padding: var(--space-2) var(--space-5);
-	background: var(--side-bg);
-	color: var(--strong-fg);
-	border: 1px solid var(--accent);
-	border-radius: 999px;
-	font-size: var(--text-md);
-	box-shadow: var(--shadow);
-	white-space: nowrap;
-}
-
 /* --- Palette Design | Assistant Segmented Tabs ------------------------------- */
 
 .plan-palette-tabs {
@@ -1140,11 +1155,11 @@
 	flex: none;
 }
 
-.plan-sel-icon.start {
+.plan-sel-icon.of-start {
 	color: var(--ok);
 }
 
-.plan-sel-icon.end {
+.plan-sel-icon.of-end {
 	color: var(--muted);
 }
 

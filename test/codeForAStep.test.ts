@@ -100,6 +100,8 @@ describe("code for a step of a chart", () => {
 				/** The names in the list as long as nothing is typed, and the number of the row that is chosen. */
 				names: each.each.map((item: any) => item.label) as string[],
 				chosen: () => [...each.each, null].findIndex((_, row) => rowAt(row)["aria-selected"] === "true"),
+				/** Whether a row begins the lines that stand apart from those above it. */
+				apart: (row: number) => Boolean(rowAt(row).class[1]["quick-divide"]),
 				/** The pointer comes to a row, or lies where it was and the list has moved under it. */
 				point: (row: number, moved = true) => (rowAt(row).onMouseMove({ clientX: 5, clientY: (moves += Number(moved)) }), flush()),
 				type: (text: string) => (box.onInput({ currentTarget: { value: text } }), flush()),
@@ -280,6 +282,115 @@ describe("code for a step of a chart", () => {
 		list.type("Main");
 		list.press("Enter");
 		expect(await list.taken()).toBe("main");
+	});
+
+	test("[REQ-09] in any list the lines that lead further stay under what fits, whatever is typed, and take the words along", async () => {
+		const told: string[] = [];
+		const open = (more: object = {}) => {
+			const further = (typed: string) => void told.push(typed);
+			const items = [
+				...["main", "gauges/river"].map((label) => ({ label, value: label })),
+				{ label: "Create new branch…", value: "new", detail: "From where the folder stands now", further },
+				{ label: "Switch to a commit…", value: "commit", further, meant: (typed: string) => /^[0-9a-f]{7,40}$/i.test(typed) },
+				{ label: "Merge…", value: "merge" },
+			];
+			return shownFor(own.quickPick({ title: "Switch to", items, ...more }));
+		};
+		/** What the rows of the list are for what is typed, from the top, and the words that the last of them is told. */
+		const rows = async (typed: string, more?: object) => {
+			const names: (string | null)[] = [];
+			for (let row = 0; row < 6; row++) {
+				told.length = 0;
+				const list = await open(more);
+				if (typed) list.type(typed);
+				list.press(...Array(row).fill("ArrowDown"), "Enter");
+				const name = await list.taken();
+				if (name === names.at(-1)) break;
+				names.push(name);
+			}
+			return [names, told.splice(0)];
+		};
+		expect(await rows("")).toEqual([["main", "gauges/river", "new", "commit", "merge"], []]);
+		expect(await rows("river")).toEqual([["gauges/river", "new", "commit"], ["river"]]);
+		// Nothing fits: they are the way on, and the one that is meant is the first of them.
+		expect(await rows(" tide 2 ")).toEqual([["new", "commit"], ["tide 2"]]);
+		expect(await rows("2B03c21")).toEqual([["commit", "new"], ["2B03c21"]]);
+		// Looked for by its own name, a line has nothing to take along. What stands beside the name is not its name.
+		expect(await rows("new")).toEqual([["new", "commit"], ["new"]]);
+		told.length = 0;
+		const list = await open();
+		list.type("new br");
+		list.press("Enter");
+		expect([await list.taken(), told]).toEqual(["new", [""]]);
+		expect(await rows("stands")).toEqual([["new", "commit"], ["stands"]]);
+		// They stand apart from what fits, also where one of them fits as well, and not from each other.
+		expect(await rows("mm")).toEqual([["commit", "new"], ["mm"]]);
+		for (const [typed, apart] of [["river", [false, true, false]], ["tide 2", [false, false, false]], ["mm", [false, false, false]], ["m", [false, false, true]]] as const) {
+			const shown = await open();
+			shown.type(typed);
+			expect([typed, [0, 1, 2].map(shown.apart)]).toEqual([typed, [...apart]]);
+			await shown.taken();
+		}
+		// A list may open with words in its box, as if they had been typed.
+		expect(await rows("", { value: "tide" })).toEqual([["new", "commit"], ["tide"]]);
+	});
+
+	test("[REQ-09] the box that such a line leads to begins with what was typed in the list", async () => {
+		const { newRegistry, newTicket } = await import("../src/view/projectDocs");
+		const { insertImageInteractive } = await import("../src/view/templater");
+		const { docs, useProject } = await import("../src/view/project");
+		const { commands } = await import("../src/view/commands");
+		const { openFile } = await import("../src/view/state");
+		first.answers = (method) => (method === "read" ? { text: "# Rain\n", mtime: 1, binary: false } : method === "docs" ? [{ path: "/ws/docs/tickets/WL-7.md", name: "WL-7.md", group: "tickets", exists: true, ticket: "WL-7" }] : method === "files" ? [] : undefined);
+		const asked: string[] = [];
+		let words = "Rain gauges";
+		dialogs.ask = (prompt: string, initial?: string) => (/^(The ticket's key|WL-9: its title)/.test(prompt) ? "WL-9" : (asked.push(`${prompt}: ${initial}`), null));
+		dialogs.quickPick = ({ items }: any) => {
+			const on = items.findLast((item: any) => item.further);
+			return on ? (on.further(words), on.value) : items[0].value;
+		};
+		const stop = createRoot((end) => (useProject(), end));
+		try {
+			flush();
+			await until(() => docs().length === 1);
+			await openFile("/ws/docs/rain.md");
+			await newRegistry();
+			await commands.find(({ id }) => id === "set-doc-status")!.run();
+			await until(() => asked.length === 2);
+			words = "wl-5";
+			await newTicket();
+			words = "https://example.org/tides.png";
+			await insertImageInteractive();
+			// No address yet: the box has the beginning of one, as without the list.
+			words = "tides";
+			await insertImageInteractive();
+			expect(asked).toEqual(["What the registry lists, in a word or two: Rain gauges", "New status: Rain gauges", "WL-9: parent epic/ticket key (leave empty for none): wl-5", "WL-9: a link to the ticket (leave empty for none): undefined", "Image URL (https://…): https://example.org/tides.png", "Image URL (https://…): https://"]);
+		} finally {
+			stop();
+		}
+	});
+
+	test("[REQ-09] a file is looked for with the words that were typed in the list before", async () => {
+		first.answers = (method) => (method === "files" ? ["/ws/schema/tides.sql", "/ws/schema/wells.sql"] : method === "list" ? [] : undefined);
+		const picked = own.browseWorkspaceFile({ title: "Choose a SQL/DDL file to document", root: "/ws", query: "tides" });
+		await until(() => own.currentDialogOverlay() !== null);
+		const [files, end] = createRoot((end) => [own.createFileBrowserState(own.currentDialogOverlay() as any), end] as const);
+		await until(() => files.rows().some((row) => row.kind === "file"));
+		expect([files.query(), files.rows().map((row) => row.label)]).toEqual(["tides", ["tides.sql"]]);
+		files.activate(files.rows()[0]);
+		expect((await picked)!.rel).toBe("schema/tides.sql");
+		end();
+	});
+
+	test("[REQ-09] with no folder of that name another one can still be added to the workspace", async () => {
+		const { manageWorkspaceFoldersCommand } = await import("../src/view/commands");
+		let shown: any;
+		dialogs.quickPick = (options: any) => ((shown = options), null);
+		await manageWorkspaceFoldersCommand();
+		const list = await shownFor(own.quickPick<string>({ title: shown.title, items: shown.items }));
+		list.type("tides");
+		list.press("Enter");
+		expect(await list.taken()).toBe("__add__");
 	});
 
 	test("the list opens on the code that the step has", async () => {

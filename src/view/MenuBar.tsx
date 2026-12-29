@@ -1225,6 +1225,7 @@ export function MenuBar() {
 							<button
 								type="button"
 								class="title-nav-btn"
+								data-steps=""
 								disabled={!canGo(-1)}
 								title={`Go Back${keysFor("go-back") ? ` (${keysFor("go-back")})` : ""}`}
 								aria-label={`Go Back${keysFor("go-back") ? ` (${keysFor("go-back")})` : ""}`}
@@ -1235,6 +1236,7 @@ export function MenuBar() {
 							<button
 								type="button"
 								class="title-nav-btn"
+								data-steps=""
 								disabled={!canGo(1)}
 								title={`Go Forward${keysFor("go-forward") ? ` (${keysFor("go-forward")})` : ""}`}
 								aria-label={`Go Forward${keysFor("go-forward") ? ` (${keysFor("go-forward")})` : ""}`}

@@ -59,6 +59,8 @@ test("with CRLF in the files and LF in git, as on Windows, a change is staged an
 	await app.click("Stage change");
 	const staged = readings({ 60: "/* Sixty;\r\n/* And a half;" });
 	await app.until("the second change is staged", () => inGit(`:${RAIN}`, staged));
+	// With a part above it the list is another one, and its rows are further down.
+	await app.lists("Staged Changes: Rain.ssl src/v1.2 M | Changes: wells.csv registry M, Rain.ssl src/v1.2 M");
 	await onRow(app, "Changes", "wells.csv", "Stage wells.csv");
 	await app.lists("Staged Changes: wells.csv registry M, Rain.ssl src/v1.2 M | Changes: Rain.ssl src/v1.2 M");
 	await app.click("Commit message");
@@ -161,6 +163,32 @@ test("a commit asks about what is not saved and not staged, keeps its words when
 	await app.until("the commit is there", () => app.git("log", "-1", "--format=%B") === "WL-7: All wells are on the list now");
 	await app.lists("Changes: AGENTS.md M");
 	expect([await message(app), has(app, "HEAD:src/Reports/Weekly.ssl", `${REPORT}/* All wells;\n`), app.git("show", "--name-only", "--format=", "HEAD")]).toEqual(["", true, "src/Reports/Weekly.ssl"]);
+}));
+
+test("a commit that was refused is made as soon as its words are put right, also while the files are still being read again", inApp({ files: WELLS, git: true, before: (folder) => {
+	writeFileSync(join(folder, ".git/hooks/commit-msg"), '#!/bin/sh\ngrep -q "^WL-" "$1" && exit 0\necho "Begin with the key of a ticket" >&2\nexit 1\n', { mode: 0o755 });
+	appendFileSync(join(folder, "AGENTS.md"), "More\n");
+} }, async (app) => {
+	await app.keys("mod+alt+g");
+	await onRow(app, "Changes", "AGENTS.md", "Stage AGENTS.md");
+	await app.lists("Staged Changes: AGENTS.md M");
+	await app.click("Commit message");
+	await app.type("More");
+	// From now on git says nothing but what comes of a commit.
+	await app.measure(`(() => {
+		const send = WebSocket.prototype.send, held = [];
+		WebSocket.prototype.send = function (text) { return /"method":"git(?!Commit")/.test(String(text)) ? void held.push([this, text]) : send.call(this, text); };
+		window.asks = () => { WebSocket.prototype.send = send; for (const [socket, text] of held) send.call(socket, text); };
+	})()`);
+	await app.keys("mod+enter");
+	await app.until("the refusal is said", async () => (await app.front()).notices.some((each) => each.includes("Begin with the key of a ticket")));
+	await app.keys("mod+a");
+	await app.type("WL-7 More");
+	await app.keys("mod+enter");
+	await app.until("the commit is there", () => app.git("log", "-1", "--format=%s") === "WL-7 More");
+	await app.measure("window.asks()");
+	await app.until("the box is empty", async () => (await message(app)) === "");
+	expect((await app.front()).notices).toEqual(["ERROR Not committed. git said: Begin with the key of a ticket"]);
 }));
 
 test("the last commit takes what is staged and other words, and is undone with its changes staged, until the remote has it", inApp({ files: WELLS, git: true, before: (folder, git) => {

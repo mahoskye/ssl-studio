@@ -48,6 +48,8 @@ export type ActivePlanBridge = {
 	triggerScheduledBuild: (scope: ScheduledBuildScope) => void;
 	openAssistant: () => void;
 	setPlanField: (field: "title" | "goal" | "ticket", value: string) => void;
+	/** Asks for the plan's ticket out of those of the project. */
+	chooseTicket: () => Promise<void>;
 	setTargets: (value: string) => void;
 	addTestCase: (input: PlanTestInput) => void;
 	updateTestCase: (id: string, patch: PlanTestPatch) => void;

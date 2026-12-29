@@ -4,6 +4,7 @@
 // on the overlay, and makes the rest of the app inert meanwhile.
 import { createSignal, onSettled } from "solid-js";
 import { dynamic, Portal, type JSX } from "@solidjs/web";
+import { bringKeyboardTo, keyboardPlace } from "./keyboardHome";
 import { rowMenuOpen } from "./panels/RowMenu";
 
 type Open = {
@@ -194,6 +195,7 @@ export function Modal(props: {
 	children: JSX.Element;
 }) {
 	let previous: HTMLElement | null = null;
+	let place: ReturnType<typeof keyboardPlace> | null = null;
 	let overlay: HTMLDivElement | undefined;
 	let dialog: HTMLElement | undefined;
 	const entry: Open = { overlay: () => overlay, dialog: () => dialog, list: () => Boolean(props.top && props.asked), close: () => props.onClose(), key: (e) => props.onKey?.(e) };
@@ -201,6 +203,7 @@ export function Modal(props: {
 	onSettled(() => {
 		// Capture what had the keyboard after any outgoing modal's cleanup has restored focus, right before this modal takes it.
 		previous = typeof document !== "undefined" && document.activeElement instanceof HTMLElement ? lentBy(document.activeElement) : null;
+		place = previous && previous !== document.body ? keyboardPlace(previous) : null;
 		stack.push(entry);
 		setDepth(stack.length);
 		syncIsolation();
@@ -221,7 +224,7 @@ export function Modal(props: {
 			if (!previous || previous === document.body || (typeof document !== "undefined" && document.activeElement !== previous)) {
 				const nextTop = stack[stack.length - 1]?.dialog();
 				if (nextTop && nextTop.isConnected) nextTop.focus();
-				else focusFallback();
+				else if (!place || !bringKeyboardTo(place)) focusFallback();
 			}
 		};
 	});

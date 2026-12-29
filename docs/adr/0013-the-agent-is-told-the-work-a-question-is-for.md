@@ -1,6 +1,8 @@
 # ADR 0013: The agent is told the work a question is for
 
-**Status:** Accepted
+**Status:** Accepted; one point superseded by
+[ADR 0126](0126-one-rule-says-which-ticket-is-at-work.md)
+(which ticket is at hand for the chat)
 **Date:** 2026-11-18
 **Decided by:** the user asked for tickets and the tickets related to them to
 drive the work (2026-11-18). What is sent, how much and when is drafted here

@@ -31,6 +31,7 @@ import { canonical, documents, folderForPath, notify, onWorkspaceFullReset, open
 import { safeDecodeUriComponent } from "../panels/markdownBridge";
 import { currentThemeVersion } from "../themes/themes";
 import { inBoxes } from "./cmBlockBox";
+import { flowChosen, flowed, flowFacet, goesOnAbove, softBreaks } from "./cmFlow";
 import { followBoxes } from "./cmFollowBoxes";
 import { CalloutWidget } from "./cmLiveCallout";
 import { MermaidLivePreviewWidget, MermaidWidget } from "./cmMermaid";
@@ -103,7 +104,8 @@ function searchMatchesBlock(state: EditorState, from: number, to: number): boole
 		const slice = state.sliceDoc(from, to);
 		if (q.regexp) {
 			try {
-				return new RegExp(q.search, q.caseSensitive ? "" : "i").test(slice);
+				// As CodeMirror reads it.
+				return new RegExp(q.search, q.caseSensitive ? "mu" : "imu").test(slice);
 			} catch {
 				return false;
 			}
@@ -2012,6 +2014,25 @@ export const liveBlockField = StateField.define<DecorationSet>({
 	provide: (f) => EditorView.decorations.from(f, inBoxes),
 });
 
+/** In the reading view, the ends of the lines that a paragraph is only wrapped at in the file (ADR 0124). */
+function buildFlow(state: EditorState): DecorationSet {
+	if (!state.facet(readOnlyModeFacet)) return Decoration.none;
+	const blocks = state.field(liveBlockField, false);
+	const drawnApart = (from: number, to: number) => {
+		let apart = false;
+		blocks?.between(from, to, (_, __, { spec }) => void (apart ||= Boolean(spec.widget || spec.block)));
+		return apart;
+	};
+	return flowed(softBreaks(state, (above, below) => drawnApart(above.from, below.to), frontmatterRange(state)?.to));
+}
+
+export const flowField = StateField.define<DecorationSet>({
+	create: buildFlow,
+	update: (value, tr) =>
+		tr.docChanged || tr.reconfigured || syntaxTree(tr.startState) !== syntaxTree(tr.state) || tr.startState.field(liveBlockField, false) !== tr.state.field(liveBlockField, false) ? buildFlow(tr.state) : value,
+	provide: (f) => [EditorView.decorations.from(f), EditorView.decorations.compute([f, "selection"], (state) => flowChosen(state, state.field(f))), flowFacet.from(f)],
+});
+
 // --- Inline ViewPlugin (viewport-scoped token-level reveal) ------------------
 
 function buildInlineDecorations(view: EditorView): DecorationSet {
@@ -2230,6 +2251,12 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 					return false;
 				}
 
+				// The mark of a line that is ended on purpose. Two blanks there are not seen either.
+				if (node.name === "HardBreak" && state.facet(readOnlyModeFacet) && state.sliceDoc(node.from, node.from + 1) === "\\") {
+					hideOrDim(node.from, node.from + 1, false);
+					return false;
+				}
+
 				// ATX Headings H1..H6 (tag with deduplicated heading anchor id & hover `#` copy-link widget)
 				const hMatch = /^ATXHeading([1-6])$/.exec(node.name);
 				if (hMatch) {
@@ -2376,9 +2403,11 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 			const line = state.doc.line(lineNum);
 			if (line.from <= fmEnd || isBlockSkipped(line.from, line.to)) continue;
 			const text = line.text;
+			// It is drawn on the line above: that one's marks are the marks of both, and "14. of May" is no item of a list.
+			const goesOnThere = goesOnAbove(state, line);
 
 			// Blockquotes (excluding callouts handled as blocks)
-			const qMatch = QUOTE_RE.exec(text);
+			const qMatch = goesOnThere ? null : QUOTE_RE.exec(text);
 			if (qMatch && !parseCalloutHeader(text)) {
 				decos.push(Decoration.line({ class: "cm-md-quote-line" }).range(line.from));
 				const revealed = selectionTouches(state, line.from, line.to);
@@ -2386,7 +2415,7 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 			}
 
 			// Unordered bullets, ordered lists, and task checkboxes with exact hanging-indent alignment
-			const listInfo = parseListLine(text);
+			const listInfo = goesOnThere ? null : parseListLine(text);
 			if (listInfo) {
 				const prefixFrom = line.from + listInfo.quoteLen;
 				const prefixTo = line.from + listInfo.markerTo;
@@ -2429,7 +2458,7 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
 			}
 
 			// The next line of an item, wrapped by hand: under the item's text, as its own wrapped lines are.
-			const goesOn = listInfo || qMatch ? null : continuesItem(text, (up) => (lineNum - up >= 1 && state.doc.line(lineNum - up).from > fmEnd ? state.doc.line(lineNum - up).text : undefined));
+			const goesOn = goesOnThere || listInfo || qMatch ? null : continuesItem(text, (up) => (lineNum - up >= 1 && state.doc.line(lineNum - up).from > fmEnd ? state.doc.line(lineNum - up).text : undefined));
 			if (goesOn) {
 				const textFrom = line.from + goesOn.wsLen;
 				const raw = selectionTouches(state, line.from, textFrom - 1);

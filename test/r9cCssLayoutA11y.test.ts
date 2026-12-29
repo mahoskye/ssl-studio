@@ -227,7 +227,6 @@ describe("R9C strict Z-index hierarchy across all stylesheets, cmTheme.ts & cmCo
 		const zPlanControls = zIndexOf(planCanvasCss, /\.plan-float-controls\s*\{/);
 		const zPictureMap = zIndexOf(planCanvasCss, /\.plan \.picture-map\s*\{/);
 		const zPlanFloatBar = zIndexOf(planCanvasCss, /\.plan-float-bar\s*\{/);
-		const zPlanHint = zIndexOf(planCanvasCss, /\.plan-hint\s*\{/);
 		const zPlanPathBar = zIndexOf(planCanvasCss, /\.plan-path-bar\s*\{/);
 		const zPlanKeys = zIndexOf(styleCss, /\.plan-keys\s*\{/);
 		const zPlanEdit = zIndexOf(planCanvasCss, /\.plan-edit\s*\{/);
@@ -265,7 +264,6 @@ describe("R9C strict Z-index hierarchy across all stylesheets, cmTheme.ts & cmCo
 		expect(zPlanControls).toBe(6);
 		expect(zPictureMap).toBe(6);
 		expect(zPlanFloatBar).toBe(8);
-		expect(zPlanHint).toBe(9);
 		expect(zPlanPathBar).toBe(9);
 		expect(zPlanKeys).toBe(10);
 		expect(zPlanEdit).toBe(12);
@@ -276,7 +274,7 @@ describe("R9C strict Z-index hierarchy across all stylesheets, cmTheme.ts & cmCo
 		// .plan-topbar must sit above all canvas overlays so .graph-find-list is never trapped beneath them.
 		expect(zPlanTopbar).toBeGreaterThan(zPlanEdit);
 		expect(zPlanTopbar).toBeGreaterThan(zPlanKeys);
-		expect(zPlanTopbar).toBeGreaterThan(zPlanHint);
+		expect(zPlanTopbar).toBeGreaterThan(zPlanPathBar);
 		expect(zPlanTopbar).toBeGreaterThan(zPlanPathBar);
 		expect(zPlanTopbar).toBeGreaterThan(zPlanFloatBar);
 

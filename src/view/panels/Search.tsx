@@ -7,7 +7,7 @@ import { shownPath } from "../../shared/osWords";
 import { Icon } from "../Icon";
 import { FileMark } from "../FileMark";
 import { Menu, type MenuItem } from "../Menu";
-import { createEffect, createMemo, createSignal, For, onCleanup, onFlush, Show, snapshot, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { monaco } from "../editor/monaco";
 import { symbolPath } from "../editor/regions";
@@ -70,7 +70,6 @@ import {
 	segments,
 	shortfallBlocksReplace,
 	shortfallCount,
-	shouldRecoverSearchFocus,
 	splitResultPath,
 	stepResultKey,
 	timedOutEmpty,
@@ -212,24 +211,6 @@ export function consumeScopeRunTick(): boolean {
 }
 /** Read-only snapshot of pending Search trigger ticks (used by lifecycle regression tests). */
 export const peekPendingTicks = () => ({ focus: focusTick(), scopeRun: scopeRunTick() });
-/** Moves focus back to `#search-input` after reactive flush when a focused transient Search control unmounts or disables (C2-P2-D1). */
-export function recoverSearchFocus(prev: Element | null, targetInput: HTMLInputElement | null | undefined) {
-	const wasInSearch = Boolean(prev && prev.closest?.('[data-panel="search"]'));
-	if (!wasInSearch) return;
-	onFlush(() => {
-		const active = document.activeElement;
-		if (
-			shouldRecoverSearchFocus({
-				wasInSearch,
-				prevConnected: Boolean(prev!.isConnected),
-				activeIsBodyOrNull: !active || active === document.body,
-				inputConnected: Boolean(targetInput?.isConnected),
-			})
-		) {
-			targetInput!.focus();
-		}
-	});
-}
 /** Sets the typed Search box signal (used by lifecycle regression tests). */
 export const setTypedForTest = (query: string) => void setTyped(query);
 /** Sets the active ticket scope key signal (used by Primary-promotion regression tests, C2-D8). */
@@ -724,7 +705,6 @@ export type SearchTestHooks = {
 
 export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTestHooks?: (hooks: SearchTestHooks) => void }) {
 	let input = (props?.initialInputEl ?? undefined) as HTMLInputElement;
-	const keepFocusInSearch = (prev: Element | null = document.activeElement) => recoverSearchFocus(prev, input);
 
 	const currentWsKey = createMemo(() => workspaceKey() ?? "");
 	const currentWsRoots = createMemo(() => workspaceFolders().map((f) => canonical(f.path)));
@@ -905,10 +885,8 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 			keepDismissedOnNextRun = false;
 			setCollapsed(new Set<string>());
 			setActiveMatch(null);
-			keepFocusInSearch();
 			return;
 		}
-		const prevActive = document.activeElement;
 		const startWsKey = workspaceKey();
 		const startEpoch = workspaceResetEpoch();
 		const sameWorkspace = () => state.workspace?.root === startRoot && workspaceKey() === startWsKey && workspaceResetEpoch() === startEpoch;
@@ -927,7 +905,6 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		else standing = setTimeout(() => untrack(asked) === rawQuery && searches.add(rawQuery), STANDS_MS);
 		setStatus("busy");
 		setAsked(rawQuery);
-		keepFocusInSearch(prevActive);
 
 		const curChoosing = overrides.choosing ?? choosing();
 		const curInclude = overrides.include ?? include();
@@ -1206,22 +1183,18 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 			// The files with unsaved text come after those on disk, and each stands at its own place all the same.
 			merged = inPathOrder(merged);
 			if (merged.length > SEARCH_LIMIT) merged = merged.slice(0, SEARCH_LIMIT);
-			const prevDone = document.activeElement;
 			setTruncated(wasTruncated);
 			setTimedOut(ranOutOfTime);
 			setIgnoredFiles(ignored);
 			listFound(merged, { key: JSON.stringify([rawQuery, backendOptions, curOpenOnly]), marks: found, look, open: versions, pathOf, found: listFoundIn });
 			setStatus("done");
-			keepFocusInSearch(prevDone);
 		} catch (e: any) {
 			if (mine !== latest || !sameWorkspace()) return;
-			const prevFail = document.activeElement;
 			listFound();
 			setTruncated(false);
 			setTimedOut(false);
 			setFailure(String(e?.message ?? e));
 			setStatus("failed");
-			keepFocusInSearch(prevFail);
 		}
 	};
 
@@ -1343,11 +1316,9 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 	);
 	// A switch changes what the results on screen mean, so they are fetched again.
 	const flip = (kind: "caseSensitive" | "wholeWord" | "regex", set: (v: boolean) => void, now: boolean) => {
-		const prev = document.activeElement;
 		const next = !now;
 		set(next);
 		if (typed()) void run({ [kind]: next });
-		keepFocusInSearch(prev);
 	};
 
 	const visibleHits = createMemo(() => {
@@ -1359,41 +1330,29 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 
 	const dismissedHitCount = createMemo(() => Math.max(0, hits().length - visibleHits().length));
 
-	const keepRowActionFocus = (prev: Element | null) => {
-		if (prev && !prev.matches?.("[data-row]")) keepFocusInSearch(prev);
-	};
-
 	const dismissFile = (path: string) => {
-		const prev = document.activeElement;
 		setDismissedFiles((prevSet) => {
 			const next = new Set(prevSet);
 			next.add(canonical(path));
 			return next;
 		});
-		keepRowActionFocus(prev);
 	};
 
 	const dismissFiles = (paths: readonly string[]) => {
-		const prev = document.activeElement;
 		setDismissedFiles((prevSet) => {
 			const next = new Set(prevSet);
 			for (const path of paths) next.add(canonical(path));
 			return next;
 		});
-		keepRowActionFocus(prev);
 	};
 
 	const dismissLine = (line: LineHit) => {
-		const prev = document.activeElement;
 		setDismissedMatches((prevSet) => new Set([...prevSet, ...line.matches.map((match) => match.id!)]));
-		keepRowActionFocus(prev);
 	};
 
 	const restoreDismissed = () => {
-		const prev = document.activeElement;
 		setDismissedFiles(new Set<string>());
 		setDismissedMatches(new Set<number>());
-		keepFocusInSearch(prev);
 	};
 
 	const rel = (path: string) => (isUntitled(path) ? displayName(path) : relativeInWorkspace(path));
@@ -1588,7 +1547,6 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 
 	const formatToken = (key: string, val: string) => (/\s/.test(val) ? `${key}:"${val}"` : `${key}:${val}`);
 	const toggleQueryToken = (token: string) => {
-		const prev = document.activeElement;
 		const cur = input ? input.value : typed();
 		const esc = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 		const re = new RegExp(`(?:^|\\s)${esc}(?=\\s|$)`, "i");
@@ -1596,7 +1554,6 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		if (input) input.value = next;
 		setTyped(next);
 		void run({ query: next });
-		keepFocusInSearch(prev);
 	};
 	const hasQueryToken = (token: string) => {
 		const esc = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1609,7 +1566,6 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 			/\b(?:tag|status|ticket|parent|group|kind|heading|task):/i.test(typed()));
 
 	const applyScope = (inc: string, exc = "") => {
-		const prev = document.activeElement;
 		const nextChoosing = Boolean(inc || exc);
 		setTicketScopeKey(null);
 		setOpenEditorsOnly(false);
@@ -1617,44 +1573,35 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		setExclude(exc);
 		setChoosing(nextChoosing);
 		if (typed()) void run({ ticketScopeKey: null, openEditorsOnly: false, include: inc, exclude: exc, choosing: nextChoosing });
-		keepFocusInSearch(prev);
 	};
 
 	const applyTicketScope = (key: string) => {
-		const prev = document.activeElement;
 		setTicketScopeKey(key);
 		setOpenEditorsOnly(false);
 		setInclude("");
 		setExclude("");
 		setChoosing(false);
 		if (typed()) void run({ ticketScopeKey: key, openEditorsOnly: false, include: "", exclude: "", choosing: false });
-		keepFocusInSearch(prev);
 	};
 
 	const toggleOpenEditorsOnly = () => {
-		const prev = document.activeElement;
 		const next = !openEditorsOnly();
 		setOpenEditorsOnly(next);
 		if (next) setTicketScopeKey(null);
 		if (typed()) void run({ openEditorsOnly: next, ...(next ? { ticketScopeKey: null } : {}) });
-		keepFocusInSearch(prev);
 	};
 
 	const toggleUseExcludes = () => {
-		const prev = document.activeElement;
 		const next = !useExcludes();
 		setUseExcludes(next);
 		if (typed()) void run({ useExcludes: next });
-		keepFocusInSearch(prev);
 	};
 
 	const toggleDetails = () => {
-		const prev = document.activeElement;
 		const nextChoosing = !choosing();
 		setChoosing(nextChoosing);
 		// Patterns that were narrowing the results stop when their boxes go, and start when they come back.
 		if (typed() && (include().trim() || exclude().trim())) void run({ choosing: nextChoosing });
-		keepFocusInSearch(prev);
 	};
 
 	const activeScopeChip = createMemo<{ label: string; title: string; clear: () => void } | null>(() => {
@@ -1686,7 +1633,6 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 	const hasCustomFilter = () => Boolean(activeScopeChip()) || openEditorsOnly() || !useExcludes() || !safeDocs();
 
 	const clearAllFilters = () => {
-		const prev = document.activeElement;
 		setTicketScopeKey(null);
 		setOpenEditorsOnly(false);
 		setInclude("");
@@ -1707,7 +1653,6 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 				regex: false,
 			});
 		}
-		keepFocusInSearch(prev);
 	};
 
 	// --- replacing -------------------------------------------------------------
@@ -2301,19 +2246,15 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 	const replaceInFile = (path: string) => {
 		if (isPathReadOnly(path)) return notify("Cannot replace inside a read-only workspace folder.", "error");
 		if (noReplace()) return notify(`${noReplace()}.`);
-		const prev = document.activeElement;
 		pendingReplaceTarget = { path };
 		void executeReplace(true);
-		keepRowActionFocus(prev);
 	};
 
 	const replaceInLine = (path: string, line: number) => {
 		if (isPathReadOnly(path)) return notify("Cannot replace inside a read-only workspace folder.", "error");
 		if (noReplace()) return notify(`${noReplace()}.`);
-		const prev = document.activeElement;
 		pendingReplaceTarget = { path, line };
 		void executeReplace(true);
-		keepRowActionFocus(prev);
 	};
 
 	const openMatch = (line: LineHit, keep: boolean): void => {
@@ -2820,7 +2761,6 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 			items.push("separator", {
 				label: "Clear Scope & Options",
 				run: () => {
-					const prev = document.activeElement;
 					setTicketScopeKey(null);
 					setOpenEditorsOnly(false);
 					setInclude("");
@@ -2838,7 +2778,6 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 							useExcludes: true,
 						});
 					}
-					keepFocusInSearch(prev);
 				},
 			});
 		}
@@ -2912,11 +2851,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 						title={replacing() ? "Toggle Replace (Hide)" : "Toggle Replace"}
 						aria-label="Replace across files"
 						aria-expanded={replacing() ? "true" : "false"}
-						onClick={() => {
-							const prev = document.activeElement;
-							setReplacing(!replacing());
-							keepFocusInSearch(prev);
-						}}
+						onClick={() => setReplacing(!replacing())}
 					>
 						<Icon name={replacing() ? "chevron-down" : "chevron-right"} />
 					</button>
@@ -3210,20 +3145,20 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 				<div class="search-status-bar" role="status" onKeyDown={(e) => void onSearchShortcut(e)}>
 					<span class="search-status-text">{summary()}</span>
 					<Show when={dismissedHitCount() > 0}>
-						<button type="button" class="link search-status-action" onClick={restoreDismissed}>
+						<button type="button" class="link search-status-action" data-clears-filter="" onClick={restoreDismissed}>
 							Restore {dismissedHitCount()}
 						</button>
 					</Show>
 					<Show when={status() === "done" && ignoredFiles() > 0 && !docFilterNote()}>
 						<span class="search-status-left-out">
 							{count(ignoredFiles(), "file")} not searched: .gitignore names {ignoredFiles() === 1 ? "it" : "them"}.{" "}
-							<button type="button" class="link search-status-action" onClick={toggleUseExcludes} title="Search the files that .gitignore names and the folders that are left out (dist, build, node_modules), too">
+							<button type="button" class="link search-status-action" data-clears-filter="" onClick={toggleUseExcludes} title="Search the files that .gitignore names and the folders that are left out (dist, build, node_modules), too">
 								Search {ignoredFiles() === 1 ? "it" : "them"} too
 							</button>
 						</span>
 					</Show>
 					<Show when={status() === "done" && !visibleHits().length && !dismissedHitCount() && (narrowed() || switchesOn().length > 0)}>
-						<button type="button" class="link search-status-action" onClick={clearAllFilters}>
+						<button type="button" class="link search-status-action" data-clears-filter="" onClick={clearAllFilters}>
 							Clear filters
 						</button>
 					</Show>

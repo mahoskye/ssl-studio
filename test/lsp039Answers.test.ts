@@ -1,6 +1,6 @@
 // What starlims-lsp 0.37.0 to 0.39.0 answer that SSL Studio asked for (L17 to L25 and L27 in docs/LSP-REQUESTS.md),
 // asked of the pinned server directly. The IDE has nothing in their place: what fails here, no view makes up for.
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,10 +10,15 @@ import { applyTextEdits } from "../src/view/lsp/edits";
 import { formatter, pinnedServer } from "./pinnedFormatter";
 
 const server = pinnedServer()!;
+/** Until the server has read its folder: before that it calls no script unknown. */
+const read = async (of: ReturnType<typeof formatter>) => {
+	for (let i = 0; (await of.ask("ssl/callGraph", {})).indexing; i++) i < 500 ? await Bun.sleep(20) : expect("the server still reads its folder").toBe("");
+};
 
 describe(`starlims-lsp ${LSP_PIN} answers what SSL Studio asked for`, () => {
 	const lsp = formatter(server, { diagnostics: { undeclaredVariables: true, sqlParams: true, unknownScripts: true } });
 	const plain = formatter(server);
+	beforeAll(async () => void (await Promise.all([read(lsp), read(plain)])));
 	afterAll(() => (lsp.stop(), plain.stop()));
 
 	let count = 0;
@@ -42,7 +47,7 @@ describe(`starlims-lsp ${LSP_PIN} answers what SSL Studio asked for`, () => {
 		try {
 			mkdirSync(join(root, "Rules"));
 			for (const [name, text] of Object.entries(files)) writeFileSync(join(root, name), text);
-			for (let i = 0; i < 100 && (await own.ask("ssl/callGraph", {})).indexing; i++) await Bun.sleep(20);
+			await read(own);
 			const [lib, use, shape, square] = Object.keys(files).map((name) => pathToFileURL(join(root, name)).href) as [string, string, string, string];
 			for (const [i, uri] of [lib, use, shape, square].entries()) await own.open(uri, Object.values(files)[i]!);
 			const call = { textDocument: { uri: use }, position: { line: 2, character: 17 } };

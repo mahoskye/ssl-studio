@@ -71,9 +71,16 @@ test("the status and the tags of a document are set in the panel, and the lines 
 			await app.keys("escape");
 			return false;
 		});
-		await app.click("Enter new tag…");
-		await app.sees("New tag name");
-		await app.type(tag);
+		// The name is typed in its box, or in the list, which takes it along to the box.
+		if (tag === "deep") {
+			await app.type(tag);
+			await app.keys("enter");
+			await app.sees(/textbox "New tag name[^"]*" \(= "deep"/);
+		} else {
+			await app.click("Enter new tag…");
+			await app.sees("New tag name");
+			await app.type(tag);
+		}
 		await app.keys("enter");
 		await app.sees(`Remove ${tag.replace("#", "")} from tags`, PANEL);
 	}

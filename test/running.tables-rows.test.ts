@@ -5,6 +5,7 @@ import { cell, inApp, RIGHT, type RunningApp, SHIFT } from "./runningApp";
 // The second row is short, a blank line stands under it, and the last line has no end.
 const LINES = ["Well,Name,Depth,Remark", 'W-01,"Mill Lane, north",12.50,"deep, slow"', "W-02,Quarry", "", 'W-03,"Upper ""old"" shaft",31.00,capped', "W-04,Ferry,4.2,"];
 const file = (lines: string[]) => lines.join("\r\n");
+const lines = (...of: string[]) => of.map((line) => `${line}\n`).join("");
 const [HEAD, W1, W2, , W3, W4] = LINES as [string, string, string, string, string, string];
 const FILES = { "registry/wells.csv": file(LINES) };
 
@@ -167,4 +168,17 @@ test("ticked rows are filled and deleted together, and one that a filter hides i
 	await saves(app, [HEAD, W2, "", W3]);
 	await app.keys("mod+z");
 	await saves(app, filled);
+}));
+
+test("a status that the list does not have is typed once: the box for one's own begins with it", inApp({ files: { "registry/visits.csv": lines("Visit,Status", "V-1,read", "V-2,open", "V-3,open") } }, async (app) => {
+	await app.open("visits.csv");
+	await app.click("Select row 2");
+	await app.click("Select row 3");
+	await app.sees("2 rows selected");
+	await app.click("Set Status…");
+	await app.type("frozen over");
+	await app.keys("enter");
+	await app.until("the box begins with it", async () => (await app.look("[role=dialog]")).includes('= "frozen over"'));
+	await app.keys("enter", "mod+s");
+	await app.saved("registry/visits.csv", lines("Visit,Status", "V-1,read", "V-2,frozen over", "V-3,frozen over"));
 }));

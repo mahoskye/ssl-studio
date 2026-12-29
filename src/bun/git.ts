@@ -6,7 +6,7 @@ import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, readlink
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Subprocess } from "bun";
-import { hasConflictMarks, namesSaid, parseStatus, stashName, type GitFile, type GitStatus, type GitStep } from "../shared/gitStatus";
+import { hasConflictMarks, isListOfChanges, namesSaid, newKeys, parseStatus, stashName, type Change, type GitFile, type GitStatus, type GitStep } from "../shared/gitStatus";
 import { aboveSaid, cameIn, commits, fetchSaid, inTheWay, lastCommitProblem, remoteTrouble, withoutSecrets, type GitRemoteResult, type LastCommit, type RefsSeen, type RemoteOptions } from "../shared/gitRemote";
 import type { GitActionResult, GitBaseOf, GitBlameLine, GitBranchesResult, GitBranchInfo, GitCommit, GitGraphCommit, GitMergeHow, GitMergeResult, GitOwnChanges, GitSides, GitStashAction, GitStashOptions, GitStashResult, StageParts, TicketGitCommit } from "../shared/protocol";
 import { takesBack, type FilesSince } from "../shared/filesSince";
@@ -879,8 +879,11 @@ export class Git {
 		if (status.initial && status.upstream) status.behind = await this.missing("", "@{upstream}");
 		const merging = this.merging();
 		const conflicts = await this.conflictsOf(status.files, whole, top);
+		const last = status.head ? await this.lastSubjects(status.head) : [];
+		const begins = await this.newInLists(status.files, top);
 		return {
 			...status,
+			...(last.length ? { last } : {}),
 			...(merging ? { merging: merging.said, ...(merging.step ? { step: merging.step } : {}), ...(merging.toCome ? { toCome: merging.toCome } : {}), ...(merging.between ? { between: true as const } : {}) } : {}),
 			...(remotes !== undefined ? { remotes } : {}),
 			...(stagedOutside ? { stagedOutside } : {}),
@@ -896,6 +899,7 @@ export class Git {
 					...known,
 					...(found ? { twoTexts: true as const } : {}),
 					...(found === "settled" ? { settled: true as const } : {}),
+					...(begins.has(file.path) ? { begins: begins.get(file.path)! } : {}),
 					...(crossFrom ? { staged: "renamed" as const } : {}),
 					path: whole(file.path),
 					...(from ? { from: whole(from) } : {}),
@@ -903,6 +907,33 @@ export class Git {
 				};
 			}),
 		};
+	}
+
+	/** The first lines of the last three commits, asked for once for each commit that is the last. */
+	private async lastSubjects(head: string): Promise<string[]> {
+		if (this.lastOf?.head !== head) {
+			const ran = await this.run(["log", "-3", "--format=%s", head, "--"]);
+			if (ran.code !== 0) return [];
+			this.lastOf = { head, subjects: text(ran.out).split("\n").filter(Boolean) };
+		}
+		return this.lastOf!.subjects;
+	}
+	private lastOf: { head: string; subjects: string[] } | undefined;
+
+	/** The tickets that new lines of the lists of changes begin with, by the file, where there are any. In a list that is new itself no line is newer than the others. */
+	private async newInLists(files: readonly GitFile[], top: string): Promise<Map<string, NonNullable<GitFile["begins"]>>> {
+		const found = new Map<string, NonNullable<GitFile["begins"]>>();
+		for (const { path, staged, unstaged } of files) {
+			if (!isListOfChanges(path) || unstaged === "conflict") continue;
+			const keysOf = async (change: Change | null, ...more: string[]) => {
+				if (change !== "modified") return [];
+				const ran = await this.run(["diff", "--unified=0", "--no-color", "--no-ext-diff", ...more, "--", path], { cwd: top });
+				return ran.code === 0 ? newKeys(text(ran.out)) : [];
+			};
+			const [begins, changed] = [await keysOf(staged, "--cached"), await keysOf(unstaged)];
+			if (begins.length || changed.length) found.set(path, { staged: begins, unstaged: changed });
+		}
+		return found;
 	}
 
 	/** Where git keeps what is not in the folder; asked for with the top. */
@@ -1097,7 +1128,15 @@ export class Git {
 		return [...own.slice(0, 1), ...[...all, ...own].filter(({ sha }) => !known.has(sha) && known.add(sha)).sort((a, b) => b.time - a.time)];
 	}
 
-	private async graphLog(limit: number, order: "--topo-order" | "--date-order" | "--first-parent"): Promise<GitGraphCommit[]> {
+	/** The commit with this number, or with the first four or more digits of it, wherever it is. Null where there is none, or more than one. */
+	async commitAt(id: string): Promise<GitGraphCommit | null> {
+		if (!(await this.repository()) || !/^[0-9a-f]{4,40}$/i.test(id)) return null;
+		const [found] = await this.graphLog(1, "--topo-order", id);
+		// A branch may be called like a number, and is not what is asked for.
+		return found?.sha.startsWith(id.toLowerCase()) ? found : null;
+	}
+
+	private async graphLog(limit: number, order: "--topo-order" | "--date-order" | "--first-parent", from = "HEAD"): Promise<GitGraphCommit[]> {
 		const cap = Math.max(1, Math.min(2000, Math.round(limit)));
 		const ran = await this.run([
 			"-c",
@@ -1112,6 +1151,7 @@ export class Git {
 			"--format=%x1e%H%x1f%h%x1f%ct%x1f%an%x1f%D%x1f%P%x1f%s",
 			"--name-status",
 			"-z",
+			from,
 			"--",
 		]);
 		if (ran.code !== 0) return [];
@@ -1843,7 +1883,11 @@ export class Git {
 		return `${open.length === 1 ? `${namesSaid(open)} is` : `${open.length} files are`} in conflict. Settle ${open.length === 1 ? "it" : "them"}, then commit.${aboveSaid(open, this.prefix)}`;
 	}
 
-	/** Brings one commit over to the branch that is checked out, with its message and who made it. Conflicts are left in the files, as with a merge. */
+	/**
+	 * Brings one commit over to the branch that is checked out, with its message and who made it. Conflicts are left in the
+	 * files, as with a merge. A commit that a remote's branch has is named in the message, in git's own line for that; the
+	 * number of any other says nothing to a colleague, and is another one after the next amend (ADR 0126).
+	 */
 	async cherryPick(sha: string, guard?: () => void): Promise<GitMergeResult> {
 		if (!(await this.repository())) return { ok: false, message: "This folder is not in a git repository." };
 		const id = sha.trim();
@@ -1855,7 +1899,8 @@ export class Git {
 		const under = this.merging();
 		if (under) return { ok: false, message: `A ${under.step ?? "merge"} is under way. Commit it or give it up first.` };
 		const here = (await this.branches())?.current || "this commit";
-		const ran = await this.run(["cherry-pick", "--end-of-options", id], { guard, timeoutMs: this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs });
+		const from = (await this.heldBy(id)).remote ? ["-x"] : [];
+		const ran = await this.run(["cherry-pick", ...from, "--end-of-options", id], { guard, timeoutMs: this.defaultTimeoutMs === DEFAULT_TIMEOUT_MS ? COMMIT_TIMEOUT_MS : this.defaultTimeoutMs });
 		if (ran.code === 0) return { ok: true, message: `Brought ${name} over to ${here}.` };
 		const said = `${text(ran.out)}\n${ran.err}`.trim();
 		const open = [...new Set(await this.pathsSaid(["diff", "--name-only", "--diff-filter=U", "-z"]))];
@@ -2386,6 +2431,12 @@ export class Git {
 		return (await this.done(["log", "-1", "--format=%B", "--end-of-options", sha, "--"])).trim();
 	}
 
+	/** A branch of a remote that has the commit, as last fetched, "" where none has it. `unknown`: git could not say, and why. */
+	private async heldBy(sha: string): Promise<{ remote: string; unknown?: string }> {
+		const ran = await this.run(["for-each-ref", "--count=1", "--contains", sha, "--format=%(refname:short)", "refs/remotes"]);
+		return ran.code === 0 ? { remote: text(ran.out).trim() } : { remote: "", unknown: ran.err.trim() };
+	}
+
 	/** The last commit, and whether a remote has it, as far as this machine knows. Null before the first one. */
 	async lastCommit(): Promise<LastCommit | null> {
 		if (!(await this.repository())) return null;
@@ -2393,10 +2444,9 @@ export class Git {
 		if (ran.code !== 0) return null;
 		const [sha = "", parents = "", ...message] = text(ran.out).split("\x1f");
 		if (!sha.trim()) return null;
-		const held = await this.run(["for-each-ref", "--count=1", "--contains", sha.trim(), "--format=%(refname:short)", "refs/remotes"]);
+		const { remote: onRemote, unknown } = await this.heldBy(sha.trim());
 		// Not known is not "no": a commit is only changed when git says that no remote has it.
-		if (held.code !== 0) throw new Error(held.err.trim() || "git could not say whether the last commit is on a remote");
-		const onRemote = text(held.out).trim();
+		if (unknown !== undefined) throw new Error(unknown || "git could not say whether the last commit is on a remote");
 		return { sha: sha.trim(), message: message.join("\x1f").trim(), parents: parents.split(" ").filter(Boolean).length, ...(onRemote ? { onRemote } : {}) };
 	}
 

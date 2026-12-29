@@ -11,7 +11,7 @@ import { basename, join } from "node:path";
 import { createBackend, type Host } from "../src/bun/backend";
 import { WorkspaceFiles } from "../src/bun/workspace";
 import { SEARCH_LIMIT } from "../src/shared/searchPattern";
-import { cardMove, cardOf, coveredLines, neighbour, pathTo, procedureGroups, staleNotice, staleReason, swapLines, treeFromSyntax, type Node, type SyntaxNodeIn } from "../src/view/blocks/model";
+import { cardMove, cardOf, coveredLines, neighbour, pathTo, procedureGroups, staleNotice, staleReason, swapLines, treeFromSyntax, type CardHeads, type Node, type SyntaxNodeIn } from "../src/view/blocks/model";
 import { procId, type ScriptIn } from "../src/view/graph/model";
 import { assemble, type CallIn } from "./assembleGraph";
 import { ASK_ABOVE, asksFirst, openedFoldedNote, openingFolds, pictureSize, unfoldQuestion } from "../src/view/graph/unfold";
@@ -270,14 +270,16 @@ describe("Blocks — moves keep every line and every doc block with its procedur
 		let refused = 0;
 		for (let seed = 1; seed <= 400; seed++) {
 			const { units: made, ri } = fuzzFile(seed);
-			let units = made;
+			// A comment that a file begins with when it is first seen is its header, whatever stands under it.
+			let units = made.slice(made.findIndex((u) => u.kind !== "comment"));
+			const heads: CardHeads = new Map();
 			const known = new Map<string, Unit>();
 			const learn = (u: Unit) => (u.kind !== "blank" && known.set(u.head[0]!, u), u.children.forEach(learn));
 			units.forEach(learn);
 			let lines = units.flatMap(flat);
 			const sorted = [...lines].sort();
 			for (let step = 0; step < 12; step++) {
-				const root = treeFromSyntax(lines, syntaxOf(units, 1), () => []);
+				const root = treeFromSyntax(lines, syntaxOf(units, 1), () => [], heads);
 				expect(coveredLines(root)).toEqual(lines.map((_, i) => i + 1));
 				// Every node that has a parent, with it: a move may be asked of any of them.
 				const pairs: [Node, Node][] = [];
@@ -393,17 +395,18 @@ describe("Blocks — a change that cannot be made says why (finding 3)", () => {
 	test("BlocksView moves, wraps and deletes by card, and selects what it moved (source only, as above)", () => {
 		const src = readSrc("src/view/blocks/BlocksView.tsx");
 		const move = between(src, "const move = async (n: Node, direction: -1 | 1) => {", "const wrap = async (n: Node) => {");
-		expect(move).toContain("cardMove(parent, n, direction)");
-		expect(move).toContain("swapLines(model.getLinesContent(), way.a, way.b)");
+		expect(move).toContain("stepCards(model.getLinesContent(), places(), cards, direction, isCollapsed)");
+		expect(move).toContain("return parent ? cardOf(parent, n) : { start: n.start, end: n.end };");
 		// The cursor is put on the moved block after the replace and its range format, before the tree is read again.
-		const [format, select, reread] = [move.indexOf("await formatLines(own.start, own.end, raw);"), move.indexOf("select(there);"), move.indexOf("editedHere();")];
+		const carried = between(src, "const carryOut = async (", "const insertRawAt = (");
+		const [format, select, reread] = [carried.indexOf("await formatLines(own.start, own.end, raw)"), carried.indexOf("select(there);"), carried.indexOf("editedHere();")];
 		expect(format).toBeGreaterThan(0);
 		expect(select).toBeGreaterThan(format);
 		expect(reread).toBeGreaterThan(select);
-		expect(move).toContain("const there = { start: way.line, end: way.line + height };");
+		expect(carried).toContain("const there = { start: line(from.start), end: line(from.end) };");
 		const wrap = between(src, "const wrap = async (n: Node) => {", "const remove = async (n: Node) => {");
-		expect(wrap).toContain("cardOf(parent, n)");
-		expect(wrap).toContain("replaceLines(card.start, card.end, `${depth}/* region ${name};\\n${body}\\n${depth}/* endregion;`, false);");
+		expect(wrap).toContain("const cards = together(n).map(spanOf);");
+		expect(wrap).toContain('replaceLines(change.start, change.end, change.lines.join("\\n"), false);');
 		const remove = between(src, "const remove = async (n: Node) => {", "const opened = (");
 		expect(remove).toContain('n.kind === "procedure" && parent ? cardOf(parent, n)');
 		expect(remove).toContain("replaceLines(card.start, card.end, null, false);");

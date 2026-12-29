@@ -1399,7 +1399,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 		quickPickHandler = async (options) => {
 			lists.push(options.items.map((item: any) => `${item.label} | ${item.description}`));
 			// The first of them, once; then the list is left.
-			return lists.length === 1 ? options.items[1].value : null;
+			return lists.length === 1 ? options.items[0].value : null;
 		};
 		await withMockBackend(
 			(method, args) => {
@@ -1426,7 +1426,7 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				}
 				expect(blurred).toBe(1);
 				expect(asked).toEqual([]);
-				expect(lists).toEqual([["LIMS-2: LIMS-2 | status: done → To Do", "LIMS-3: LIMS-3 | description", "Keep mine for all 2 | Not asked about again until the export says something new of them"]]);
+				expect(lists).toEqual([["LIMS-3: LIMS-3 | description", "LIMS-2: LIMS-2 | status: done → To Do", "Keep mine for all 2 | Not asked about again until the export says something new of them"]]);
 				expect(writes).toEqual([]);
 				const review = currentReviewSync()!;
 				expect([review.acceptLabel, review.rejectLabel, review.original]).toEqual(["Take", "Keep mine", files["docs/tickets/LIMS-3.md"]!]);
@@ -1478,12 +1478,132 @@ describe("Red→Green Ratchets (View, Workflows & Contrast: B2, B5-B10, Q2, WCAG
 				await viewDocs.importTickets(`${ROOT}/_inbox/jira-export.csv`);
 				// The same export again: there is nothing to settle, and the finished work stays finished.
 				expect(titles).toEqual([]);
-				expect(state.messages.at(-1)?.text).toBe("2 tickets: 2 as they were.");
+				expect(state.messages.at(-1)?.text).toBe("2 tickets: 2 changed only here.");
 				files["_inbox/jira-export.csv"] = row("In Progress");
 				await viewDocs.importTickets(`${ROOT}/_inbox/jira-export.csv`);
 				expect(titles).toEqual(["2 tickets here differ from the export"]);
 			},
 		);
+	});
+
+	test("[REQ-09] of a newer export only what it changed is listed; tickets changed only here are one quiet line, and one changed on both sides is said with both", async () => {
+		const { closeReview, currentReviewSync } = await import("../src/view/editor/Review");
+		const keys = ["OWN-1", "OWN-2", "OWN-3", "OWN-4", "OWN-5"];
+		const table = (asked: Record<string, string> = {}, column = true) => `Issue key,Summary,Status${column ? ",Description" : ""}\n${keys.map((key) => `${key},Gauge,To Do${column ? `,${asked[key] ?? "Read it."}` : ""}\n`).join("")}`;
+		const files: Record<string, string> = { "export.csv": table() };
+		const lists: { items: string[]; note?: string }[] = [];
+		chooseHandler = async () => "Import as single files";
+		quickPickHandler = async (options) => (lists.push({ items: options.items.map((item: any) => `${item.label} | ${item.description}`), note: options.note }), lists.length === 1 ? options.items[0].value : null);
+		await withMockBackend(
+			(method, args) => {
+				const path = String(args[0]).replace(`${ROOT}/`, "");
+				if (method === "docs") return keys.filter((key) => files[`docs/tickets/${key}.md`]).map((key) => releaseTicket(key));
+				if (method === "read" && path in files) return { binary: false, text: files[path] };
+				if (method === "write" || method === "create") return ((files[path] = String(args[1])), { mtime: 1 });
+				return null;
+			},
+			async () => {
+				const again = () => viewDocs.importTickets(`${ROOT}/export.csv`);
+				await again();
+				expect(Object.keys(files)).toHaveLength(6);
+				const change = (key: string, from: string, to: string) => (files[`docs/tickets/${key}.md`] = files[`docs/tickets/${key}.md`]!.replace(from, to));
+				for (const key of ["OWN-1", "OWN-2", "OWN-3"]) change(key, "status: To Do", "status: Done");
+				change("OWN-3", "Read it.", "Read it at dawn.");
+				// An export without its column of descriptions says nothing of them, and what is known of them stays.
+				files["export.csv"] = table({}, false);
+				await again();
+				expect(lists).toEqual([]);
+				expect(state.messages.at(-1)?.text).toBe("5 tickets: 2 as they were, 3 changed only here.");
+				files["export.csv"] = table({ "OWN-3": "Read it at noon.", "OWN-4": "Read it twice." });
+				await again();
+				expect(lists[0]).toEqual({
+					items: ["OWN-3: Gauge | description; here meanwhile: status Done, description; then Done, and what it asks has changed", "OWN-4: Gauge | description", "Keep mine for all 2 | Not asked about again until the export says something new of them"],
+					note: "2 others were changed only here. The export says nothing new of them.",
+				});
+				expect(currentReviewSync()!.note).toBe("Differs: description. Changed here meanwhile: status Done, description.");
+				await currentReviewSync()!.onReject!(true);
+				await new Promise((r) => setTimeout(r, 0));
+				expect(state.messages.at(-1)?.text).toBe("5 tickets: 1 as they were, 2 changed only here, 2 kept as yours, where the export differs.");
+				closeReview();
+			},
+		);
+	});
+
+	describe("[REQ-09] what an earlier export said of a ticket", () => {
+		const FULL = "Issue key,Summary,Status,Priority,Due date,Description\nWL-1,Well 1,To Do,High,2026-05-01,Dip it daily.\nWL-2,Well 2,To Do,Low,,Dip it.\n";
+		const path = "docs/tickets/WL-1.md";
+		/** Imports this text, and leaves the list or takes its first one. Gives what the list has of that one, or else what the notice says. */
+		type Imports = (text: string, take?: boolean) => Promise<string>;
+		const withTicket = async (work: (from: Imports, files: Record<string, string>) => Promise<void>) => {
+			const files: Record<string, string> = {};
+			const { closeReview, currentReviewSync } = await import("../src/view/editor/Review");
+			chooseHandler = async () => "Import as single files";
+			let listed: string[] = [];
+			let taken = false;
+			quickPickHandler = async (options) => (listed.push(options.items[0].description), taken && listed.length === 1 ? options.items[0].value : null);
+			await withMockBackend(
+				(method, args) => {
+					const at = String(args[0]).replace(`${ROOT}/`, "");
+					if (method === "docs") return ["WL-1", "WL-2"].filter((key) => files[`docs/tickets/${key}.md`]).map((key) => releaseTicket(key));
+					if (method === "read" && at in files) return { binary: false, text: files[at] };
+					if (method === "write" || method === "create") return ((files[at] = String(args[1])), { mtime: 1 });
+					return null;
+				},
+				() =>
+					work(async (text, take = false) => {
+						[files["export.csv"], listed, taken] = [text, [], take];
+						await viewDocs.importTickets(`${ROOT}/export.csv`);
+						if (take) {
+							const review = currentReviewSync()!;
+							await review.onAccept(review.proposed);
+							closeReview();
+							await new Promise((r) => setTimeout(r, 0));
+						}
+						return listed[0] ?? state.messages.at(-1)!.text;
+					}, files),
+			);
+		};
+		const SHORT = "Issue key,Summary,Status\nWL-1,Well 1,To Do\nWL-2,Well 2,To Do\n";
+
+		test("is not known of one that was thrown away and is made anew from an export with fewer columns", () =>
+			withTicket(async (from, files) => {
+				expect(await from(FULL)).toBe("2 tickets: 2 new.");
+				delete files[path];
+				expect(await from(SHORT)).toBe("2 tickets: 1 new, 1 as they were.");
+				expect(await from(FULL)).toBe("priority: none → High; due: none → 2026-05-01; description");
+			}));
+
+		test("nor of one that is again as it was before, whatever was taken into it since", () =>
+			withTicket(async (from, files) => {
+				await from(FULL);
+				const first = files[path]!;
+				expect(await from(FULL.replace("daily", "hourly"), true)).toBe("description");
+				files[path] = first.replace("To Do", "Done");
+				// It was worked on since: what it says is what was changed here.
+				expect(await from(FULL.replace("daily", "hourly"))).toBe("2 tickets: 1 as they were, 1 changed only here.");
+				files[path] = first;
+				expect(await from(FULL.replace("daily", "at noon"))).toBe("description");
+				expect(await from(SHORT)).toBe("2 tickets: 2 as they were.");
+				expect(await from(FULL.replace("daily", "hourly"))).toBe("description");
+			}));
+
+		test("is no longer known of a field that was empty since, and it is asked about when it is set again", () =>
+			withTicket(async (from, files) => {
+				await from(FULL);
+				files[path] = files[path]!.replace("2026-05-01", "2026-06-01");
+				expect(await from(FULL.replace("2026-05-01", ""))).toBe("2 tickets: 2 as they were.");
+				expect(await from(FULL)).toBe("due: 2026-06-01 → 2026-05-01");
+			}));
+
+		test("has changed in one that is laid out in another way here: it is told, and comes in beside the words that are there", () =>
+			withTicket(async (from, files) => {
+				await from(FULL);
+				files[path] = files[path]!.replace("## What is asked", "## The task");
+				expect(await from(FULL)).toBe("2 tickets: 2 as they were.");
+				expect(await from(FULL.replace("daily", "at noon"), true)).toBe('description, under a new "What is asked"');
+				expect(files[path]).toContain("# WL-1: Well 1\n\n## What is asked\n\nDip it at noon.\n\n## The task\n\nDip it daily.\n\n## What done looks like\n");
+				expect(await from(FULL.replace("daily", "at noon"))).toBe("2 tickets: 2 as they were.");
+			}));
 	});
 
 	test("[REQ-09] only what was answered is remembered: a look left with Esc comes again, and so does a ticket put back as it was", async () => {
@@ -4403,22 +4523,25 @@ describe("7. Cycle 3 Adversarial QA View Ratchets [REQ-02][REQ-07][REQ-09][REQ-1
 			return roPath;
 		};
 
-		// 1. importLegacyDoc refuses after picking `specs` when `docs/specs` is nested RO without calling importDocFile.
-		nestedRoSetup("docs/specs");
+		// 1. importLegacyDoc offers no folder that is read-only, and refuses one that is chosen all the same, without calling importDocFile.
+		const readOnlySpecs = nestedRoSetup("docs/specs");
 		let importDocFileCalls = 0;
-		quickPickHandler = async () => "specs";
+		let offered: string[] = [];
+		quickPickHandler = async ({ items }: any) => ((offered = items.map((each: any) => each.label)), readOnlySpecs);
 		await withMockBackend(
 			(method) => {
 				if (method === "importDocFile") {
 					importDocFileCalls++;
 					return { path: `${ROOT}/docs/specs/x.md`, images: [], kind: "md" };
 				}
+				if (method === "files") return [`${ROOT}/docs/specs/wells.md`, `${ROOT}/docs/rain.md`];
 				return null;
 			},
 			async () => {
 				await viewDocs.importLegacyDoc(undefined, `${ROOT}/external.md`);
 			},
 		);
+		expect(offered).toEqual(["Beside external.md", "docs", "Another folder…"]);
 		expect(importDocFileCalls).toBe(0);
 		expect(state.messages.some((m) => m.kind === "error" && /read-only/i.test(m.text))).toBe(true);
 

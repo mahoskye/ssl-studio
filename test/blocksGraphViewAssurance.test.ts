@@ -1701,10 +1701,10 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 		};
 		const SCRIPT = [":PROCEDURE GaugeLevel;", "\t:RETURN 1;", ":ENDPROC;", "", ":PROCEDURE WellDepth;", "\t:RETURN 2;", ":ENDPROC;", "", ":PROCEDURE RainSum;", "\t:RETURN 3;", ":ENDPROC;"];
 		/** The view as it is mounted, its keys, and a language server that marks each line it is asked to format. */
-		const mounted = async (run: (view: { model: any; key: (key: string, more?: object) => Promise<void>; settle: () => Promise<void>; filter: () => any; chosen: () => string; scroller: any; focused: () => number }) => Promise<void>) => {
+		const mounted = async (run: (view: { model: any; key: (key: string, more?: object) => Promise<void>; settle: () => Promise<void>; filter: () => any; chosen: () => string; scroller: any; focused: () => number }) => Promise<void>, script = SCRIPT) => {
 			const root = join("/ws", "gauges");
 			const path = join(root, "src", "Levels.ssl");
-			const model = textWithHistory(SCRIPT.join("\n"), path);
+			const model = textWithHistory(script.join("\n"), path);
 			const session = sessionMod.session as any;
 			const kept = { request: session.request, waitReady: session.waitReady, documentSymbols: session.documentSymbols, formatRanges: session.formatRanges };
 			session.waitReady = async () => {};
@@ -1713,12 +1713,22 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 				m.getLinesContent().slice(from, to! + 1).flatMap((l: string, i: number) => (l && !l.endsWith("~") ? [{ range: { startLineNumber: from! + i + 1, startColumn: 1, endLineNumber: from! + i + 1, endColumn: l.length + 1 }, text: `${l}~` }] : []));
 			const structure = () => {
 				const text: string[] = model.getLinesContent();
-				const nodes = text.flatMap((l, i) => {
-					const name = /^:PROCEDURE (\w+)/.exec(l)?.[1];
-					const end = name ? text.findIndex((other, at) => at > i && other.startsWith(":ENDPROC")) : -1;
-					return name ? [{ kind: "procedure", keyword: "PROCEDURE", name, range: { start: { line: i, character: 0 }, end: { line: end, character: text[end]!.length } }, children: [] }] : [];
-				});
-				return { nodes };
+				const line = (at: number) => ({ start: { line: at, character: 0 }, end: { line: at, character: text[at]!.length } });
+				const within = (from: number, until: number): any[] => {
+					const nodes: any[] = [];
+					for (let i = from; i < until; i++) {
+						const [, kind, name] = /^(:PROCEDURE|\/\* region) (\w+)/.exec(text[i]!) ?? [];
+						if (text[i]!.includes("???")) nodes.push({ kind: "error", range: line(i) });
+						if (!name) continue;
+						const region = kind !== ":PROCEDURE";
+						let open = 1;
+						const end = text.findIndex((other, at) => at > i && (region ? (open += other.startsWith("/* region") ? 1 : other.startsWith("/* endregion") ? -1 : 0) === 0 : other.startsWith(":ENDPROC")));
+						nodes.push({ kind: region ? "region" : "procedure", ...(!region && { keyword: "PROCEDURE" }), name, range: { start: line(i).start, end: line(end).end }, ...(region && { headerRange: line(i), closerRange: line(end) }), children: within(i + 1, end) });
+						i = end;
+					}
+					return nodes;
+				};
+				return { nodes: within(0, text.length) };
 			};
 			session.request = async (method: string) => (method === "ssl/syntaxTree" ? structure() : null);
 			stateMod.documents.set(path, { path, model, mtime: 1, savedVersion: 1, savedText: model.getValue(), binary: false } as any);
@@ -1965,23 +1975,272 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D13)", () =
 				expect([chosen(), focused()]).toEqual(["RainSum", 1]);
 			});
 		});
-		test("a button that goes away with its card gives the keyboard to the cards, and one elsewhere does not", async () => {
-			const { rememberKeyboard } = await import("../src/view/keyboardHome");
-			await mounted(async ({ key, scroller, focused }) => {
-				const button = (parentElement: any) => Object.assign(Object.create((globalThis as any).HTMLElement.prototype), { isConnected: true, parentElement, children: [], matches: () => false, getClientRects: () => [1] });
-				const other = button(Object.assign(Object.create((globalThis as any).HTMLElement.prototype), { children: [], parentElement: null, isConnected: true }));
-				rememberKeyboard(other);
-				other.isConnected = false;
-				await key("ArrowDown", { altKey: true });
-				expect(focused()).toBe(0);
-				const moveDown = button(scroller);
-				rememberKeyboard(moveDown);
-				await key("ArrowDown", { altKey: true });
-				expect(focused()).toBe(0);
-				moveDown.isConnected = false;
+		const GROUPED = [...SCRIPT, "", "/* region Snow;", "", ":PROCEDURE SnowDepth;", "\t:RETURN 4;", ":ENDPROC;", "", "/* endregion;", "", "/* region Tide;", "", "/* endregion;"];
+		/** The procedures and the regions, one behind the other: what is in a region stands between its name and a stroke. */
+		const order = (model: any) => model.getLinesContent().flatMap((l: string) => /^(?::PROCEDURE|\/\* region) (\w+)/.exec(l)?.[1] ?? (l.startsWith("/* endregion") ? "|" : [])).join(" ");
+		/** Answers the list that has come up with the entry of that name. */
+		const pick = async (label: string) => {
+			const { currentDialogOverlay, finishDialogOverlay } = await import("../src/view/dialogs");
+			const list = currentDialogOverlay() as any;
+			finishDialogOverlay(list, list.items.find((item: any) => item.label === label)?.value ?? null);
+			return list as { title: string; items: { label: string; detail?: string; badge?: { text: string } }[] };
+		};
+		test("Move to region… brings all chosen procedures there in one step, and the keys go on from them", async () => {
+			const { activeBlocksView } = await import("../src/view/blocks/blocksBridge");
+			await mounted(async ({ model, key, chosen, focused, settle }) => {
+				await key("ArrowDown", { shiftKey: true });
+				expect(chosen()).toBe("WellDepth");
+				activeBlocksView()!.moveToRegion!();
+				await settle();
+				const list = await pick("Tide");
+				await settle();
+				expect([list.title, ...list.items.map((item) => [item.label, item.detail, item.badge?.text].filter(Boolean).join(", "))]).toEqual(["Move 2 procedures to a region", "Snow, 1 procedure · line 13", "Tide, 0 procedures · line 21", "No region, Out of all regions, current", "New region…, Around what is chosen, under a name of its own"]);
+				expect([order(model), chosen(), focused() > 0]).toEqual(["RainSum Snow SnowDepth | Tide GaugeLevel WellDepth |", "WellDepth", true]);
+				// They are chosen still: the next step takes both.
 				await key("ArrowUp", { altKey: true });
-				expect(focused()).toBe(1);
+				expect(order(model)).toBe("RainSum Snow SnowDepth | GaugeLevel WellDepth Tide |");
+				await key("z", { ctrlKey: true });
+				await key("z", { ctrlKey: true });
+				expect([model.getValue(), chosen()]).toEqual([GROUPED.join("\n"), "WellDepth"]);
+			}, GROUPED);
+		});
+		test("a step into a region and out of it keeps the card chosen, and Escape or a plain step ends that several are", async () => {
+			await mounted(async ({ model, key, chosen }) => {
+				await key("End");
+				await key("ArrowUp");
+				await key("ArrowUp");
+				await key("ArrowUp");
+				expect(chosen()).toBe("RainSum");
+				await key("ArrowDown", { altKey: true });
+				expect([order(model), chosen()]).toEqual(["GaugeLevel WellDepth Snow RainSum SnowDepth | Tide |", "RainSum"]);
+				await key("ArrowUp", { altKey: true });
+				expect([model.getValue(), chosen()]).toEqual([GROUPED.join("\n"), "RainSum"]);
+				await key("ArrowUp", { shiftKey: true });
+				await key("Escape");
+				await key("ArrowUp", { altKey: true });
+				expect(order(model)).toBe("WellDepth GaugeLevel RainSum Snow SnowDepth | Tide |");
+				await key("ArrowDown", { shiftKey: true });
+				await key("ArrowDown");
+				await key("ArrowUp", { altKey: true });
+				expect(order(model)).toBe("WellDepth RainSum GaugeLevel Snow SnowDepth | Tide |");
+			}, GROUPED);
+		});
+		test("a script of which every procedure is deleted is empty, and one undo brings it back", async () => {
+			const { currentDialogOverlay, finishDialogOverlay } = await import("../src/view/dialogs");
+			await mounted(async ({ model, key, settle }) => {
+				await key("a", { ctrlKey: true });
+				await key("Delete");
+				finishDialogOverlay(currentDialogOverlay()!, { button: "Delete", value: "" });
+				await settle();
+				expect(model.getValue()).toBe("");
+				await key("z", { ctrlKey: true });
+				expect(model.getValue()).toBe(SCRIPT.join("\n"));
 			});
+		});
+		test("all chosen procedures are deleted together, and put into a new region together, each a step to undo", async () => {
+			const { currentDialogOverlay, finishDialogOverlay } = await import("../src/view/dialogs");
+			await mounted(async ({ model, key, chosen, settle }) => {
+				await key("a", { ctrlKey: true });
+				await key("Delete");
+				const question = currentDialogOverlay() as any;
+				expect(question.title).toBe("Delete 4 procedures: GaugeLevel, WellDepth, RainSum and 1 more? Undo brings them back.");
+				finishDialogOverlay(question, { button: "Delete", value: "" });
+				await settle();
+				expect(order(model)).toBe("Snow | Tide |");
+				await key("z", { ctrlKey: true });
+				expect(model.getValue()).toBe(GROUPED.join("\n"));
+				await key("Escape");
+				await key("Home");
+				await key("ArrowDown", { shiftKey: true });
+				const { activeBlocksView } = await import("../src/view/blocks/blocksBridge");
+				activeBlocksView()!.moveToRegion!();
+				await settle();
+				await pick("New region…");
+				await settle();
+				finishDialogOverlay(currentDialogOverlay()!, { button: "OK", value: "Wells" });
+				await settle();
+				expect([order(model), chosen()]).toEqual(["Wells GaugeLevel WellDepth | RainSum Snow SnowDepth | Tide |", "WellDepth"]);
+				await key("z", { ctrlKey: true });
+				expect(model.getValue()).toBe(GROUPED.join("\n"));
+			}, GROUPED);
+		});
+		/** Procedures and regions as a text, each procedure by its name and what it returns: `Rain 1 [Snow Depth 2 ]`. */
+		const written = (cards: string) =>
+			cards.replace(/\[(\w+)|\]|(\w+) (\S+)/g, (_, region, name, returns) => (region ? `/* region ${region};\n` : name ? `:PROCEDURE ${name};\n\t:RETURN ${returns};\n:ENDPROC;\n` : "/* endregion;\n")).split(/(?<=\n) /).join("\n").trimEnd().split("\n");
+		const cards = (model: any) => (model.getValue() as string).replace(/~/g, "").replace(/\/\* region (\w+);|\/\* endregion;|:PROCEDURE (\w+);\s*:RETURN ([^;]+);\n:ENDPROC;/g, (_, region, name, returns) => (region ? `[${region}` : name ? `${name} ${returns}` : "]")).split(/\s*\n\s*/).join(" ").trim();
+		/** The question that is asked now, and what is answered: nothing, or the button. */
+		const answered = async (settle: () => Promise<void>, button = "") => {
+			const { currentDialogOverlay, finishDialogOverlay } = await import("../src/view/dialogs");
+			const question = currentDialogOverlay() as any;
+			if (question) finishDialogOverlay(question, { button, value: "" });
+			await settle();
+			return question?.title as string | undefined;
+		};
+		const said = () => snapshot(stateMod.state).messages.map((m) => m.text);
+		/** A change that somebody else makes to the text: a line at its top. The cursor stays in the line it was in. */
+		const changedElsewhere = async (model: any, settle: () => Promise<void>) => {
+			model.pushStackElement();
+			model.pushEditOperations([], [{ range: { startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 1 }, text: "nLevel := 0;\n" }]);
+			model.pushStackElement();
+			stateMod.setState((s) => void (s.cursor = { line: s.cursor.line! + 1, column: 1 }));
+			await new Promise((r) => setTimeout(r, 320));
+			await settle();
+		};
+		const moveTo = async (region: string, settle: () => Promise<void>) => {
+			const { activeBlocksView } = await import("../src/view/blocks/blocksBridge");
+			activeBlocksView()!.moveToRegion!();
+			await settle();
+			const list = await pick(region);
+			await settle();
+			return list.title;
+		};
+		test("of two procedures with one name it is always the chosen one that is moved and deleted, after a step, an undo and a move to a region", async () => {
+			await mounted(async ({ model, key, settle }) => {
+				await key("ArrowDown");
+				await key("ArrowDown");
+				await key("ArrowUp", { shiftKey: true });
+				await key("ArrowUp", { altKey: true });
+				expect(cards(model)).toBe("Rain 2 Read 3 Read 1 Tide 4 [Snow ]");
+				await key("Delete");
+				expect(await answered(settle)).toBe("Delete 2 procedures: Rain and Read in line 5? Undo brings them back.");
+				await key("z", { ctrlKey: true });
+				await key("Delete");
+				expect(await answered(settle)).toBe("Delete 2 procedures: Rain and Read in line 9? Undo brings them back.");
+				await moveTo("Snow", settle);
+				expect(cards(model)).toBe("Read 1 Tide 4 [Snow Rain 2 Read 3 ]");
+				await key("Delete");
+				await answered(settle, "Delete");
+				expect(cards(model)).toBe("Read 1 Tide 4 [Snow ]");
+				// What is brought back is chosen as it was.
+				await key("z", { ctrlKey: true });
+				await key("ArrowUp", { altKey: true });
+				expect(cards(model)).toBe("Read 1 Tide 4 Rain 2 Read 3 [Snow ]");
+				await key("ArrowDown", { shiftKey: true });
+				await key("Escape");
+				await key("Delete");
+				expect(await answered(settle)).toBe("Delete Read in line 13? Undo brings it back.");
+			}, written("Read 1 Rain 2 Read 3 Tide 4 [Snow ]"));
+		});
+		test("a change made elsewhere leaves several chosen, but not where it could be another one of that name", async () => {
+			for (const [text, asked] of [["Hail 1 Rain 2 Read 3", "Delete 2 procedures: Hail and Rain? Undo brings them back."], ["Read 1 Rain 2 Read 3", "Delete Rain? Undo brings it back."]] as const)
+				await mounted(async ({ model, key, settle }) => {
+					await key("ArrowDown", { shiftKey: true });
+					await changedElsewhere(model, settle);
+					await key("Delete");
+					expect(await answered(settle)).toBe(asked);
+				}, written(text));
+		});
+		test("the moved cards stay chosen when the format makes the lines above them longer", async () => {
+			stateMod.setState((s) => void (s.settings.formatOnSave = true));
+			const breaks = () => void ((sessionMod.session as any).formatRanges = async (m: any, [[from, to]]: [number, number][]) => m.getLinesContent().slice(from, to! + 1).flatMap((l: string, i: number) => (l.includes(",") ? [{ range: { startLineNumber: from! + i + 1, startColumn: 1, endLineNumber: from! + i + 1, endColumn: l.length + 1 }, text: l.replace(",", ",\n\t\t") }] : [])));
+			await mounted(async ({ model, key, chosen }) => {
+				breaks();
+				await key("ArrowDown", { shiftKey: true });
+				await key("ArrowDown", { shiftKey: true });
+				await key("ArrowDown", { altKey: true });
+				expect([names(model), chosen(), model.getLineCount()]).toEqual([["Tide;", "Rain;", "Hail;", "Snow;"], "Snow", 18]);
+				await key("ArrowUp", { altKey: true });
+				expect([names(model), chosen()]).toEqual([["Rain;", "Hail;", "Snow;", "Tide;"], "Snow"]);
+			}, written("Rain 1,2 Hail 1,2 Snow 1,2 Tide 4"));
+			await mounted(async ({ key, chosen, settle }) => {
+				breaks();
+				await key("ArrowDown");
+				await key("ArrowDown", { shiftKey: true });
+				await moveTo("No region", settle);
+				expect(chosen()).toBe("Ebb");
+				await key("Delete");
+				expect(await answered(settle)).toBe("Delete 2 procedures: Depth and Ebb? Undo brings them back.");
+			}, written("[Snow Depth 1,2 ] [Tide Ebb 2 ]"));
+		});
+		test("a move to a region formats what was moved and nothing else, no code that could not be read, and is one step to undo", async () => {
+			stateMod.setState((s) => void (s.settings.formatOnSave = true));
+			const text = written("[Snow Depth 1 ] [Tide Ebb ??? Flood 3 ]");
+			await mounted(async ({ model, key, settle }) => {
+				await key("ArrowDown");
+				await key("ArrowDown", { shiftKey: true });
+				await moveTo("No region", settle);
+				expect(cards(model)).toBe("[Snow ] Depth 1 [Tide Flood 3 ] Ebb ???");
+				expect(model.getLinesContent().filter((l: string) => l.endsWith("~"))).toEqual([":PROCEDURE Depth;~", "\t:RETURN 1;~", ":ENDPROC;~", ":PROCEDURE Ebb;~", ":ENDPROC;~"]);
+				await key("z", { ctrlKey: true });
+				expect(model.getValue()).toBe(text.join("\n"));
+			}, text);
+		});
+		test("a card is brought into a folded region within a folded one and is seen there, and goes on from there", async () => {
+			await mounted(async ({ model, key, chosen, settle }) => {
+				await key("ArrowDown");
+				await key("ArrowDown");
+				await key("ArrowLeft");
+				await key("ArrowUp");
+				await key("ArrowLeft");
+				await key("Home");
+				expect(await moveTo("Snow", settle)).toBe("Move Rain to a region");
+				expect([cards(model), chosen()]).toEqual(["[Weather [Snow Depth 2 Rain 1 ] ] Fog 3", "Rain"]);
+				await key("ArrowDown", { altKey: true });
+				expect([cards(model), chosen()]).toEqual(["[Weather [Snow Depth 2 ] Rain 1 ] Fog 3", "Rain"]);
+			}, written("Rain 1 [Weather [Snow Depth 2 ] ] Fog 3"));
+		});
+		test("what was asked about a text that has changed meanwhile is not done, and that is said", async () => {
+			const { currentDialogOverlay } = await import("../src/view/dialogs");
+			const { activeBlocksView } = await import("../src/view/blocks/blocksBridge");
+			await mounted(async ({ model, key, settle }) => {
+				await key("ArrowDown", { shiftKey: true });
+				activeBlocksView()!.moveToRegion!();
+				await settle();
+				await changedElsewhere(model, settle);
+				await pick("Snow");
+				await settle();
+				expect([cards(model), said().at(-1)]).toEqual(["nLevel := 0; Rain 1 Hail 2 [Snow ]", "The text changed while the region was asked for. Nothing was moved: try again."]);
+				await key("Delete");
+				expect((currentDialogOverlay() as any).title).toStartWith("Delete 2 procedures");
+				await changedElsewhere(model, settle);
+				await answered(settle, "Delete");
+				expect([cards(model), said().at(-1)]).toEqual(["nLevel := 0; nLevel := 0; Rain 1 Hail 2 [Snow ]", "The text changed while this was asked. Nothing was deleted: try again."]);
+			}, written("Rain 1 Hail 2 [Snow ]"));
+		});
+		test("a step of cards that stand apart is not made, and that is said; the cursor on another card ends that several are chosen", async () => {
+			await mounted(async ({ model, key, settle }) => {
+				await key("ArrowDown");
+				await key("ArrowDown", { shiftKey: true });
+				await key("ArrowUp", { altKey: true });
+				expect([cards(model), said().at(-1)]).toEqual(["Rain 1 Hail 2 [Snow Depth 3 ]", "The chosen procedures do not stand one behind the other. “Move to region…” takes them all."]);
+				for (const line of [1, 5]) {
+					stateMod.setState((s) => void (s.cursor = { line, column: 1 }));
+					await settle();
+				}
+				await key("ArrowUp", { altKey: true });
+				expect(cards(model)).toBe("Hail 2 Rain 1 [Snow Depth 3 ]");
+			}, written("Rain 1 Hail 2 [Snow Depth 3 ]"));
+		});
+		test("all are chosen from wherever the cursor is, and what comes up after several are deleted is the card that follows", async () => {
+			await mounted(async ({ model, key, chosen, settle }) => {
+				expect(chosen()).toBe("none");
+				await key("a", { ctrlKey: true });
+				await key("Delete");
+				expect(await answered(settle)).toBe("Delete 4 procedures: Rain, Hail, Snow and 1 more? Undo brings them back.");
+				await key("Escape");
+				await key("ArrowDown");
+				// The one the cursor is on stays the one the keys go on from.
+				await key("a", { ctrlKey: true });
+				expect(chosen()).toBe("Hail");
+				await key("Escape");
+				await key("ArrowDown", { shiftKey: true });
+				await key("Delete");
+				await answered(settle, "Delete");
+				expect([cards(model), chosen()]).toEqual(["nLevel := 0; Rain 1 Tide 4", "Tide"]);
+				// Of the last ones it is the one before them.
+				await key("Delete");
+				await answered(settle, "Delete");
+				expect(chosen()).toBe("Rain");
+			}, ["nLevel := 0;", "", ...written("Rain 1 Hail 2 Snow 3 Tide 4")]);
+		});
+		test("from a line of its code a procedure is moved to a region", async () => {
+			await mounted(async ({ model, key, chosen, settle }) => {
+				await key("Enter");
+				await key("ArrowDown");
+				expect(chosen()).toBe("none");
+				expect(await moveTo("Snow", settle)).toBe("Move Rain to a region");
+				expect(cards(model)).toBe("Hail 2 [Snow Rain 1 ]");
+			}, written("Rain 1 Hail 2 [Snow ]"));
 		});
 	});
 

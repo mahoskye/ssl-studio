@@ -3,6 +3,8 @@
 # Beside them four jobs on Linux break the app on purpose, a quarter of the
 # breaks each, and see that the tests notice (ADR 0061). On one system: what is
 # asked is about the tests.
+# The walks that press everything the window shows (ADR 0121) have jobs of
+# their own on each OS, so that the others do not wait for them.
 name: build
 
 on:
@@ -29,7 +31,10 @@ jobs:
           ${{ fromJSON(startsWith(github.ref_name, 'mac-check/') && '[{"os": "macos-latest"}]' || '[
           {"os": "windows-latest"}, {"os": "ubuntu-latest"}, {"os": "macos-latest"},
           {"os": "ubuntu-latest", "breaks": "1/4"}, {"os": "ubuntu-latest", "breaks": "2/4"},
-          {"os": "ubuntu-latest", "breaks": "3/4"}, {"os": "ubuntu-latest", "breaks": "4/4"}]') }}
+          {"os": "ubuntu-latest", "breaks": "3/4"}, {"os": "ubuntu-latest", "breaks": "4/4"},
+          {"os": "windows-latest", "walks": "1/3"}, {"os": "windows-latest", "walks": "2/3"}, {"os": "windows-latest", "walks": "3/3"},
+          {"os": "ubuntu-latest", "walks": "1/2"}, {"os": "ubuntu-latest", "walks": "2/2"},
+          {"os": "macos-latest", "walks": "1/3"}, {"os": "macos-latest", "walks": "2/3"}, {"os": "macos-latest", "walks": "3/3"}]') }}
     runs-on: ${{ matrix.os }}
     # Without this a stalled step waits for six hours.
     timeout-minutes: 45
@@ -92,13 +97,18 @@ jobs:
 
       - name: Type check
         id: check
-        if: ${{ !matrix.breaks }}
+        if: ${{ !matrix.breaks && !matrix.walks }}
         run: hutch run check
 
       # The tests run when the type check fails too: one failed check hid what the tests do on that system.
       - name: Tests
         if: ${{ !cancelled() && steps.check.conclusion != 'skipped' }}
-        run: bun scripts/test.ts
+        # A mac-check has one job, and all of them in it.
+        run: bun scripts/test.ts ${{ !startsWith(github.ref_name, 'mac-check/') && '--no-walks' || '' }}
+
+      - name: Walks
+        if: ${{ matrix.walks }}
+        run: bun scripts/test.ts --walks --part ${{ matrix.walks }}
 
       # Each test is run as the code is before it is run broken, so nothing else is asked first.
       - name: Breaks
@@ -115,11 +125,11 @@ jobs:
           exit $((first | second))
 
       - name: Release build
-        if: ${{ !matrix.breaks }}
+        if: ${{ !matrix.breaks && !matrix.walks }}
         run: hutch run build
 
       - uses: actions/upload-artifact@v7
-        if: ${{ !matrix.breaks && !startsWith(github.ref_name, 'mac-check/') }}
+        if: ${{ !matrix.breaks && !matrix.walks && !startsWith(github.ref_name, 'mac-check/') }}
         with:
           name: ssl-studio-${{ matrix.os }}
           path: artifacts/

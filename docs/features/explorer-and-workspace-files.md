@@ -215,6 +215,7 @@ Append-only log of changes from the initial living spec.
 | `2026-12-27` | Category renamed | Whole names only | Also says where a text ends behind the old name, `"Meters."`, and shows those places. |
 | `2026-12-28` | Double click | Shut the tree | The second click is for the file of the first, though the tree went down meanwhile (`REQ-02`). |
 | `2026-12-28` | No watch left | Changes not seen | It is said once, and looked for each time the window is come back to (`REQ-17`). |
+| `2026-12-28` | Word file dropped | Losses not said | The notice says where its pictures went, and what of it did not come in (`REQ-09`). |
 | `2026-12-28` | Replaced folder | F2 left callers out | The backend tells of it (`folderReplaced`), and the language server starts anew (`REQ-17`). |
 | `2026-12-28` | New date on a folder | Taken for a new one | Only another folder, or the end of its watch, counts as a replacement (`REQ-17`). |
 | `2026-12-28` | Folder away briefly | New scripts unknown | Where a file was looked for meanwhile, its return counts as a replacement (`REQ-17`). |

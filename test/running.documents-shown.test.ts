@@ -105,6 +105,7 @@ async function asAReader<T>(app: RunningApp, file: string, look: (reader: Browse
 	const asked: string[] = [];
 	const reader = await Browser.open(`file://${join(app.base, "downloads", file)}`, mkdtempSync(join(app.base, "reader-")), { width: 900, height: 700 }, (method, params) => method === "Network.requestWillBeSent" && asked.push(params.request.url));
 	try {
+		for (const from = Date.now(); Date.now() - from < 20_000 && !(await reader.evaluate<boolean>("location.protocol === 'file:' && document.readyState === 'complete'").catch(() => false)); ) await Bun.sleep(50);
 		await reader.settle();
 		return await look(reader, asked);
 	} finally {

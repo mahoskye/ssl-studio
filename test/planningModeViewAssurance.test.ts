@@ -1791,7 +1791,7 @@ describe("Planning Mode — Bridge, Runtime Automation, Hygiene & Source Contrac
 		expect(planViewSrc).toContain("++layoutRun");
 		expect(planViewSrc).toContain("cancelActiveDrag");
 		expect(planViewSrc).toContain("SUGGESTED_ONLY");
-		expect(planViewSrc).toContain("lineToKeep(");
+		expect(planViewSrc).toContain("nodePlace(printed, next, lead)");
 		expect(planViewSrc).toContain("marqueeMoved(");
 		expect(planViewSrc).toContain("props.group");
 		expect(planViewSrc).toContain("nodeFor");
@@ -1931,7 +1931,7 @@ describe("Planning Mode — Bridge, Runtime Automation, Hygiene & Source Contrac
 		expect(floatPos).toContain("canvasSize()");
 		expect(floatPos).toContain('floatBarHalfWidth("multi"');
 		expect(floatPos).toContain('floatBarHalfWidth("edge"');
-		expect(floatPos).toContain('floatBarHalfWidth("node"');
+		expect(floatPos).toContain('floatBarHalfWidth(to ? "open" : "node"');
 
 		// Multi-select bar collapses verbose labels on compact/tight canvases so 3+ nodes fit inside 310px & 410px with 0 clip
 		expect(planViewSrc).toContain("MULTI_ALIGN_BUTTONS");
@@ -2671,9 +2671,9 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 			ctx.dispose();
 		}
 
-		// 2. PlanCodeDrilldown Target scripts handles Escape revert+blur; DraftAnswerInput handles Escape + holdsPendingEdit; inline edit guards IME
+		// 2. PlanCodeDrilldown Target scripts takes the text back on Escape and leads to the chart; DraftAnswerInput handles Escape + holdsPendingEdit; inline edit guards IME
 		const drilldownSrc = readSrc("src/view/plan/PlanCodeDrilldown.tsx");
-		expect(drilldownSrc).toMatch(/if \(e\.key === "Escape"\)[\s\S]{0,180}scripts\.revert\(\)[\s\S]{0,80}el\.blur\(\)/);
+		expect(drilldownSrc).toMatch(/if \(e\.key === "Escape"\)[\s\S]{0,180}scripts\.revert\(\)[\s\S]{0,80}focusEditor\(\)/);
 
 		const assistantSrc = readSrc("src/view/plan/PlanAssistant.tsx");
 		const draftFn = between(assistantSrc, "export function createDraftAnswer(", "export function StuckUnitAnswerInput(");
@@ -2968,6 +2968,28 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 			choose(first.from);
 			await shown(wide, "e", "Delete", () => expect(plan().edges).toHaveLength(ids.length - 2), "ctrl+z", "ctrl+y", "ctrl+z", () => expect(plan().edges).toHaveLength(ids.length - 1), "Delete", () => expect(plan().edges).toHaveLength(ids.length - 2), "ctrl+z");
 			expect(plan().nodes.map((n: any) => n.id)).toEqual(ids);
+		} finally {
+			done();
+		}
+	});
+
+	test("[REQ-12] a chart with an open end is not called clean, also before the check of the project has come round", async () => {
+		const { path, shown, done } = drawnChart();
+		const model = documents.get(path)!.model;
+		setState((s) => void (s.cursor = { ...s.cursor, line: 1 + model.getValue().split("\n").findIndex((line: string) => line.includes(`"id": "n2"`)) }));
+		flush();
+		type Chart = { part: (is: (props: any) => boolean) => any };
+		const said = (chart: Chart) => chart.part((props) => /^plan-status-menu (ok|warn)$/.test(props.class)).title;
+		try {
+			await shown(
+				{ width: 1200, height: 800 },
+				(_, __, chart) => expect(said(chart)).toStartWith("Clean"),
+				"b",
+				(_, wordsBox) => wordsBox().press("Escape"),
+				(_, __, chart) => expect(said(chart)).toStartWith("1 finding"),
+				"ctrl+z",
+				(_, __, chart) => expect(said(chart)).toStartWith("Clean"),
+			);
 		} finally {
 			done();
 		}

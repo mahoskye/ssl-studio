@@ -90,13 +90,20 @@ export function stopIndex(rows: { key: string; selected: boolean }[], stopKey: s
 
 /**
  * Where focus goes when the focused row was redrawn or removed: the row with
- * the same key, else the row now at the same place, else the last. -1 in an
- * empty list.
+ * the same key, else the one that stands now where it stood among the rows
+ * that are left of `before`, else the last. Its number in the list does not
+ * say that: a file that is staged goes from one group to one above it. -1 in
+ * an empty list.
  */
-export function restoreIndex(keys: string[], key: string, index: number): number {
+export function restoreIndex(keys: string[], key: string, before: string[]): number {
 	if (!keys.length) return -1;
-	const same = key ? keys.indexOf(key) : -1;
-	return same >= 0 ? same : Math.max(0, Math.min(index, keys.length - 1));
+	if (key && keys.includes(key)) return keys.indexOf(key);
+	const at = before.indexOf(key);
+	const isLeft = (each: string) => keys.includes(each);
+	const above = before.slice(0, Math.max(0, at)).findLast(isLeft);
+	if (above !== undefined) return Math.min(keys.indexOf(above) + 1, keys.length - 1);
+	const below = before.slice(at + 1).find(isLeft);
+	return below !== undefined ? keys.indexOf(below) : Math.max(0, Math.min(at, keys.length - 1));
 }
 
 /**

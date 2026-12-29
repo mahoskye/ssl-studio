@@ -108,7 +108,8 @@ const known = async (app: RunningApp, procedures: string[]) => {
 	await app.until(`drawn are ${procedures}`, async () => (await drawn()) === procedures.join() && Boolean((calls = /\d+ procedures, \d+ calls/.exec(await app.look())?.[0])));
 	await app.open("Reports/Weekly.ssl");
 	await app.goTo(4, 42);
-	await app.keys("f12");
+	// A server that is still reading leads nowhere, and the key is pressed once more.
+	for (const from = Date.now(); !(await app.look()).match(/tab "Depths\.ssl.*selected/) && Date.now() - from < 20_000; await Bun.sleep(700)) await app.keys("f12");
 	await app.sees(/tab "Depths\.ssl.*selected/);
 	await app.sees("Line 1, column 12.");
 	await app.keys("shift+f12");

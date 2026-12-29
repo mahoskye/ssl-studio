@@ -3,6 +3,7 @@
 // much of it is above the edge.
 import type { BlockInfo, EditorView } from "@codemirror/view";
 import type { Page } from "./bringInto";
+import { linesDrawnAsOne } from "./cmFlow";
 import type { monaco } from "./monaco";
 
 /** The line, the part of it that is above the edge, and, where the page shows what stands above a drawn text, how far it is scrolled. */
@@ -15,13 +16,16 @@ const SLIVER = 4;
 function linesIn(view: EditorView, block: BlockInfo) {
 	const { doc } = view.state;
 	const first = doc.lineAt(block.from).number;
-	// What is folded away is a line of text, with the first of its lines in sight.
-	const many = !Array.isArray(block.type) && !block.widget ? 1 : doc.lineAt(block.to).number - first + 1;
+	// Text is one line, and in the reading view those that flow on from it. What is folded away has the first of its lines in sight.
+	const text = !Array.isArray(block.type) && !block.widget;
+	const many = text ? linesDrawnAsOne(view.state, first) : doc.lineAt(block.to).number - first + 1;
 	const top = (nth: number): number => {
 		if (nth <= 0) return block.top;
 		if (nth >= many) return block.bottom;
-		const drawn = view.coordsAtPos(doc.line(first + nth).from);
+		const drawn = view.coordsAtPos(doc.line(first + nth).from, 1);
 		const at = drawn ? drawn.top - view.documentTop : block.top;
+		// A line that flows on may begin where the one above it does.
+		if (text && drawn) return Math.max(block.top, Math.min(at, block.bottom));
 		return at > block.top + 1 ? Math.min(at, block.bottom) : block.top + (block.height * nth) / many;
 	};
 	/** The last line that begins above a height. */
@@ -39,7 +43,15 @@ function linesIn(view: EditorView, block: BlockInfo) {
 		const at = top(nth);
 		return { nth: nth && at > block.top ? above(at - 0.5) + 1 : 0, at, next: top(above(at + 0.5) + 1) };
 	};
-	return { first, many, above, of };
+	return { first, many, top, above, of };
+}
+
+/** How far down in the drawn text a line begins: one that flows on from the line above begins somewhere in its paragraph. */
+export function topOfLine(view: EditorView, line: number): number {
+	const { doc } = view.state;
+	const block = view.lineBlockAt(doc.line(Math.max(1, Math.min(line, doc.lines))).from);
+	const lines = linesIn(view, block);
+	return Array.isArray(block.type) || block.widget ? block.top : lines.top(Math.min(line - lines.first, lines.many - 1));
 }
 
 /**

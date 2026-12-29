@@ -746,7 +746,7 @@ describe("tickets from a ticket system's export", () => {
 		const expected = { key: "DEMO-103", title: "A report of the samples due soon", status: "In Progress", type: "Story", source: undefined, parent: "DEMO-100", related: ["DEMO-101", "DEMO-102"], description: "Each morning the lab wants a list.\n\n- soonest first" };
 		expect(ticketsFromJson(issue).tickets).toEqual([expected]);
 		expect(ticketsFromJson([issue]).tickets).toEqual([expected]);
-		expect(ticketsFromJson({ issues: [issue, { key: "DEMO-1" }] })).toEqual({ tickets: [expected], skipped: 1 });
+		expect(ticketsFromJson({ issues: [issue, { key: "DEMO-1" }] })).toMatchObject({ tickets: [expected], skipped: 1 });
 		expect(ticketsFromJson({ key: "A-1", summary: "Plain", status: "open", description: "As text." }).tickets[0]).toMatchObject({ key: "A-1", title: "Plain", status: "open", description: "As text." });
 		expect(ticketsFromJson("nothing").problem).toBeDefined();
 	});

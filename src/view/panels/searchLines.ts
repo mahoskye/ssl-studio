@@ -763,17 +763,3 @@ export function canPreviewReplaceLine(params: {
 		params.textLength < params.lineWindow
 	);
 }
-
-/**
- * True when keyboard focus was held by a transient control inside the Search panel
- * that unmounted or became disabled and dropped focus to `document.body`, so Search
- * should restore focus to `#search-input` instead of leaking keys to the Menu Bar (C2-P2-D1).
- */
-export function shouldRecoverSearchFocus(params: {
-	wasInSearch: boolean;
-	prevConnected: boolean;
-	activeIsBodyOrNull: boolean;
-	inputConnected: boolean;
-}): boolean {
-	return params.wasInSearch && params.inputConnected && params.activeIsBodyOrNull;
-}

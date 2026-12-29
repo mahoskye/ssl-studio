@@ -962,7 +962,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 			notify("This workspace customization is read-only — unlock its folder to delete it.", "error");
 			return;
 		}
-		const picked = await choose(`Delete “${title}”? This removes the file from disk and cannot be undone.`, ["Delete"]);
+		const picked = await choose(`Delete “${title}”? This removes the file from disk and cannot be undone.`, ["Delete"], { danger: "Delete" });
 		if (picked !== "Delete" || disposed) return;
 		if (scope === "workspace") {
 			const liveWs = snapshot(state).workspace;
@@ -1153,7 +1153,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 			notify("This workspace MCP configuration is read-only — unlock its folder to remove workspace MCP servers.", "error");
 			return;
 		}
-		const picked = await choose(`Remove MCP server “${entry.id}” from ${entry.scope} mcp.json?`, ["Remove server"]);
+		const picked = await choose(`Remove MCP server “${entry.id}” from ${entry.scope} mcp.json?`, ["Remove server"], { danger: "Remove server" });
 		if (picked !== "Remove server" || disposed) return;
 		if (entry.scope === "workspace") {
 			const liveWs = snapshot(state).workspace;
@@ -1382,7 +1382,7 @@ export function CustomizationsWorkspace(props: { embedded: boolean }) {
 								});
 							};
 							return (
-								<div class="cust-drawer" ref={(el) => (drawerEl = el)} role="region" aria-label={drawerLocked() ? "View customization file (read-only)" : "Edit customization file"}>
+								<div class="cust-drawer" data-surface="" ref={(el) => (drawerEl = el)} role="region" aria-label={drawerLocked() ? "View customization file (read-only)" : "Edit customization file"}>
 									<div class="cust-drawer-head">
 										<div class="cust-drawer-meta">
 											<Icon name="file-code" />

@@ -331,6 +331,8 @@ and interactive controls live in the History panel UI.
 | `2026-12-28` | Older and Newer | Lost the keyboard | The keyboard stays on the button, and at either end goes to the other one (`REQ-14`). |
 | `2026-12-28` | Back at Current | Script took the keys | With `vs Current` the last step leaves the keyboard in History, on Older (`REQ-14`). |
 | `2026-12-28` | Another file's entry | The bare name | The notice gives the path in the project when the open file has the same name (`REQ-12`). |
+| `2026-12-28` | Older, pressed twice | Went back by one | At the oldest revision one press too many does nothing (`REQ-14`). |
+| `2026-12-28` | Delete a snapshot | Opened on Delete | The question opens on “Cancel”, and Enter pressed twice deletes nothing (`REQ-15`). |
 
 ---
 

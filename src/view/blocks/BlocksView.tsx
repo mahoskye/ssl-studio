@@ -29,7 +29,6 @@ import { noteCursor } from "../navigation";
 import { docs, isMarkdown } from "../project";
 import { canonical, dismiss, documents, folderForPath, holdsPendingEdit, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openFile, readOnlyFolderForPath, relativeInWorkspace, resolveLiveSettingsForPath, setState, saidNow, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
-import { keyboardIsLostIn } from "../keyboardHome";
 import { typedBox } from "../typedBox";
 import { keyboardIsFree, registerBlocksView, unregisterBlocksView, type BlocksBridgeHandle } from "./blocksBridge";
 import {
@@ -37,6 +36,8 @@ import {
 	canRelocateSpan,
 	cardMove,
 	cardOf,
+	cardsToRegion,
+	changedLines,
 	chooseCardPlacement,
 	collectVisibleBlocks,
 	cutOut,
@@ -47,11 +48,13 @@ import {
 	extractScriptCalls,
 	foldsOf,
 	formatStaysWithin,
+	gatherCards,
 	hasInlineEditDrifted,
 	indentForDrop,
 	insertionAt,
 	insertionLineFor,
 	keepDepth,
+	lineAfter,
 	linesToDelete,
 	linesWithEdits,
 	openFolds,
@@ -65,20 +68,20 @@ import {
 	procedureGroups,
 	rawSpans,
 	regionNameRefusal,
-	relocateCard,
+	regionsOf,
 	resolveBlockKeyAction,
 	resolveRelocateTarget,
 	resolveVisibleSelectionKey,
 	shownLine,
-	spanAfterSwap,
 	splitHeader,
 	staleNotice,
 	staleReason,
+	stepCards,
 	summarizeEntryNodes,
-	swapLines,
 	treeFromSyntax,
 	type CardCallRef,
 	type CardCallerRef,
+	type CardHeads,
 	type EntryCardDescriptor,
 	type FoldMemory,
 	type Node,
@@ -122,12 +125,22 @@ const scrollTopByPath = keptByPath(new Map<string, number>());
 let collapsedRoot: string | undefined;
 const [blocksResetEpoch, setBlocksResetEpoch] = createSignal(0);
 
-/** Clears module-level Blocks session caches on full workspace switch/close, even when BlocksView is unmounted. */
-const chosenCards = chosenAt<Span>();
+/** What was seen on the cards of each file, for the comments in its first lines (`CardHeads`, model.ts). */
+const headsByPath = keptByPath(new Map<string, CardHeads>());
+/** Several chosen procedures, by the lines they begin in, and the one that Shift chooses from. */
+type Several = { lines: number[]; from?: number };
+/** The block that was chosen before and after an edit made here, and all of them when there were several. */
+const chosenCards = chosenAt<Span & { several?: Several }>();
 const linesText = (n: number) => `${n} ${n === 1 ? "line" : "lines"}`;
+const proceduresText = (region: Node) => {
+	const n = region.children.filter((c) => c.kind === "procedure").length;
+	return `${n} ${n === 1 ? "procedure" : "procedures"}`;
+};
 
+/** Clears module-level Blocks session caches on full workspace switch/close, even when BlocksView is unmounted. */
 export function resetBlocksSessionCache(): void {
 	collapsedByPath.clear();
+	headsByPath.clear();
 	codeOpenByPath.clear();
 	scrollTopByPath.clear();
 	collapsedRoot = undefined;
@@ -147,7 +160,7 @@ export function blocksShortcutLabels(mac = isMacPlatform()) {
 		moveUp: `Move up (${alt}+Up)`,
 		moveDown: `Move down (${alt}+Down)`,
 		filter: `Filter regions and procedures (${find})`,
-		overview: `Script structure overview. ${find} filters; ${alt}+Up/Down reorders; Enter toggles code; ${undo} undoes.`,
+		overview: `Script structure overview. ${find} filters; Shift+Up/Down chooses several; ${alt}+Up/Down moves, into regions and out; Enter toggles code; ${undo} undoes.`,
 	};
 }
 
@@ -207,11 +220,38 @@ export function BlocksView(props: { path: string; group: number }) {
 	const [collapseVersion, setCollapseVersion] = createSignal(0);
 	// A fold is kept by the block's place in the structure (`fold`, model.ts), not by its line: kept by line, the
 	// folds sat on other blocks as soon as a line was added or removed above them. A leaf has no fold to keep.
-	const isCollapsed = (n: Node) => (collapseVersion(), Boolean(n.fold && collapsed().has(n.fold)));
-	const toggle = (n: Node) => {
-		if (!n.fold) return;
-		collapsed().has(n.fold) ? collapsed().delete(n.fold) : collapsed().add(n.fold);
+	const isFolded = (fold: string | undefined) => (collapseVersion(), Boolean(fold && collapsed().has(fold)));
+	const isCollapsed = (n: Node) => isFolded(n.fold);
+	const toggleFold = (fold: string | undefined) => {
+		if (!fold) return;
+		collapsed().has(fold) ? collapsed().delete(fold) : collapsed().add(fold);
 		setCollapseVersion((v) => v + 1);
+	};
+	const toggle = (n: Node) => toggleFold(n.fold);
+	/** The chosen procedures when there are several, by their folds: the names stay when the lines move. */
+	const [chosenFolds, setChosenFolds] = createSignal<ReadonlySet<string>>(new Set());
+	/** The one that Shift chooses from. */
+	let chosenFrom: string | undefined;
+	const chooseOne = () => void (untrack(chosenFolds).size && setChosenFolds(new Set<string>()));
+	/**
+	 * Where the chosen procedures stand in a text that was changed here, until its blocks are read. Their names do not
+	 * say it: of two procedures with one name each is known by its place among them, and a move changes that.
+	 */
+	let chosenThere: (Several & { version: number }) | undefined;
+	/** Chooses the same procedures in the blocks that are read now. Changed elsewhere, a text with two of one name does not say which is which, and none stays chosen but the one the cursor is on. */
+	const chooseAgain = (root: Node, version: number) => {
+		const there = chosenThere?.version === version ? chosenThere : undefined;
+		const folds = untrack(chosenFolds);
+		chosenThere = undefined;
+		if (!there && (!folds.size || version === treeVersionId)) return;
+		const proceduresOf = (from: Node) => [...nodePlaces(from).keys()].filter((n) => n.kind === "procedure");
+		const now = proceduresOf(root);
+		if (there) {
+			chosenFrom = now.find((n) => n.start === there.from)?.fold;
+			return void setChosenFolds(new Set(now.filter((n) => there.lines.includes(n.start)).map((n) => n.fold!)));
+		}
+		const twice = (all: Node[]) => all.some((n) => folds.has(n.fold!) && all.some((other) => other !== n && other.name === n.name));
+		if (twice(now) || (tree.root && twice(proceduresOf(tree.root)))) chooseOne();
 	};
 	const isCodeOpen = (key: string) => (codeOpenVersion(), codeOpenFor(props.path).has(key));
 	const toggleCodeOpen = (key: string) => {
@@ -246,6 +286,7 @@ export function BlocksView(props: { path: string; group: number }) {
 		(root) => {
 			if (collapsedRoot !== undefined && collapsedRoot !== root) {
 				collapsedByPath.clear();
+				headsByPath.clear();
 				codeOpenByPath.clear();
 				scrollTopByPath.clear();
 				setCollapseVersion((v) => v + 1);
@@ -336,9 +377,11 @@ export function BlocksView(props: { path: string; group: number }) {
 					const walk = (list: monaco.languages.DocumentSymbol[]) =>
 						list.forEach((s) => (s.kind === monaco.languages.SymbolKind.Function || s.kind === monaco.languages.SymbolKind.Method ? params.set(s.name, (s.children ?? []).map((c) => c.name)) : walk(s.children ?? [])));
 					walk(symbols);
-					const root = treeFromSyntax(model.getLinesContent(), result?.nodes ?? [], (name) => params.get(name));
+					if (!headsByPath.has(path)) headsByPath.set(path, new Map());
+					const root = treeFromSyntax(model.getLinesContent(), result?.nodes ?? [], (name) => params.get(name), headsByPath.get(path));
 					// The answer is for the text as it was when asked: a file closed, edited, or swapped since is not this one.
 					if (stale()) return;
+					chooseAgain(root, startVersion);
 					treeVersionId = startVersion;
 					setFailed(null);
 					setTree((s) => {
@@ -725,16 +768,28 @@ export function BlocksView(props: { path: string; group: number }) {
 		ownEditVersion = doc()?.model.getVersionId() ?? -1;
 		ownEditAt = performance.now();
 	};
-	/** The card an edit is made on, and the one that is chosen after it: undo and redo come back to them. */
-	const editBegins = (span: Span) => chosenCards.before(doc()?.model, { start: span.start, end: span.end });
-	const editEnds = (span: Span) => chosenCards.after(doc()?.model, { start: span.start, end: span.end });
+	/** The card an edit is made on, and the one that is chosen after it, or several: undo and redo come back to them. */
+	const editBegins = (span: Span) => chosenCards.before(doc()?.model, { start: span.start, end: span.end, several: severalNow() });
+	const editEnds = (span: Span, several?: Several) => {
+		chosenCards.after(doc()?.model, { start: span.start, end: span.end, several });
+		chooseThere(several);
+	};
+	const severalNow = (): Several | undefined => (chosen().length ? { lines: chosen().map((n) => n.start), from: chosen().find((n) => n.fold === chosenFrom)?.start } : undefined);
+	/** The same ones where their lines have gone. */
+	const severalAt = (several: Several | undefined, line: (was: number) => number): Several | undefined => several && { lines: several.lines.map(line), from: several.from && line(several.from) };
+	/** These are the chosen ones in the text as it is now, or with none the one alone that the cursor is on. */
+	const chooseThere = (several: Several | undefined) => {
+		const model = doc()?.model;
+		chosenThere = several && model && !model.isDisposed() ? { ...several, version: model.getVersionId() } : undefined;
+		if (!chosenThere) chooseOne();
+	};
 	/** One step of the text's own history, and the card the step was made on. */
 	const step = (which: "undo" | "redo") => {
 		const editor = editors[props.group];
 		const model = doc()?.model;
 		if (!model || model.isDisposed()) return;
 		const at = chosenCards.step(model, () => (editor ? editor.trigger("blocks", which, null) : which === "redo" ? model.redo() : model.undo()));
-		if (at) select(at);
+		if (at) select(at), chooseThere(at.several);
 		// Read at once: the keys that follow go by the blocks of the text as it is now.
 		if (!isTreeFresh(model)) editedHere();
 	};
@@ -777,16 +832,19 @@ export function BlocksView(props: { path: string; group: number }) {
 	 * on its own, and an answer that changes any line outside its run is not applied at all (`formatStaysWithin`).
 	 * No view may rewrite code it does not understand, and a statement the server finds no end of reaches as far
 	 * as the procedure does.
+	 *
+	 * The answer says which line each line has become, and is nothing when the text was changed elsewhere meanwhile.
 	 */
-	const formatLines = async (start: number, end: number, raw: Span[] = []) => {
+	const formatLines = async (start: number, end: number, raw: Span[] = []): Promise<((line: number) => number) | undefined> => {
 		const startPath = props.path;
 		const startEpoch = workspaceResetEpoch();
 		const model = doc()?.model;
+		const asWritten = (line: number) => line;
 		if (!model || model.isDisposed() || isPathReadOnly(props.path)) return;
 		try {
 			// Asked only of a server that is running. One that is starting would be waited for, with the undo step
 			// open all the while, and one that is stopped has no answer: the edit then stands as it was written.
-			if (state.lsp.state !== "running") return;
+			if (state.lsp.state !== "running") return asWritten;
 			const version = model.getVersionId();
 			const kept: monaco.editor.IIdentifiedSingleEditOperation[] = [];
 			for (const run of cutOut({ start: Math.max(1, start), end: Math.min(end, model.getLineCount()) }, raw)) {
@@ -796,12 +854,16 @@ export function BlocksView(props: { path: string; group: number }) {
 				if (edits.length && formatStaysWithin(before, linesWithEdits(before, edits), run)) kept.push(...edits);
 			}
 			if (kept.length && !blocksDisposed && props.path === startPath && workspaceResetEpoch() === startEpoch && !model.isDisposed() && doc()?.model === model && !isPathReadOnly(startPath)) {
+				const before = model.getLinesContent();
 				// A click on another card has put the text's cursor there meanwhile, and that ends a step (undoStops.ts).
 				model.popStackElement();
 				model.pushEditOperations([], kept, () => null);
+				return (line) => lineAfter(line, before, kept);
 			}
+			return asWritten;
 		} catch {
 			// The edit stands unformatted; format on save will tidy it.
+			return asWritten;
 		} finally {
 			if (!model.isDisposed()) model.pushStackElement();
 		}
@@ -826,30 +888,64 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (early && !isTreeFresh(model)) return;
 		if (!canChange(model) || !within(n)) return;
 		// The card as it is drawn moves past the card next to it: a procedure with its doc block, not past it.
+		const cards = together(n);
+		const swapped = stepCards(model.getLinesContent(), places(), cards, direction, isCollapsed);
+		if (swapped === "apart") return void notify("The chosen procedures do not stand one behind the other. “Move to region…” takes them all.");
+		if (!swapped) return;
+		await carryOut(model, swapped, swapped.mapSpan, cards.map(spanOf), rawSpans(tree.root, swapped), n);
+	};
+	/** The card a node is drawn in, from its first line to its last. */
+	const spanOf = (n: Node): Span => {
 		const parent = parentOf(n);
-		const way = parent && cardMove(parent, n, direction);
-		if (!way || !within(way.a) || !within(way.b)) return;
-		const height = n.end - n.start;
-		const swapped = swapLines(model.getLinesContent(), way.a, way.b);
-		// Only the card that was moved is formatted, as with a card that is dragged: the one it passes was not touched,
-		// and its long lines came out wrapped anew in the difference. Code the server could not read moves as it is written.
-		const autoFormat = Boolean(resolveLiveSettingsForPath(props.path).formatOnSave);
-		const own = spanAfterSwap(direction < 0 ? way.b : way.a, way.a, way.b);
-		const raw = rawSpans(tree.root, swapped).map((span) => spanAfterSwap(span, way.a, way.b));
+		return parent ? cardOf(parent, n) : { start: n.start, end: n.end };
+	};
+	/** What a question calls a procedure or a region: its name, and its line when another has the same. */
+	const nameOf = (n: Node) => `${n.name || "one without a name"}${[...places().keys()].some((other) => other !== n && other.kind === n.kind && other.name === n.name) ? ` in line ${n.start}` : ""}`;
+	/**
+	 * Brings the chosen procedures into another region, or out of the one they are in. The regions of the script are to
+	 * choose from, and one made for them.
+	 */
+	const moveToRegion = async (n: Node | null) => {
+		const model = doc()?.model;
+		if (!canChange(model)) return;
+		if (n?.kind !== "procedure") return void notify("Only procedures are moved from region to region. Choose one first, or several with Shift.");
+		const [root, was, cards] = [tree.root!, places(), together(n)];
 		const startPath = props.path;
 		const startEpoch = workspaceResetEpoch();
-		editBegins(n);
-		replaceLines(swapped.start, swapped.end, swapped.lines.join("\n"), !autoFormat);
-		noteOwnEdit();
-		if (autoFormat) await formatLines(own.start, own.end, raw);
+		const beforeVer = model.getVersionId();
+		const inRegion = (region: Node | null) => cards.every((card) => was.get(card)?.parent === (region ?? root));
+		const now = (region: Node | null) => (inRegion(region) ? { text: "current", tone: "muted" } : undefined);
+		const picked = await quickPick<{ region: Node; within: Node[] } | "none" | "new">({
+			title: `Move ${cards.length > 1 ? `${cards.length} procedures` : n.name || "the procedure"} to a region`,
+			placeholder: "Filter regions…",
+			items: [
+				...regionsOf(root).map(({ region, within }) => ({
+					value: { region, within },
+					label: region.name || "Region",
+					icon: "symbol-namespace" as const,
+					description: within.length ? `in ${within.map((up) => up.name).join(" › ")}` : undefined,
+					detail: `${proceduresText(region)} · line ${region.start}`,
+					badge: now(region),
+				})),
+				{ value: "none", label: "No region", icon: "close", detail: "Out of all regions", badge: now(null) },
+				{ value: "new", label: "New region…", icon: "add", detail: "Around what is chosen, under a name of its own", divide: true },
+			],
+		});
 		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || model.isDisposed() || doc()?.model !== model) return;
-		// The block that was moved stays the selected one. The selected block is the one the text cursor is in,
-		// and the one edit that swaps the two left the cursor where the block used to be, inside its neighbour:
-		// a second Alt+Up or Alt+Down then moved the neighbour, which put the first block back.
-		const there = { start: way.line, end: way.line + height };
-		select(there);
-		editEnds(there);
-		editedHere();
+		if (picked === "new") return wrap(n);
+		if (picked && canChange(model)) {
+			if (model.getVersionId() !== beforeVer) return void notify("The text changed while the region was asked for. Nothing was moved: try again.");
+			const { region, within: around } = picked === "none" ? { region: null, within: [] } : picked;
+			const content = model.getLinesContent();
+			const moved = cardsToRegion(content, was, cards, region);
+			const change = moved && changedLines(content, moved.lines);
+			if (moved && change) {
+				// Folded, it or a region around it would hide what has just come into it.
+				if (region) [...around, region].filter(isCollapsed).forEach(toggle);
+				await carryOut(model, change, moved.at, cards.map(spanOf), rawSpans(root, { start: 1, end: content.length }), n);
+			}
+		}
+		if (!blocksDisposed && props.path === startPath) scroller?.focus({ preventScroll: true });
 	};
 	const wrap = async (n: Node) => {
 		const model = doc()?.model;
@@ -857,9 +953,8 @@ export function BlocksView(props: { path: string; group: number }) {
 		const startPath = props.path;
 		const startEpoch = workspaceResetEpoch();
 		const beforeVer = model.getVersionId();
-		// The card goes into the region whole: a doc block left outside it would no longer be its procedure's.
-		const parent = parentOf(n);
-		const card = parent ? cardOf(parent, n) : { start: n.start, end: n.end };
+		// A card goes into the region whole: a doc block left outside it would no longer be its procedure's.
+		const cards = together(n).map(spanOf);
 		// A name that cannot be a region's name is refused before anything is changed (`regionNameRefusal`), and
 		// asked for again with what was typed, so that only what is in the way has to go.
 		const stillAlive = () => !blocksDisposed && props.path === startPath && workspaceResetEpoch() === startEpoch && !model.isDisposed() && doc()?.model === model;
@@ -878,20 +973,30 @@ export function BlocksView(props: { path: string; group: number }) {
 			const folder = readOnlyFolderForPath(props.path) ?? folderForPath(props.path);
 			return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit blocks.`);
 		}
-		if (model.getVersionId() !== beforeVer || !within(card)) return notify("The text changed while the name was asked for. Nothing was wrapped: try again.");
-		const body = lines(card);
+		if (model.getVersionId() !== beforeVer || !cards.every(within)) return notify("The text changed while the name was asked for. Nothing was wrapped: try again.");
+		// Several come together where the first of them stands.
+		const content = model.getLinesContent();
+		const { lines: gathered, at } = gatherCards(content, cards, cards[0]!.start);
+		const card = { start: at(cards[0]!).start, end: at(cards.at(-1)!).end };
 		// The region's own two lines are formatted, and stand as deep as what they enclose: that stays as it is written.
-		const depth = /^[ \t]*/.exec(body)![0];
+		const depth = /^[ \t]*/.exec(gathered[card.start - 1]!)![0];
+		const change = changedLines(content, [...gathered.slice(0, card.start - 1), `${depth}/* region ${name};`, ...gathered.slice(card.start - 1, card.end), `${depth}/* endregion;`, ...gathered.slice(card.end)])!;
+		const several = cards.length > 1 ? severalNow() : undefined;
 		editBegins(n);
-		replaceLines(card.start, card.end, `${depth}/* region ${name};\n${body}\n${depth}/* endregion;`, false);
+		replaceLines(change.start, change.end, change.lines.join("\n"), false);
 		await formatLines(card.start, card.end + 2, [{ start: card.start + 1, end: card.end + 1 }]);
 		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || model.isDisposed() || doc()?.model !== model) return;
-		editEnds({ start: state.cursor.line, end: state.cursor.line });
+		// Each is one line further down, under the region's first.
+		const line = (was: number) => at({ start: was, end: was }).start + 1;
+		const there = { start: line(n.start), end: line(n.end) };
+		select(there);
+		editEnds(there, severalAt(several, line));
 		editedHere();
 	};
 	const remove = async (n: Node) => {
 		const model = doc()?.model;
 		if (!canChange(model) || !within(n)) return;
+		if (together(n).length > 1) return removeAll(n);
 		const startPath = props.path;
 		const startEpoch = workspaceResetEpoch();
 		const beforeVer = model.getVersionId();
@@ -902,7 +1007,7 @@ export function BlocksView(props: { path: string; group: number }) {
 		const card = linesToDelete(model.getLinesContent(), own);
 		// Without a name it is known by its first words: a number says nothing to somebody who looks at cards.
 		const words = shownLine(model.getLinesContent().slice(n.start - 1, n.end).find((l) => /[\p{L}\p{N}]/u.test(l)) ?? firstLine(n));
-		const what = n.name ? `${n.name}${own.start < n.start ? " and its doc block" : ""}` : n.start === n.end ? `line ${n.start}, “${words}”` : `lines ${n.start}-${n.end}, “${words}” and what follows it`;
+		const what = n.name ? `${nameOf(n)}${own.start < n.start ? " and its doc block" : ""}` : n.start === n.end ? `line ${n.start}, “${words}”` : `lines ${n.start}-${n.end}, “${words}” and what follows it`;
 		if ((await choose(`Delete ${what}? Undo brings it back.`, ["Delete"], { danger: "Delete" })) !== "Delete") return;
 		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || model.isDisposed() || doc()?.model !== model) return;
 		if (isPathReadOnly(props.path)) {
@@ -925,6 +1030,38 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (line) select({ start: line, end: line });
 		await formatEdited(editedLines(card.start, null, model.getLineCount()), raw);
 		editEnds({ start: line || state.cursor.line, end: line || state.cursor.line });
+	};
+	/** Deletes all chosen procedures, each with its doc block. What stands between them is not touched. */
+	const removeAll = async (n: Node) => {
+		const model = doc()!.model;
+		const cards = together(n);
+		const startPath = props.path;
+		const startEpoch = workspaceResetEpoch();
+		const beforeVer = model.getVersionId();
+		const names = cards.slice(0, 3).map(nameOf);
+		const all = cards.length > 3 ? `${names.join(", ")} and ${cards.length - 3} more` : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+		if ((await choose(`Delete ${cards.length} procedures: ${all}? Undo brings them back.`, ["Delete"], { danger: "Delete" })) !== "Delete") return;
+		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || model.isDisposed() || doc()?.model !== model || !canChange(model)) return;
+		if (model.getVersionId() !== beforeVer) return notify("The text changed while this was asked. Nothing was deleted: try again.");
+		const [first, last] = [cards[0]!, cards.at(-1)!];
+		const [up, down] = [parentOf(first), parentOf(last)];
+		// From the last to the first: the lines of those above it are still where they were.
+		const content = model.getLinesContent();
+		let left = content;
+		let next = down && cardMove(down, last, 1)?.b.start;
+		for (const card of [...cards].reverse()) {
+			const gone = linesToDelete(left, spanOf(card));
+			left = [...left.slice(0, gone.start - 1), ...left.slice(gone.end)];
+			if (next) next -= gone.end - gone.start + 1;
+		}
+		const change = changedLines(content, left);
+		const line = next || (up && cardMove(up, first, -1)?.a.start) || 1;
+		if (!change) return;
+		editBegins(n);
+		replaceLines(change.start, change.end, change.lines.join("\n"));
+		select({ start: line, end: line });
+		editEnds({ start: line, end: line });
+		editedHere();
 	};
 	/**
 	 * An in-place editor's text, set once as it opens: bound reactively, a tree
@@ -1154,23 +1291,40 @@ export function BlocksView(props: { path: string; group: number }) {
 		const content = model.getLinesContent();
 		const targetLine = resolveRelocateTarget(tree.root, card, kind, line, content);
 		if (targetLine === null) return;
-		const moved = relocateCard(content, card, targetLine);
-		if (!moved) return;
+		const dragged = { start: payload.focusStart, end: card.end };
+		const cards = isAmongChosen(payload.focusStart) ? chosen().map(spanOf) : [card];
+		const moved = gatherCards(content, cards, targetLine);
+		const change = changedLines(content, moved.lines);
+		if (!change) return;
+		await carryOut(model, change, moved.at, cards, rawSpans(tree.root, { start: 1, end: content.length }), dragged);
+	};
+	/**
+	 * Makes a move of cards as one step to undo: the lines that have changed places, and a format of the cards where
+	 * changed lines are formatted on save. `at` says where a run of lines has gone. `cards` are the moved ones, `unread` is
+	 * what the server could not read, and `from` the chosen one: it stays that, and with it the others when there are several.
+	 */
+	const carryOut = async (model: monaco.editor.ITextModel, swapped: Span & { lines: string[] }, at: (span: Span) => Span, cards: Span[], unread: Span[], from: Span) => {
 		const startPath = props.path;
 		const startEpoch = workspaceResetEpoch();
 		const autoFormat = Boolean(resolveLiveSettingsForPath(props.path).formatOnSave);
-		const raw = autoFormat ? rawSpans(tree.root, { start: moved.start, end: moved.end }).map(moved.mapSpan) : [];
-		editBegins({ start: payload.focusStart, end: card.end });
-		replaceLines(moved.start, moved.end, moved.lines.join("\n"), !autoFormat);
+		const several = cards.length > 1 ? severalNow() : undefined;
+		const moved = cards.map(at);
+		const own = { start: Math.min(...moved.map((card) => card.start)), end: Math.max(...moved.map((card) => card.end)) };
+		// Only what was moved is formatted, and none of what it has passed: that was not touched, and its long lines came
+		// out wrapped anew in the difference. Code the server could not read moves as it is written.
+		const raw = [...unread.map(at), ...cutOut(own, moved)];
+		editBegins(from);
+		replaceLines(swapped.start, swapped.end, swapped.lines.join("\n"), !autoFormat);
 		noteOwnEdit();
-		// The card that was dragged, and none of those it was dragged past.
-		if (autoFormat) await formatLines(moved.newStart, moved.newStart + card.end - card.start, raw);
+		const formatted = autoFormat ? await formatLines(own.start, own.end, raw) : (line: number) => line;
 		if (blocksDisposed || props.path !== startPath || workspaceResetEpoch() !== startEpoch || model.isDisposed() || doc()?.model !== model) return;
-		const focusOffset = Math.max(0, payload.focusStart - card.start);
-		const height = Math.max(0, card.end - payload.focusStart);
-		const there = { start: moved.newStart + focusOffset, end: moved.newStart + focusOffset + height };
+		// The block that was moved stays the selected one. The selected block is the one the text cursor is in,
+		// and the one edit that swaps the two left the cursor where the block used to be, inside its neighbour:
+		// a second Alt+Up or Alt+Down then moved the neighbour, which put the first block back.
+		const line = (was: number) => (formatted ?? ((now: number) => now))(at({ start: was, end: was }).start);
+		const there = { start: line(from.start), end: line(from.end) };
 		select(there);
-		editEnds(there);
+		editEnds(there, formatted && severalAt(several, line));
 		editedHere();
 	};
 	const insertRawAt = (line: number, text: string): boolean => {
@@ -1302,7 +1456,8 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (!tpl) return;
 		const model = doc()?.model;
 		if (!canChange(model)) return;
-		insertProcedure(model, snippetAsText(tpl.body()));
+		// On to the cards, where the new one is chosen: on the button, Home and Down opened its menu again.
+		if (insertProcedure(model, snippetAsText(tpl.body()))) scroller?.focus({ preventScroll: true });
 	};
 	const addNewRegion = async () => {
 		const model = doc()?.model;
@@ -1326,7 +1481,7 @@ export function BlocksView(props: { path: string; group: number }) {
 			return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit blocks.`);
 		}
 		const { line, text } = newProcedureAt(null, null, model.getLinesContent(), `/* region ${name};\n\n/* endregion;\n`);
-		insertRawAt(line, text);
+		if (insertRawAt(line, text)) scroller?.focus({ preventScroll: true });
 	};
 	const scrollToLocalProcedure = (procName: string, fromLine?: number) => {
 		const target = findProcedureByName(tree.root, procName);
@@ -1408,10 +1563,12 @@ export function BlocksView(props: { path: string; group: number }) {
 		}
 		return null;
 	};
-	const cardGroupOf = (proc: Node): { group: Node[]; docNode?: Node; annNode?: Node; card: Span } => {
+	const cardGroupOf = (proc: Node): { group: Node[]; docNode?: Span; annNode?: Node; card: Span } => {
 		const group = places().get(proc)?.group ?? [proc];
-		const docNode = group.find((n) => n.kind === "comment" && n.doc);
-		const annNode = group.find((n) => n.kind === "comment" && !n.doc);
+		// What stands on the doc block is read with it, and what is under it is the annotation.
+		const doc = group.findIndex((n) => n.kind === "comment" && n.doc);
+		const docNode = doc < 0 ? undefined : { start: group[0]!.start, end: group[doc]!.end };
+		const annNode = group.slice(doc + 1).find((n) => n.kind === "comment");
 		return { group, docNode, annNode, card: { start: group[0]!.start, end: group.at(-1)!.end } };
 	};
 	const ownerProcedureOf = (node: Node): Node | null => places().get(node)?.owner ?? null;
@@ -1427,8 +1584,12 @@ export function BlocksView(props: { path: string; group: number }) {
 	const shortcutLabels = () => blocksShortcutLabels();
 
 	const moreMenuItems = (node: Node): MenuItem[] => {
+		const several = together(node).length;
 		select(node);
 		const items: MenuItem[] = [];
+		const toRegion: MenuItem = { label: "Move to region…", run: () => void moveToRegion(node) };
+		if (several > 1)
+			return [toRegion, { label: "Wrap in a region…", run: () => void wrap(node) }, "separator", { label: `Delete ${several} procedures`, keys: "Del", run: () => void remove(node) }];
 		if (node.kind === "procedure") {
 			const { docNode } = cardGroupOf(node);
 			items.push({
@@ -1449,6 +1610,7 @@ export function BlocksView(props: { path: string; group: number }) {
 					run: () => select(docNode, true, node.start),
 				});
 			}
+			items.push(toRegion);
 		}
 		items.push(
 			{ label: "Wrap in a region…", run: () => void wrap(node) },
@@ -1462,6 +1624,29 @@ export function BlocksView(props: { path: string; group: number }) {
 		return items;
 	};
 
+	/** The keyboard goes to the cards: the arrow of one was clicked, and no key of theirs is one for a button. */
+	const toCards = () => scroller?.focus({ preventScroll: true });
+	/** What makes a card its one line, or shows again what there is to say of it. A card whose code shows is never one line. */
+	const CardTwisty = (t: { fold: string | undefined; open: boolean; hideCode: () => void }) => {
+		const small = () => isFolded(t.fold) && !t.open;
+		return (
+			<button
+				type="button"
+				class="twisty"
+				tabindex={-1}
+				aria-label={small() ? "Unfold" : "Fold"}
+				aria-expanded={small() ? "false" : "true"}
+				onClick={(e) => {
+					e.stopPropagation();
+					if (small() || !isFolded(t.fold)) toggleFold(t.fold);
+					if (t.open) t.hideCode();
+					toCards();
+				}}
+			>
+				<Icon name={small() ? "chevron-right" : "chevron-down"} />
+			</button>
+		);
+	};
 	const Tools = (t: { node: Node }) => (
 		<span class="block-tools" onClick={(e) => e.stopPropagation()} onDblClick={(e) => e.stopPropagation()}>
 			<button type="button" tabindex={-1} title={shortcutLabels().moveUp} aria-label="Move up" onClick={() => void move(t.node, -1)}>
@@ -1686,6 +1871,64 @@ export function BlocksView(props: { path: string; group: number }) {
 		const key = selectedKey();
 		return key ? visible().find((n) => n.key === key) ?? null : null;
 	};
+	const shownProcedures = () => visible().filter((n) => n.kind === "procedure");
+	/**
+	 * The chosen procedures, in the order of the text, when there are several: the one the text's cursor is in and those
+	 * chosen with it. One that does not show, in a folded region or beside a filter, is not among them.
+	 */
+	const chosen = createMemo<Node[]>(() => {
+		const all = chosenFolds();
+		const node = all.size ? selectedNode() : null;
+		if (!node?.fold || !all.has(node.fold)) return [];
+		const found = shownProcedures().filter((n) => all.has(n.fold!));
+		return found.length > 1 ? found : [];
+	});
+	/** What a command on a card is for: all that are chosen, when it is one of them, and that card alone when not. */
+	const together = (n: Node): Node[] => (chosen().includes(n) ? chosen() : [n]);
+	const isAmongChosen = (start: number) => chosen().some((n) => n.start === start);
+	/** Chooses the procedures from the one Shift began at to this one. */
+	const chooseTo = (to: Node) => {
+		const all = shownProcedures();
+		const lead = selectedNode();
+		const from = all.findIndex((n) => n.fold === (chosen().length ? chosenFrom : lead?.fold));
+		const at = all.indexOf(to);
+		if (from >= 0 && at >= 0) {
+			chosenFrom = all[from]!.fold;
+			setChosenFolds(new Set(all.slice(Math.min(from, at), Math.max(from, at) + 1).map((n) => n.fold!)));
+		}
+		select(to);
+	};
+	const chooseAll = () => {
+		const all = shownProcedures();
+		if (!all.length) return;
+		chosenFrom = all[0]!.fold;
+		setChosenFolds(new Set(all.map((n) => n.fold!)));
+		if (selectedNode()?.kind !== "procedure") select(all[0]!);
+	};
+	/** A click on a procedure: with Shift up to it, with Ctrl (Cmd on a Mac) it as well or not any more, and else it alone. */
+	const clickProcedure = (e: MouseEvent, n: Node) => {
+		if (e.shiftKey) return chooseTo(n);
+		if (!(isMacPlatform() ? e.metaKey : e.ctrlKey)) return chooseOne(), select(n);
+		const lead = selectedNode();
+		const had = chosen().length ? chosen() : lead?.kind === "procedure" ? [lead] : [];
+		const now = had.includes(n) ? had.filter((other) => other !== n) : [...had, n];
+		if (!now.length) return;
+		const next = now.includes(n) ? n : lead && now.includes(lead) ? lead : now.at(-1)!;
+		chosenFrom = next.fold;
+		setChosenFolds(new Set(now.map((other) => other.fold!)));
+		select(next);
+	};
+	// Several are chosen for as long as the cursor stays on one of them. While the tree is behind the text its lines
+	// say nothing about that: the card that was moved is still where it was.
+	createEffect(
+		() => ({ fold: selectedNode()?.fold, read: read() }),
+		({ fold }) => {
+			const all = untrack(chosenFolds);
+			if (all.size && isTreeFresh(untrack(doc)?.model) && !(fold && all.has(fold))) chooseOne();
+		},
+	);
+	/** The procedure that a block is or stands in. */
+	const procedureAround = (n: Node | null): Node | null => (!n || n.kind === "procedure" ? n : procedureAround(ownerProcedureOf(n) ?? parentOf(n)));
 	// Expose this mounted BlocksView to the Palette panel so clicking a template or kept snippet inserts directly here.
 	createEffect(
 		() => ({ group: props.group, path: props.path }),
@@ -1702,6 +1945,11 @@ export function BlocksView(props: { path: string; group: number }) {
 				openFilter: () => {
 					openWorkbenchFilter();
 					return true;
+				},
+				moveToRegion: () => void moveToRegion(procedureAround(selectedNode())),
+				wrapInRegion: () => {
+					const node = selectedNode();
+					node ? void wrap(node) : notify("Choose a card first, to put a region around it.");
 				},
 				takeKeyboard: () => {
 					if (scroller?.isConnected) scroller.focus({ preventScroll: true });
@@ -1745,15 +1993,17 @@ export function BlocksView(props: { path: string; group: number }) {
 					? notify(`“${(readOnlyFolderForPath(props.path) ?? folderForPath(props.path))?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit.`)
 					: inTurn(() => step("redo")))
 			);
+		if (!editing() && !inTextControl && mod && !e.shiftKey && !e.altKey && key === "a") return done(), inTurn(chooseAll);
+		if (key === "Escape" && !inTextControl && chosen().length) return done(), chooseOne();
 		// An open editor has its own keys; interactive badges & buttons handle their own Enter/Space/Arrows.
 		if (editing() || target?.closest("input, textarea, button, a")) return;
 		if (mod) return;
-		if (!behind() && !waiting.length) return onBlockKey(key, e.altKey, done);
+		if (!behind() && !waiting.length) return onBlockKey(key, e.altKey, done, e.shiftKey);
 		if (!BLOCK_KEYS.has(key)) return;
 		done();
 		// Held down, Alt with an arrow moves the block as fast as its lines are read, and no further once it is let go.
 		if (e.altKey && e.repeat) return;
-		waiting.push(() => onBlockKey(key, e.altKey, () => {}));
+		waiting.push(() => onBlockKey(key, e.altKey, () => {}, e.shiftKey));
 		if (waiting.length === 1) waitingEnds = setTimeout(takeWaiting, READ_WITHIN_MS);
 	};
 	/** The keys that go by the blocks (`onBlockKey`, and `resolveBlockKeyAction` in model.ts). */
@@ -1790,13 +2040,17 @@ export function BlocksView(props: { path: string; group: number }) {
 		() => props.path,
 		() => forgetWaiting,
 	);
-	const onBlockKey = (key: string, alt: boolean, done: () => void) => {
+	const onBlockKey = (key: string, alt: boolean, done: () => void, shift = false) => {
 		const list = visible();
 		const node = selectedNode();
 		const at = node ? list.indexOf(node) : -1;
 		if (alt && node && (key === "ArrowUp" || key === "ArrowDown")) return done(), void move(node, key === "ArrowUp" ? -1 : 1);
 		if (alt) return;
-		const go = (to: Node | undefined) => to && select(to);
+		if (shift && node?.kind === "procedure" && (key === "ArrowUp" || key === "ArrowDown")) {
+			const all = shownProcedures();
+			return done(), chooseTo(all[all.indexOf(node) + (key === "ArrowUp" ? -1 : 1)] ?? node);
+		}
+		const go = (to: Node | undefined) => (chooseOne(), to && select(to));
 		if (key === "ArrowDown") return done(), go(list[Math.min(at + 1, list.length - 1)]);
 		if (key === "ArrowUp") return done(), go(list[Math.max(at - 1, 0)]);
 		if (key === "Home") return done(), go(list[0]);
@@ -1807,7 +2061,7 @@ export function BlocksView(props: { path: string; group: number }) {
 			isProcOpen: node.kind === "procedure" ? isCodeOpen(procCodeKey(node)) : false,
 			isClassOpen: node.kind === "block" && Boolean(node.classHead) ? isCodeOpen(`class:${node.start}`) : false,
 			entry,
-			isCollapsed: isCollapsed(node),
+			isCollapsed: isFolded(entry?.key ?? node.fold),
 			editable: editable(node),
 			hasHeaderCond: Boolean(headerParts(node)),
 		});
@@ -1819,7 +2073,7 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (action.type === "toggle-class") return toggleCodeOpen(`class:${node.start}`);
 		if (action.type === "toggle-entry" && entry) return toggleEntryCodeOpen(entry.key, entry.defaultOpen);
 		if (action.type === "open-text" && entry) return select(entry.span, true, entry.span.start);
-		if (action.type === "toggle-fold") return toggle(node);
+		if (action.type === "toggle-fold") return toggleFold(entry?.key ?? node.fold);
 		if (action.type === "edit-node") return beginEdit(node.key);
 		if (action.type === "edit-cond") return beginEdit(conditionKey(node));
 		if (action.type === "delete") return void remove(node);
@@ -1839,6 +2093,7 @@ export function BlocksView(props: { path: string; group: number }) {
 			editStartVersion = -1;
 			editStartEpoch = -1;
 			setEditing(null);
+			chooseOne();
 			setFilterText("");
 			setFilterOpen(false);
 			setRawBannerOpen(false);
@@ -1875,13 +2130,6 @@ export function BlocksView(props: { path: string; group: number }) {
 		(key) => {
 			if (key) queueMicrotask(() => scroller?.querySelector(".selected")?.scrollIntoView({ block: "nearest" }));
 		},
-	);
-	// A button of a card is drawn anew with the card, and the keyboard was on it: after "Move down" or "Wrap in a
-	// region…" it was on nothing, and Ctrl+Z took nothing back.
-	createEffect(
-		() => read(),
-		() => queueMicrotask(() => scroller?.isConnected && keyboardIsLostIn(scroller) && scroller.focus({ preventScroll: true })),
-		{ defer: true },
 	);
 	// Leaving an edit gives the keys back to the view and clears the edit start version anchor.
 	createEffect(
@@ -2280,7 +2528,7 @@ export function BlocksView(props: { path: string; group: number }) {
 				<section class={["wb-card wb-banner", { selected: selectedKey() === p.node.key, drop: dropAt() === p.node.start, "drop-below": isCardDrop(bannerSpan().start, "below") }]}>
 					<div class="wb-card-drop-surface" {...dropZone(() => p.node)}>
 					<div class={["block-head", { drop: dropAt() === p.node.start }]} onClick={() => select(bannerSpan())} onDblClick={() => toggle(p.node)}>
-						<button type="button" class="twisty" tabindex={-1} aria-label={isCollapsed(p.node) ? "Unfold" : "Fold"} aria-expanded={!isCollapsed(p.node) ? "true" : "false"} onClick={(e) => (e.stopPropagation(), toggle(p.node))}>
+						<button type="button" class="twisty" tabindex={-1} aria-label={isCollapsed(p.node) ? "Unfold" : "Fold"} aria-expanded={!isCollapsed(p.node) ? "true" : "false"} onClick={(e) => (e.stopPropagation(), toggle(p.node), toCards())}>
 							<Icon name={isCollapsed(p.node) ? "chevron-right" : "chevron-down"} />
 						</button>
 						<span class="block-label wb-banner-title">
@@ -2391,6 +2639,7 @@ export function BlocksView(props: { path: string; group: number }) {
 		const inheritCall = () => scriptCalls()?.get("")?.outgoing.find((c) => c.kind === "inherit");
 		const codeKey = () => `class:${p.node.start}`;
 		const open = () => isCodeOpen(codeKey());
+		const small = () => isCollapsed(p.node) && !open();
 		return (
 			<div
 				class="wb-drop-host"
@@ -2402,9 +2651,10 @@ export function BlocksView(props: { path: string; group: number }) {
 				<Show when={isCardDrop(p.node.start, "above") || dropAt() === p.node.start}>
 					<DropSlot label={cardDrop()?.label ?? `Drop above ${info().name || "Class"}`} />
 				</Show>
-				<section class={["wb-card wb-class", { selected: selectedKey() === p.node.key, drop: isCardDrop(p.node.start, "above") || dropAt() === p.node.start, "drop-below": isCardDrop(p.node.start, "below") }]}>
+				<section class={["wb-card wb-class", { selected: selectedKey() === p.node.key, "is-small": small(), drop: isCardDrop(p.node.start, "above") || dropAt() === p.node.start, "drop-below": isCardDrop(p.node.start, "below") }]}>
 					<div class="wb-card-drop-surface" {...dropZone(() => p.node)}>
 					<div class={["block-head", { drop: dropAt() === p.node.start }]} onClick={() => select(p.node)} onDblClick={() => toggleCodeOpen(codeKey())}>
+						<CardTwisty fold={p.node.fold} open={open()} hideCode={() => toggleCodeOpen(codeKey())} />
 						<Icon name="symbol-class" class="wb-class-icon" />
 						<span class="block-label">
 							<strong>{info().name}</strong>
@@ -2429,7 +2679,7 @@ export function BlocksView(props: { path: string; group: number }) {
 						<span class="meta">line {p.node.start}</span>
 						<Tools node={p.node} />
 					</div>
-				<Show when={info().fields.length > 0}>
+				<Show when={!small() && info().fields.length > 0}>
 					<div class="wb-card-meta">
 						<div class="wb-meta-row">
 							<span class="wb-meta-label">Fields</span>
@@ -2446,16 +2696,18 @@ export function BlocksView(props: { path: string; group: number }) {
 						</div>
 					</div>
 				</Show>
-				<div class="wb-card-foot">
-					<button type="button" class="wb-foot-btn" onClick={() => toggleCodeOpen(codeKey())}>
-						<Icon name={open() ? "chevron-up" : "code"} />
-						<span>{open() ? "Hide declaration" : `Show declaration (${linesText(p.node.end - p.node.start + 1)})`}</span>
-					</button>
-					<button type="button" class="wb-foot-btn quiet" onClick={() => select(p.node, true)}>
-						<Icon name="go-to-file" />
-						<span>Edit in Text</span>
-					</button>
-				</div>
+				<Show when={!small()}>
+					<div class="wb-card-foot">
+						<button type="button" class="wb-foot-btn" onClick={() => toggleCodeOpen(codeKey())}>
+							<Icon name={open() ? "chevron-up" : "code"} />
+							<span>{open() ? "Hide declaration" : `Show declaration (${linesText(p.node.end - p.node.start + 1)})`}</span>
+						</button>
+						<button type="button" class="wb-foot-btn quiet" onClick={() => select(p.node, true)}>
+							<Icon name="go-to-file" />
+							<span>Edit in Text</span>
+						</button>
+					</div>
+				</Show>
 				</div>
 				<Show when={open()}>
 					<div class="wb-code-frame">
@@ -2507,6 +2759,7 @@ export function BlocksView(props: { path: string; group: number }) {
 		const hasRaw = () => p.nodes.some((n) => hasRawInside(n));
 		const defaultOpen = () => p.afterStructure || !hasProceduresOrRegions();
 		const open = () => isEntryCodeOpen(entryKey(), defaultOpen()) || hasRaw();
+		const small = () => isFolded(entryKey()) && !open();
 		const baseIndent = () => {
 			read();
 			const model = doc()?.model;
@@ -2610,6 +2863,7 @@ export function BlocksView(props: { path: string; group: number }) {
 										"wb-card wb-main-cont",
 										{
 											selected: p.nodes.some((n) => selectedKey() === n.key),
+											"is-small": small(),
 											drop: isCardDrop(span().start, "above") || dropAt() === span().start,
 											"drop-below": isCardDrop(span().start, "below"),
 										},
@@ -2627,7 +2881,7 @@ export function BlocksView(props: { path: string; group: number }) {
 											tabindex={-1}
 											aria-label={open() ? "Hide top-level code" : "Show top-level code"}
 											aria-expanded={open() ? "true" : "false"}
-											onClick={(e) => (e.stopPropagation(), toggleEntryCodeOpen(entryKey(), true))}
+											onClick={(e) => (e.stopPropagation(), toggleEntryCodeOpen(entryKey(), true), toCards())}
 										>
 											<Icon name={open() ? "chevron-down" : "chevron-right"} />
 										</button>
@@ -2666,7 +2920,7 @@ export function BlocksView(props: { path: string; group: number }) {
 											<span>Edit in Text</span>
 										</button>
 									</div>
-									<Show when={calls().length > 0}>
+									<Show when={!small() && calls().length > 0}>
 										<div class="wb-card-meta">
 											<div class="wb-meta-row">
 												<span class="wb-meta-label">Calls</span>
@@ -2720,6 +2974,7 @@ export function BlocksView(props: { path: string; group: number }) {
 										"wb-card wb-proc wb-main-body",
 										{
 											selected: p.nodes.some((n) => selectedKey() === n.key),
+											"is-small": small(),
 											drop: isCardDrop(span().start, "above") || dropAt() === span().start,
 											"drop-below": isCardDrop(span().start, "below"),
 										},
@@ -2727,16 +2982,9 @@ export function BlocksView(props: { path: string; group: number }) {
 								>
 									<div class="wb-card-drop-surface" {...lineDropZone(() => span().start)}>
 										<div class={["block-head", { drop: dropAt() === span().start }]} onClick={() => select(anchorNode())} onDblClick={() => toggleEntryCodeOpen(entryKey(), defaultOpen())}>
-										<button
-											type="button"
-											class="twisty"
-											tabindex={-1}
-											aria-label={open() ? "Hide main body code" : "Show main body code"}
-											aria-expanded={open() ? "true" : "false"}
-											onClick={(e) => (e.stopPropagation(), toggleEntryCodeOpen(entryKey(), defaultOpen()))}
-										>
-											<Icon name={open() ? "chevron-down" : "chevron-right"} />
-										</button>
+										<Show when={!hasRaw()}>
+											<CardTwisty fold={entryKey()} open={open()} hideCode={() => toggleEntryCodeOpen(entryKey(), defaultOpen())} />
+										</Show>
 										<span class="block-label">
 											<Icon name="symbol-method" class="proc-icon" /> <strong>{scriptName()}</strong>
 											<span class="params">({s().params.join(", ")})</span>
@@ -2771,7 +3019,7 @@ export function BlocksView(props: { path: string; group: number }) {
 											L{span().start} · {lineCount()} {lineCount() === 1 ? "line" : "lines"}
 										</span>
 									</div>
-									<Show when={s().params.length > 0 || s().includes.length > 0 || calls().length > 0 || callers().length > 0}>
+									<Show when={!small() && (s().params.length > 0 || s().includes.length > 0 || calls().length > 0 || callers().length > 0)}>
 										<div class="wb-card-meta">
 											<Show when={s().params.length > 0}>
 												<div class="wb-meta-row">
@@ -2856,16 +3104,18 @@ export function BlocksView(props: { path: string; group: number }) {
 											</Show>
 										</div>
 									</Show>
-									<div class="wb-card-foot">
-										<button type="button" class="wb-foot-btn" onClick={() => toggleEntryCodeOpen(entryKey(), defaultOpen())}>
-											<Icon name={open() ? "chevron-up" : "code"} />
-											<span>{open() ? "Hide code" : `Show code (${linesText(lineCount())})`}</span>
-										</button>
-										<button type="button" class="wb-foot-btn quiet" onClick={() => select(span(), true, span().start)}>
-											<Icon name="go-to-file" />
-											<span>Edit in Text</span>
-										</button>
-									</div>
+									<Show when={!small()}>
+										<div class="wb-card-foot">
+											<button type="button" class="wb-foot-btn" onClick={() => toggleEntryCodeOpen(entryKey(), defaultOpen())}>
+												<Icon name={open() ? "chevron-up" : "code"} />
+												<span>{open() ? "Hide code" : `Show code (${linesText(lineCount())})`}</span>
+											</button>
+											<button type="button" class="wb-foot-btn quiet" onClick={() => select(span(), true, span().start)}>
+												<Icon name="go-to-file" />
+												<span>Edit in Text</span>
+											</button>
+										</div>
+									</Show>
 									</div>
 									<Show when={open()}>
 										<div class="wb-code-frame">
@@ -2903,6 +3153,7 @@ export function BlocksView(props: { path: string; group: number }) {
 		const codeKey = () => procCodeKey(p.node);
 		const rawInside = () => hasRawInside(p.node);
 		const codeOpen = () => isCodeOpen(codeKey()) || rawInside();
+		const small = () => isCollapsed(p.node) && !codeOpen();
 		const lineCount = () => p.node.end - p.node.start + 1;
 		const paramMap = () => {
 			const map = new Map<string, string>();
@@ -2940,7 +3191,10 @@ export function BlocksView(props: { path: string; group: number }) {
 			setCardDrop(null);
 			setDropAt(null);
 		};
-		const isDraggingThis = () => draggingCard()?.kind === "procedure" && draggingCard()?.focusStart === p.node.start;
+		const isDraggingThis = () => {
+			const dragged = draggingCard();
+			return dragged?.kind === "procedure" && (dragged.focusStart === p.node.start || (isAmongChosen(dragged.focusStart) && chosen().includes(p.node)));
+		};
 		const isStandaloneDrop = () => cardMeta().group.length === 1 && dropAt() === p.node.start;
 		const isDropAbove = () => isCardDrop(cardMeta().card.start, "above") || isStandaloneDrop();
 		const isDropBelow = () => isCardDrop(cardMeta().card.start, "below");
@@ -2969,6 +3223,8 @@ export function BlocksView(props: { path: string; group: number }) {
 							"wb-card wb-proc is-draggable",
 							{
 								selected: selectedKey() === p.node.key,
+								chosen: chosen().includes(p.node),
+								"is-small": small(),
 								dragging: isDraggingThis(),
 								drop: isCardDrop(cardMeta().card.start, "above") || (cardMeta().group.length === 1 && dropAt() === p.node.start),
 								"drop-below": isDropBelow(),
@@ -2983,12 +3239,15 @@ export function BlocksView(props: { path: string; group: number }) {
 								title="Drag header to reorder or move into another region; double-click to toggle code"
 								onDragStart={onCardDragStart}
 								onDragEnd={onCardDragEnd}
-								onClick={() => select(p.node)}
+								onClick={(e) => clickProcedure(e, p.node)}
 								onDblClick={() => toggleCodeOpen(codeKey())}
 							>
 								<span class="wb-drag-grip" aria-label={`Drag ${p.node.name || "procedure"}`}>
 									<Icon name="gripper" />
 								</span>
+								<Show when={!rawInside()}>
+									<CardTwisty fold={p.node.fold} open={codeOpen()} hideCode={() => toggleCodeOpen(codeKey())} />
+								</Show>
 						<span class="block-label">
 							<Icon name="symbol-method" class="proc-icon" /> <strong>{p.node.name}</strong>
 							<span class="params">({params().join(", ")})</span>
@@ -3009,7 +3268,7 @@ export function BlocksView(props: { path: string; group: number }) {
 						<Tools node={p.node} />
 					</div>
 
-					<Show when={hasSummaryContent()}>
+					<Show when={!small() && hasSummaryContent()}>
 						<div class="wb-proc-body">
 							<Show when={docInfo()?.description}>
 								{(desc) => (
@@ -3122,6 +3381,7 @@ export function BlocksView(props: { path: string; group: number }) {
 						</div>
 					</Show>
 
+					<Show when={!small()}>
 					<div class="wb-card-foot">
 						<button
 							type="button"
@@ -3151,6 +3411,7 @@ export function BlocksView(props: { path: string; group: number }) {
 							</span>
 						</Show>
 						</div>
+					</Show>
 						</div>
 
 						<Show when={codeOpen()}>
@@ -3247,7 +3508,7 @@ export function BlocksView(props: { path: string; group: number }) {
 													<Icon name="gripper" />
 												</span>
 											</Show>
-											<button type="button" class="twisty" tabindex={-1} aria-label={isCollapsed(p.node) ? "Unfold" : "Fold"} aria-expanded={!isCollapsed(p.node) ? "true" : "false"} onClick={(e) => (e.stopPropagation(), toggle(p.node))}>
+											<button type="button" class="twisty" tabindex={-1} aria-label={isCollapsed(p.node) ? "Unfold" : "Fold"} aria-expanded={!isCollapsed(p.node) ? "true" : "false"} onClick={(e) => (e.stopPropagation(), toggle(p.node), toCards())}>
 												<Icon name={isCollapsed(p.node) ? "chevron-right" : "chevron-down"} />
 											</button>
 											<span class="block-label">
@@ -3256,7 +3517,7 @@ export function BlocksView(props: { path: string; group: number }) {
 											<GovernanceBadges node={p.node} />
 											<span class="block-head-spacer" aria-hidden="true" />
 											<span class="meta">
-												{p.node.children.filter((c) => c.kind === "procedure").length} {p.node.children.filter((c) => c.kind === "procedure").length === 1 ? "procedure" : "procedures"} · {size()}
+												{proceduresText(p.node)} · {size()}
 											</span>
 											<Tools node={p.node} />
 										</div>
@@ -3368,6 +3629,7 @@ export function BlocksView(props: { path: string; group: number }) {
 
 	const collapseAll = (all: boolean) => {
 		const codeSet = codeOpenFor(props.path);
+		for (const slot of topLevelSlots()) if (slot.kind === "entry") all ? collapsed().add(`entry:${slot.index}`) : collapsed().delete(`entry:${slot.index}`);
 		if (all) {
 			codeSet.clear();
 			for (const slot of topLevelSlots()) {
@@ -3391,6 +3653,7 @@ export function BlocksView(props: { path: string; group: number }) {
 				}
 				if (c.fold) {
 					if (c.kind === "comment") all ? collapsed().add(c.fold) : collapsed().delete(c.fold);
+					if (c.kind === "procedure" || c.classHead) all ? collapsed().add(c.fold) : collapsed().delete(c.fold);
 					if (c.kind === "region" && !all) collapsed().delete(c.fold);
 				}
 				walk(c);
@@ -3424,6 +3687,9 @@ export function BlocksView(props: { path: string; group: number }) {
 			<div class="blocks-bar">
 				<span class="wb-stats" title={shortcutLabels().overview}>
 					{statsLabel() || "Script workbench"}
+				</span>
+				<span class="wb-chosen" role="status">
+					{chosen().length ? `${chosen().length} chosen` : ""}
 				</span>
 				<Show when={totalDiag().errors > 0}>
 					<button
@@ -3518,7 +3784,7 @@ export function BlocksView(props: { path: string; group: number }) {
 						<Icon name="add" />
 						<span class="blocks-bar-long">Add</span>
 					</Menu>
-					<button type="button" class="blocks-bar-btn" title="Collapse all expanded code panes and summaries" aria-label="Collapse all" onClick={() => collapseAll(true)}>
+					<button type="button" class="blocks-bar-btn" title="Make every card one line, and leave the regions open" aria-label="Collapse all" onClick={() => collapseAll(true)}>
 						<Icon name="collapse-all" />
 						<span>
 							Collapse<span class="blocks-bar-long"> all</span>
@@ -3549,6 +3815,7 @@ export function BlocksView(props: { path: string; group: number }) {
 					class="blocks-scroll"
 					ref={(el) => (scroller = el)}
 					tabindex={0}
+					data-keyboard-home=""
 					role="group"
 					aria-label="Script and procedure workbench. Arrow keys move between cards."
 					onDragOver={updateCardDrop}
@@ -3608,7 +3875,7 @@ export function BlocksView(props: { path: string; group: number }) {
 					<Show when={normFilter() && scriptStats().procedures > 0 && scriptStats().matchedProcedures === 0}>
 						<div class="wb-empty-filter">
 							<p>No procedures or regions match “{filterText().trim()}”.</p>
-							<button type="button" class="blocks-bar-btn" onClick={() => setFilterText("")}>
+							<button type="button" class="blocks-bar-btn" data-clears-filter="" onClick={() => setFilterText("")}>
 								Clear filter
 							</button>
 						</div>

@@ -334,6 +334,15 @@ export function graphHeightFrom(raw: string | null | undefined): number | null {
 /** Its height once its upper border is dragged `down` pixels, in a panel that is `room` high. */
 export const nextGraphHeight = (now: number, down: number, room: number): number => Math.round(Math.max(GRAPH_MIN_H, Math.min(Math.max(GRAPH_MIN_H, room - ABOVE_GRAPH), now - down)));
 
+/** Whose commits "Ticket commits" lists: those of the ticket at work, of the active one where that is another, or of the open file's. */
+export type TicketScope = "active" | "chosen" | "file";
+/** Which of them it is where the one that was asked for is not there; null where there is none. */
+export function shownTicketScope(asked: TicketScope, atWork: string, chosen: string, file: string): TicketScope | null {
+	if (asked === "chosen" && chosen) return "chosen";
+	if (file && (asked === "file" || !atWork)) return "file";
+	return atWork ? "active" : null;
+}
+
 /** Resolves the ticket key queried by Ticket commits for `active` vs `file` scope (KNOB-07). */
 export function resolveTicketCommitKey(scope: "active" | "file", activeTicket: string, fileTicket: string): string {
 	return scope === "file" ? fileTicket || activeTicket : activeTicket || fileTicket;

@@ -46,7 +46,7 @@
 	--editor-info: var(--info);
 	/* Documented Z-Index Tiers (enforced across all CSS files, cmTheme.ts & cmCompletion.ts):
 	   1-20: Editor overlays & sticky bars (.plan-topbar: 15, .cm-panels-top: 16, .cm-md-table-toolbar-wrap: 12,
-	         .plan-edit: 12, .plan-keys: 10, .plan-hint/.plan-path-bar: 9, .plan-float-bar: 8, .plan-float-controls/.picture-map: 6)
+	         .plan-edit: 12, .plan-keys: 10, .plan-path-bar: 9, .plan-float-bar: 8, .plan-float-controls/.picture-map: 6)
 	   40-58: In-workspace popovers/autocompletes/tooltips (.graph-find-list: 40, .table-filter-pop: 55,
 	          .md-hover-card: 56, .cm-md-sel-bubble: 57, .cm-tooltip/.cm-widget-ac/.table-cell-picker/.table-col-drag-ghost: 58)
 	   60: Non-floating dropdowns (.menu-pop: 60)
@@ -501,10 +501,23 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .git-clean-hint { margin: var(--space-2) var(--space-4); }
 .git-more { margin: var(--space-1) var(--space-4) var(--space-2); }
 
-.git-changes-body { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.git-changes-body { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; container: git-list / size; }
 .panel-body .tree.git-changes-tree { overflow-x: hidden; overflow-y: auto; padding-bottom: var(--space-2); }
-.git-sec-head { display: flex; align-items: center; gap: var(--space-1); padding: 2px var(--space-3) 2px var(--space-2); min-height: calc(24px * var(--ui-scale)); color: var(--side-fg); }
-.git-sec-head:hover { background: var(--hover); }
+.git-sec-head { display: flex; align-items: center; gap: var(--space-1); padding: 2px var(--space-3) 2px var(--space-2); min-height: calc(24px * var(--ui-scale)); background: var(--side-bg); color: var(--side-fg); }
+/* The head of a group stays over its rows while they are scrolled, below the head of its repository where there are several,
+   as long as the list has room for a few rows beside them. What gets the keyboard is scrolled to below them. */
+@container git-list (min-height: 7em) {
+	.git-changes-body:not(.multi) .git-sec-head { position: sticky; top: 0; z-index: 2; }
+	.git-changes-body:not(.multi) :is([data-row], [data-row] button) { scroll-margin-top: calc(24px * var(--ui-scale)); }
+}
+@container git-list (min-height: 9em) {
+	.git-repo-section-head { position: sticky; top: 0; z-index: 3; }
+	.git-changes-body.multi .git-sec-head { position: sticky; top: calc(26px * var(--ui-scale) - 1px); z-index: 2; }
+	.git-repo-section-body :is(button, textarea) { scroll-margin-top: calc(26px * var(--ui-scale)); }
+	.git-repo-section-body :is([data-row], [data-row] button) { scroll-margin-top: calc(50px * var(--ui-scale)); }
+}
+/* Over the panel's own colour: that of a theme for what the mouse is on may be partly see-through, and rows go by under a head. */
+.git-sec-head:hover, .git-repo-section-head:hover { background: linear-gradient(var(--hover), var(--hover)), var(--side-bg); }
 .git-sec-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--space-2); padding: 0; text-align: left; font-size: var(--text-sm); font-weight: 600; color: inherit; }
 .git-sec-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .git-merge-icon { color: var(--error); font-size: calc(13px * var(--ui-scale)); flex: none; }
@@ -1265,6 +1278,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .file-browser-dir-arrow { margin-left: auto; flex: none; color: var(--muted); font-size: calc(12px * var(--ui-scale)); }
 .quick-status { padding: var(--space-4) var(--space-5); color: var(--muted); }
 .quick-status:empty { display: none; }
+.quick-below { padding-block: var(--space-2); border-top: 1px solid var(--border); font-size: var(--text-sm); }
 
 /* Multi-select QuickPick (ADR 0032): checkboxes, live counter, and batch controls. */
 .quickpick-many .quickpick-head { flex-wrap: wrap; row-gap: var(--space-2); }
@@ -1726,6 +1740,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .blocks { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg); container-type: inline-size; container-name: blocks; }
 .blocks-bar { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-5); border-bottom: 1px solid var(--border); background: var(--panel-bg); min-width: 0; flex-wrap: wrap; }
 .wb-stats { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); font-weight: 500; color: var(--muted); font-family: var(--ui-font); }
+.wb-chosen { flex: none; white-space: nowrap; font-size: var(--text-sm); font-weight: 500; color: var(--strong-fg); font-family: var(--ui-font); font-variant-numeric: tabular-nums; }
 .blocks-bar-acts { display: inline-flex; align-items: center; gap: var(--space-2); flex: none; margin-left: auto; }
 .blocks-bar-btn,
 .wb-add-menu > button { display: inline-flex; align-items: center; gap: var(--space-2); flex: none; white-space: nowrap; min-height: var(--target); padding: 0 var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--side-bg); color: var(--fg); font-size: var(--text-sm); font-family: var(--ui-font); line-height: 1.3; }
@@ -1787,6 +1802,10 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .wb-card.selected { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
 .wb-card > .block-head,
 .wb-card-drop-surface > .block-head { border-radius: var(--radius-lg) var(--radius-lg) 0 0; padding: var(--space-2) var(--space-3); }
+.wb-card.chosen { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
+/* A card that is its one line. Those that follow each other stand close, so that a whole script can be seen at once. */
+.wb-card.is-small > .wb-card-drop-surface > .block-head { min-height: var(--target); padding: 1px var(--space-3); border-bottom: 0; border-radius: var(--radius-lg); }
+:is(.wb-drop-host, .b-proc-group):has(> .is-small, > .wb-drop-host > .is-small) + :is(.wb-drop-host, .b-proc-group):has(> .is-small, > .wb-drop-host > .is-small) { margin-top: calc(-1 * var(--space-1)); }
 .wb-banner { border-left: 3px solid var(--accent); }
 .wb-class { border-left: 3px solid var(--info); }
 .wb-main-body { border-left: 3px solid var(--accent); }
@@ -1939,6 +1958,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 .b-drop-end-label { font: 500 var(--text-xs)/1.4 var(--ui-font); color: var(--strong-fg); pointer-events: none; }
 .selected > .block-head,
 .selected > .wb-card-drop-surface > .block-head,
+.chosen > .wb-card-drop-surface > .block-head,
 .b-text.selected { box-shadow: inset 2px 0 0 var(--accent); background: var(--selected); }
 .drop { box-shadow: inset 0 2px 0 var(--accent) !important; }
 .b-edit { width: 100%; font: inherit; background: var(--input-bg); color: var(--input-fg); border: 1px solid var(--accent); border-radius: var(--radius-sm); padding: var(--space-1) var(--space-3); resize: vertical; }
@@ -3401,6 +3421,7 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 
 .git-ticket-scope {
 	display: inline-flex;
+	flex-wrap: wrap;
 	align-items: center;
 	gap: 2px;
 	margin: var(--space-1) var(--space-4) var(--space-2);
@@ -6082,9 +6103,6 @@ input, select { font: inherit; background: var(--input-bg); color: var(--input-f
 }
 .git-repo-section.focused > .git-repo-section-head {
 	box-shadow: inset 2px 0 0 var(--accent);
-}
-.git-repo-section-head:hover {
-	background: var(--hover);
 }
 .git-repo-section-toggle {
 	flex: 1;

@@ -1230,6 +1230,8 @@ describe("10. Cycle 2 Backend Nested-RO, Multi-Root & Capability Ratchets", () =
 
 		const destDir = join(root, "handbook", "knowledge", "reference");
 		const attachDir = join(root, "handbook", "attachments");
+		// A project that links by name keeps its pictures with the attachments.
+		writeFileSync(join(root, "handbook", "index.md"), "See [[wells]].\n");
 		const b = createBackend(makeHost());
 		try {
 			await b.api.openFolder(root);
@@ -1404,6 +1406,7 @@ describe("10. Cycle 2 Backend Nested-RO, Multi-Root & Capability Ratchets", () =
 		const handbookDir = join(root, "handbook");
 		const attachDir = join(root, "handbook", "attachments");
 		const destDir = join(root, "handbook", "reference");
+		writeFileSync(join(root, "handbook", "index.md"), "See [[wells]].\n");
 
 		const b = createBackend(makeHost());
 		try {
@@ -1844,7 +1847,9 @@ describe("7. Cycle 3 Adversarial QA Ratchets [REQ-01][REQ-04][REQ-18][REQ-20][RE
 			const longRes = await b.api.importDocxBytes({ fileName: longName, base64: imgDocxB64, destDir, onConflict: "overwrite" });
 			expect(Buffer.byteLength(basename(longRes.path), "utf8")).toBeLessThanOrEqual(200);
 
-			// Wikilink delimiters (`[`, `]`, `|`) in stem must NEVER break `![[...]]` image embeds!
+			// Wikilink delimiters (`[`, `]`, `|`) in stem must NEVER break `![[...]]` image embeds, which a project with links by name has!
+			expect(readFileSync(conRes.path, "utf8")).toContain("![](images/_CON-image1.png)");
+			writeFileSync(join(destDir, "index.md"), "See [[wells]].\n");
 			const bracketRes = await b.api.importDocxBytes({
 				fileName: "Report [v1] | Final.docx",
 				base64: imgDocxB64,

@@ -794,7 +794,8 @@ describe("the third day's findings, in tickets and documents", () => {
 		expect(importLeftOver({ asTheyStand: 2 }, true)).toBe("");
 		expect(importLeftOver({ unread: ["a", "b", "c", "d", "e", "f", "g"] })).toBe(" Not taken in: the columns a, b, c, d, e and 2 more.");
 		expect(importLeftOver({})).toBe("");
-		expect(ticketsFromTable(parseCsv("Issue key,Summary,Reporter,Votes\nBIL-1,Pad,Someone,3\n"))).toEqual({ tickets: [expect.objectContaining({ key: "BIL-1" })], skipped: 0 });
+		const { tickets, skipped, unread } = ticketsFromTable(parseCsv("Issue key,Summary,Reporter,Votes\nBIL-1,Pad,Someone,3\n"));
+		expect([tickets.map(({ key }) => key), skipped, unread]).toEqual([["BIL-1"], 0, undefined]);
 	});
 	test("a review opens at the front matter where that changed, else at the first block that did", () => {
 		const rows = [{ kind: "same" }, { kind: "same" }, { kind: "modified" }];

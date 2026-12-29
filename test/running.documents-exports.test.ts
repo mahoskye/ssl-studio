@@ -46,17 +46,19 @@ test("a document is exported to Word whole, with its formula and its picture, an
 	await app.sees("Import a document");
 	await app.type("docs/exports/round.docx");
 	await app.keys("enter");
-	await app.click("General project documentation");
+	await app.click(await app.in("[role=dialog]", "docs 1 page"));
 	await app.sees("docs/round.md already exists.");
-	expect(existsSync(app.path("docs/attachments"))).toBe(false);
+	expect(app.there("docs/round-image1.png")).toBe(false);
 	await app.click("Save as copy");
 	await app.sees(/tab "round-2\.md".*\(selected\)/);
-	await app.until("it says so", async () => (await app.front()).notices.includes("Imported docs/round-2.md from DOCX (1 image extracted)."));
+	await app.until("it says so", async () => (await app.front()).notices.includes("Imported docs/round-2.md from DOCX, with 1 picture in docs."));
 	// What stands between, the code, comes back as a table of one cell (R28).
 	const back = app.disk("docs/round-2.md");
-	expect(back).toStartWith(lf("# The round", "", exported, "", "| Status | draft |", "| --- | --- |", "", "Before **it** and the list.", "", "`q = v A`", "", "- one", "  1. deep", "", "| Well | Depth |", "| --- | --- |", "| W-01 | 12.5 |", "| W-02 |  |", "", "![[round-image1.png]]", ""));
+	expect(back).toStartWith(lf("# The round", "", exported, "", "| Status | draft |", "| --- | --- |", "", "Before **it** and the list.", "", "`q = v A`", "", "- one", "  1. deep", "", "| Well | Depth |", "| --- | --- |", "| W-01 | 12.5 |", "| W-02 |  |", "", "![](round-image1.png)", ""));
 	expect(back).toEndWith("\n\nAfter.\n");
-	expect(readFileSync(app.path("docs/attachments/round-image1.png")).equals(MILL)).toBe(true);
+	// The page beside it has its picture there.
+	expect(readFileSync(app.path("docs/round-image1.png")).equals(MILL)).toBe(true);
+	expect(existsSync(app.path("docs/attachments"))).toBe(false);
 	await app.until("the picture is drawn", async () => app.measure<boolean>("[...document.querySelectorAll('.cm-content img')].some((each) => each.naturalWidth === 40)"));
 	expect(app.disk("docs/round.md")).toBe(ROUND);
 }));

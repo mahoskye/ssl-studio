@@ -5,7 +5,8 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser } from "../tools/workday/browser";
-import { inApp, MAC, type RunningApp } from "./runningApp";
+import { pressEverything } from "./runningKeyboard";
+import { inApp, MAC, NEW_LINE, type RunningApp } from "./runningApp";
 import { DEPTHS, WELLS } from "./runningProject";
 import { aRun, leftIn, madeIn, outcomes, ROOT, until } from "./runningRuns";
 
@@ -278,6 +279,19 @@ test("a chart takes keys as soon as the harness says that it is there, also on a
 	await app.chart("Round.plan.json");
 	await app.keys("down", "down");
 	await app.sees("Read well 1, step", ".plan-live");
+}));
+
+test("keys that are pressed quickly come one after the other, and none is waited for", inApp({ files: { "a.md": "" } }, async (app) => {
+	await app.open("a.md");
+	await app.quickly("r", "a", "i", "n", "mod+a", "s", "enter", "t");
+	await app.keys("mod+s");
+	await app.saved("a.md", `s${NEW_LINE}t`);
+}));
+
+test("a walk through a part of the window that shows less than it is to show fails, and says how much there is", inApp({ files: { "a.md": "" } }, async (app) => {
+	const bar = { name: "Status bar", within: ".statusbar", least: 500, open: async () => {} };
+	const said = await pressEverything(app, [bar], []).then(() => "It passed.", (why: Error) => why.message);
+	expect(said).toMatch(/^Status bar: there are \d+ things to press, and at least 500 are to be there\.$/);
 }));
 
 test("what fails says why: two files of one name, the line in which a file differs, and an app that has ended", async () => {

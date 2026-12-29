@@ -16,6 +16,7 @@ import { imageType } from "../shared/fileKind";
 import { frontMatter, one } from "../shared/frontMatter";
 import { linkAddress } from "../shared/htmlToMarkdown";
 import { exportedFence } from "../shared/markdownFences";
+import { formulaFromWord } from "../shared/wordFormula";
 import { isGitMetadataPath, isPathInsideRoot, resolveRealPath } from "./workspace";
 
 const ILLEGAL_XML_RE =
@@ -2409,7 +2410,7 @@ function runTokens(runBody: string): RunToken[] {
 }
 
 /** How the inside of a paragraph is read: within a deletion, with or without its note references, within the text of a link. */
-type InlineOptions = { inDel?: boolean; emitRefs?: boolean; inLink?: boolean };
+type InlineOptions = { inDel?: boolean; emitRefs?: boolean; inLink?: boolean; /** Whether a formula that Word sets apart may have a line of its own, and whether this is one. */ lines?: boolean; apart?: boolean; /** Whether formulas are read: they are, but where they have been. */ formulas?: boolean };
 
 type StyledSegment = {
 	text: string;
@@ -2419,7 +2420,12 @@ type StyledSegment = {
 	code: boolean;
 	highlight: boolean;
 	raw?: boolean;
+	/** A formula between its dollars. */
+	formula?: boolean;
 };
+
+/** Where one thing ends and the next begins right behind it: a formula has no digit beside its dollars, and no other dollar. */
+const TOUCHES_A_FORMULA = /[\d$]/;
 
 // The patterns asked of the characters beside a sign are each made once, here. Written out where they are asked,
 // one was made anew for every sign of a text: an object a sign, in a text that may be nothing but signs.
@@ -2661,6 +2667,8 @@ function formatSegments(segments: StyledSegment[], suppressBold = false, inLink 
 	// True while what was written last is the plain text of a run, up to its last character.
 	let afterText = false;
 	for (const [at, seg] of merged.entries()) {
+		const last = pieces.findLast(Boolean)?.at(-1);
+		if ((seg.formula || merged[at - 1]?.formula) && last && TOUCHES_A_FORMULA.test(seg.formula ? last : seg.text[0]!)) pieces.push(" ");
 		if (seg.raw) {
 			pieces.push(seg.text);
 			afterText = false;
@@ -2910,8 +2918,9 @@ const MAX_LIST_LEVEL = 8;
 /** How much further in a paragraph stands that is seen to stand further in: a tenth of an inch. Word's own steps are twice that and more. */
 const LEAST_STEP_IN = 144;
 
-/** What a paragraph is read for: runs, and the links and tracked changes that hold runs. */
-const INLINE_ELEMENTS: ReadonlySet<string> = new Set(["w:r", "w:hyperlink", "w:ins", "w:del", "w:commentRangeEnd"]);
+/** What a paragraph is read for: runs, the links and tracked changes that hold runs, and formulas. */
+const INLINE_ELEMENTS: ReadonlySet<string> = new Set(["w:r", "w:hyperlink", "w:ins", "w:del", "w:commentRangeEnd", "m:oMath", "m:oMathPara"]);
+const FORMULAS: ReadonlySet<string> = new Set(["m:oMath"]);
 
 /** How deep links and tracked changes may stand in one another before a file is refused. */
 const MAX_INLINE_DEPTH = 100;
@@ -3154,6 +3163,14 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 	};
 
 	let hadTrackChanges = false;
+	/** The formulas that came in as plain text, each with what cannot be drawn of it. */
+	const plainFormulas: string[] = [];
+	/** Reads a formula: as TeX, or only as its plain text where it cannot be drawn or stands in code. Then it is told at the end. */
+	const readFormula = (xml: string, inCode = false) => {
+		const { tex, plain, odd } = formulaFromWord(xml);
+		if (inCode ? plain : odd.length) plainFormulas.push(`${plain.length > 40 ? `${plain.slice(0, 40).trimEnd()}…` : plain || "one"} (${inCode ? "in code" : odd.slice(0, 3).join(", ")})`);
+		return { tex: inCode ? "" : tex, plain };
+	};
 	const footnoteDefs = new Map<string, string>();
 	const commentDefs = new Map<string, string>();
 	// In the order first met. Sets, where lists were searched once for every reference.
@@ -3273,7 +3290,7 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 				const rId = xmlAttr(child.openTag, "r:id");
 				const rawUrl = rId ? (activeRels.get(rId)?.target ?? docRels.get(rId)?.target ?? "") : "";
 				const safeUrl = rawUrl ? safeDocxLinkUrl(rawUrl) : null;
-				const innerSegs = parseInside({ ...opts, inLink: true });
+				const innerSegs = parseInside({ ...opts, inLink: true, lines: false });
 				// The words of a link end at its "](", so nothing is written straight after them. Not so where the
 				// link is not kept as one, and not where code stands among the words (see the note on `marked` at the
 				// end of `formatSegments`).
@@ -3286,7 +3303,7 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 					segments.push({ text: label, bold: false, italic: false, strike: false, code: false, highlight: false, raw: true });
 				}
 			} else if (child.tag === "w:ins") {
-				const innerSegs = parseInside(opts);
+				const innerSegs = parseInside({ ...opts, lines: false });
 				const formatted = formatSegments(innerSegs, suppressBold, opts.inLink, true);
 				if (formatted.trim()) {
 					hadTrackChanges = true;
@@ -3301,7 +3318,7 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 					});
 				}
 			} else if (child.tag === "w:del") {
-				const innerSegs = parseInside({ ...opts, inDel: true });
+				const innerSegs = parseInside({ ...opts, inDel: true, lines: false });
 				const formatted = formatSegments(innerSegs, suppressBold, opts.inLink, true);
 				if (formatted.trim()) {
 					hadTrackChanges = true;
@@ -3314,6 +3331,17 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 						highlight: false,
 						raw: true,
 					});
+				}
+			} else if (child.tag === "m:oMath") {
+				if (opts.formulas === false) continue;
+				const { tex, plain } = readFormula(xml.slice(found.innerStart, found.innerEnd));
+				const same = { bold: false, italic: false, strike: false, code: false, highlight: false };
+				if (tex) segments.push({ ...same, text: opts.apart ? `\n\n$$${tex}$$\n\n` : `$${tex}$`, raw: true, formula: !opts.apart });
+				else if (plain) segments.push({ ...same, text: plain });
+			} else if (child.tag === "m:oMathPara") {
+				for (const [nth, seg] of parseInside({ ...opts, apart: opts.lines }).entries()) {
+					if (nth) segments.push({ text: opts.lines ? "\n" : " ", bold: false, italic: false, strike: false, code: false, highlight: false, raw: true });
+					segments.push(seg);
 				}
 			} else if (child.tag === "w:commentRangeEnd" && opts.emitRefs !== false) {
 				const id = noteId(child.openTag);
@@ -3438,7 +3466,7 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 		const number = numId && numbering ? countItem(numId, numbering, ilvl) : 0;
 
 		const contentXml = stripDirectElement(pInner, "w:pPr");
-		const segments = parseInlineChildren(contentXml, docRels, headingLevel > 0 || suppressBoldCell);
+		const segments = parseInlineChildren(contentXml, docRels, headingLevel > 0 || suppressBoldCell, { lines: !headingLevel && !inTableCell && !hasNumPr });
 		const formatted = formatSegments(segments, headingLevel > 0 || suppressBoldCell).trim();
 		// In a table cell a line is not a line of the document: nothing in it starts a heading or a list.
 		const text = inTableCell ? formatted : escapeLineStarts(formatted, headingLevel > 0 ? 1 : 0);
@@ -3481,14 +3509,32 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 			.replace(/\\[\s\S]|\|/g, (found) => (found === "|" ? "\\|" : found))
 			.trim();
 
-	/** What stands in a paragraph as it stands there, for text that is no Markdown. */
-	const plainText = (pInner: string) =>
-		runTokens(stripDirectElement(pInner, "w:pPr"))
-			.map((token) => (token.kind === "text" ? xmlUnesc(token.text) : token.kind === "tab" ? "\t" : token.kind === "break" ? "\n" : ""))
-			.join("");
+	/** What stands in a paragraph as it stands there, for text that is not written as Markdown: a line of code, and the title of a callout, which is Markdown already. */
+	const plainText = (pInner: string, inCode: boolean) => {
+		const xml = stripDirectElement(pInner, "w:pPr");
+		const words = (part: string) =>
+			runTokens(part)
+				.map((token) => (token.kind === "text" ? xmlUnesc(token.text) : token.kind === "tab" ? "\t" : token.kind === "break" ? "\n" : ""))
+				.join("");
+		const tags = indexTags(xml, (tagName) => FORMULAS.has(tagName));
+		let [said, at, behind] = ["", 0, false];
+		const say = (text: string, formula: boolean) => {
+			if (text && said && (formula || behind) && TOUCHES_A_FORMULA.test(formula ? said.at(-1)! : text[0]!)) said += " ";
+			said += text;
+			if (text) behind = formula;
+		};
+		for (let found = nextElement(tags, 0, tags.count, xml.length, FORMULAS); found; found = nextElement(tags, found.next, tags.count, xml.length, FORMULAS)) {
+			say(words(xml.slice(at, found.innerStart)), false);
+			const { tex, plain } = readFormula(xml.slice(found.innerStart, found.innerEnd), inCode);
+			say(tex ? `$${tex}$` : plain, Boolean(tex));
+			at = found.innerEnd;
+		}
+		say(words(xml.slice(at)), false);
+		return said;
+	};
 	/** What stands in such a paragraph and is no text: its pictures, and the signs of its comments and notes. */
 	const besideText = (pInner: string) =>
-		parseInlineChildren(stripDirectElement(pInner, "w:pPr"), docRels, false)
+		parseInlineChildren(stripDirectElement(pInner, "w:pPr"), docRels, false, { formulas: false })
 			.filter((seg) => seg.raw && /^(?:\{\{DOCX_IMG:.*\}\}|\[\^[\w-]+\])$/.test(seg.text))
 			.map((seg) => seg.text)
 			.join(" ");
@@ -3505,7 +3551,7 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 			const beside: string[] = [];
 			for (const { inner } of blocks) {
 				// An empty line is written as one blank, which gives it its height in Word.
-				const text = plainText(inner).replace(/^ $/, "");
+				const text = plainText(inner, true).replace(/^ $/, "");
 				const other = besideText(inner);
 				// A picture in a paragraph of its own is no line of the code.
 				if (text || !other) lines.push(...text.split("\n"));
@@ -3516,7 +3562,7 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 			const fence = "`".repeat(1 + (code.match(/`+/g) ?? []).reduce((most, run) => Math.max(most, run.length), 2));
 			return [`${fence}${of}\n${code}\n${fence}`, ...beside].join("\n\n");
 		}
-		const title = plainText(blocks[0]!.inner).replace(/\s+/g, " ").trim();
+		const title = plainText(blocks[0]!.inner, false).replace(/\s+/g, " ").trim();
 		const body = [besideText(blocks[0]!.inner), blocksWritten(blocks.slice(1), depth + 1).join("\n")].filter(Boolean).join("\n\n");
 		const fold = folds ? (folds === FOLDS["-"] ? "-" : "+") : "";
 		return `${`[!${of || "note"}]${fold} ${title.toLowerCase() === of ? "" : title}`.trimEnd()}${body && `\n${body}`}`.replace(/^(?=.)/gm, "> ").replace(/^$/gm, ">");
@@ -3661,6 +3707,10 @@ export function parseDocxToMarkdown(bytes: Uint8Array, fileName = "This file"): 
 	}
 	if (commentDefs.size > 0) {
 		warnings.push(`Imported ${commentDefs.size} Word QA review comment(s) as footnotes.`);
+	}
+	if (plainFormulas.length > 0) {
+		const more = plainFormulas.length > 3 ? ` and ${plainFormulas.length - 3} more` : "";
+		warnings.push(`${plainFormulas.length === 1 ? "A formula came in as plain text, since it" : `${plainFormulas.length} formulas came in as plain text, since they`} cannot be drawn here: ${plainFormulas.slice(0, 3).join("; ")}${more}.`);
 	}
 	if (leftOutMedia.length > 0) {
 		const more = leftOutMedia.length > 5 ? ` and ${leftOutMedia.length - 5} more` : "";

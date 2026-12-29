@@ -2,8 +2,8 @@
 // newest on top and three at most. What has left the screen is behind the bell at the end of the status bar.
 import { createEffect, For, Show, snapshot } from "solid-js";
 import { Icon } from "./Icon";
-import { keyboardIsLost, leaveNotice } from "./keyboardHome";
-import { clearNotices, dismiss, focusEditor, holdNotices, showNotices, state, tuckAway, type Message } from "./state";
+import { leavePart } from "./keyboardHome";
+import { clearNotices, dismiss, holdNotices, showNotices, state, tuckAway, type Message } from "./state";
 
 const MAX_SHOWN = 3;
 
@@ -13,11 +13,12 @@ function Notice(props: { notice: Message }) {
 		// What it leads to comes into sight, and not under the list.
 		if (state.noticesOpen) showNotices(false);
 		// First of all: what is done now may take the keyboard somewhere, or open a dialog that gives it back.
-		leaveNotice(focusEditor);
+		leavePart(".toasts");
 		run();
 	};
 	return (
-		<div class={["toast", props.notice.kind]}>
+		// In the list, the row that comes next has the keyboard when one is cleared.
+		<div class={["toast", props.notice.kind]} tabindex={-1} data-keyboard-home="">
 			<Icon name={props.notice.kind === "error" ? "error" : "info"} class="toast-kind" />
 			<span class="visually-hidden">{props.notice.kind === "error" ? "Error: " : "Info: "}</span>
 			<span class="toast-text">{props.notice.now?.() ?? props.notice.text}</span>
@@ -53,12 +54,6 @@ export function Notices() {
 			return () => window.removeEventListener("keydown", key);
 		},
 	);
-	// A notice that goes while it has the keyboard, by its cross, by a key or in time, gives it back too. In the list that
-	// is open it stays in the list, for the notice that comes after.
-	createEffect(
-		() => [state.noticesOpen, state.messages] as const,
-		([open]) => void (!open && keyboardIsLost() && leaveNotice(focusEditor)),
-	);
 	return (
 		<>
 			{/* Not drawn while the list is open: the same notices are in it. An error is read out at once, the rest when there is a pause. */}
@@ -92,7 +87,7 @@ export function Notices() {
 /** Puts the list away, and the keyboard goes back to where it was before the bell was pressed, as in VS Code. */
 const closeList = () => {
 	showNotices(false);
-	leaveNotice(focusEditor);
+	leavePart(".toasts, .status-bell");
 };
 
 function NoticeList() {

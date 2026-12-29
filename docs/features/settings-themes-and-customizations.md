@@ -166,6 +166,8 @@ Append-only log of changes from the initial design.
 | `2026-12-28` | Gone file, Revert | Save was off | Save stays on and puts the file back, as the notice says (`REQ-17`). |
 | `2026-12-28` | Back to the default | Stayed in the file | Taken out of one's own file; in a project's it stands until it is reset (`REQ-01`). |
 | `2026-12-28` | Open text, no file | “No … found yet” | An empty list says nothing under an open text of its kind (`REQ-17`). |
+| `2026-12-28` | Number of a setting | Keyboard on nothing | After Enter the keyboard stays in its box (`REQ-09`). |
+| `2026-12-28` | Skill is closed | Keyboard elsewhere | “Close editor” leads back to the button that opened it (`REQ-17`). |
 
 ---
 

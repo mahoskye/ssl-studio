@@ -112,3 +112,28 @@ None open.
   noticed.** The call graph goes on showing a script that is gone, and not the one that
   came, until the language server is started again. A project folder is noticed
   (ADR 0127). *Seen by: the running app, 2026-12-28.*
+- **A name typed in the first tenth of a second after F2 goes into the script.** The
+  editor's box for a new name takes the keyboard 0.1 s after it is there. With Ctrl+A in
+  between, the whole script is replaced by the name; undo brings it back.
+  *Seen by: test in the app, also on a slow Mac, 2026-12-28.*
+- **What is typed right after Enter in "Go to file" goes into the file one was in,** when
+  no time at all lies between the keys. At 40 ms nothing goes wrong. The same holds for
+  the lists of branches and of colour themes (ADR 0121).
+  *Seen by: test in the app, 2026-12-28.*
+- **A long table that is scrolled far down moves by about a dozen rows when another
+  program adds a row.** The heights of the rows above are guessed anew. The chosen cell
+  stays on its row. *Seen by: test in the app, 2026-12-28.*
+- **A search result in a plan that is written on one line is listed under "End › End",**
+  whichever step it is in. It leads to the right step.
+  *Seen by: test in the app, 2026-12-28.*
+- **"Debug: Run / Debug current file" runs the whole script while Run and Debug was never
+  open.** The panel chooses the first procedure of a script that has nothing outside its
+  procedures, and the command only takes over what the panel chose.
+  *Seen by: the code, 2026-12-29.*
+- **Letters typed before the list of branches is there are lost.** The list opens once git has
+  named the branches, a few tenths of a second on a slow Windows machine. Enter then takes the
+  branch one is on, and nothing is switched.
+  *Seen by: test in the app on Windows, 2026-12-29.*
+- **While the app starts, the outline says that the language server is not running** and how to
+  restart it, on a slow Windows machine for a second or more. It is about to start by itself.
+  *Seen by: test in the app on Windows, 2026-12-29.*

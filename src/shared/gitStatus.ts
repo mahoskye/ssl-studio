@@ -26,6 +26,8 @@ export type GitFile = {
 	gone?: "here" | "there" | "both";
 	/** For a file in conflict: none of those marks is left in it. It only has to be staged. */
 	settled?: true;
+	/** For a list of changes (CHANGES.md): the tickets that its new lines begin with, of what is staged and of what is not. */
+	begins?: { staged: string[]; unstaged: string[] };
 	/** The folder of the project in whose repository's list it stands: each step on it is that repository's (src/view/git.ts). */
 	root?: string;
 };
@@ -49,6 +51,8 @@ export type GitStatus = {
 	/** How many stashes the repository has, whichever branch or worktree they were made on; left out where it has none. */
 	stashes?: number;
 	files: GitFile[];
+	/** What the last commits are about, by their first lines, the newest first. */
+	last?: string[];
 	/** Files staged above the workspace's folder, which are not listed here: a commit takes them too. */
 	stagedOutside?: number;
 	/** A merge is under way, or the step below: what git would write of it in the commit. */
@@ -154,6 +158,25 @@ export function parseStatus(text: string): GitStatus {
 /** The files with something staged, and those with something not staged. A file may be in both. */
 export const stagedOf = (status: GitStatus) => status.files.filter((file) => file.staged);
 export const unstagedOf = (status: GitStatus) => status.files.filter((file) => file.unstaged);
+
+/** A file in which a project keeps what it changed, a line for each: CHANGES.md, CHANGELOG, release-notes.txt. */
+export const isListOfChanges = (path: string) => /(?:^|[\\/])(?:changes|change[-_ ]?log|history|news|release[-_ ]?notes)(?:\.(?:md|markdown|txt|rst))?$/i.test(path);
+
+/**
+ * The tickets that new lines begin with, in the order of the lines, from git's difference of a list of changes. Before
+ * the key may stand what makes a list, a heading or a table, and a date. A line that is only worded anew is not new:
+ * its key began one of the lines that are gone.
+ */
+export function newKeys(diff: string): string[] {
+	const keyOf = (line: string) => /^[^\p{L}]*([A-Za-z][A-Za-z0-9_]*-\d+)(?![\w-]|\.\d)/u.exec(line.slice(1))?.[1];
+	const [came, gone] = [new Set<string>(), new Set<string>()];
+	// What stands before the first "@@" are git's own lines about the file.
+	for (const line of diff.replace(/^[\s\S]*?^(?=@@)/m, "").split("\n")) {
+		const key = /^[+-]/.test(line) ? keyOf(line) : undefined;
+		if (key) (line[0] === "+" ? came : gone).add(key);
+	}
+	return [...came].filter((key) => !gone.has(key)).slice(0, 20);
+}
 
 /** One letter for a change, as git and every editor write it. */
 export const changeLetter = (kind: Change) => ({ added: "A", modified: "M", deleted: "D", renamed: "R", untracked: "U", conflict: "!" })[kind];

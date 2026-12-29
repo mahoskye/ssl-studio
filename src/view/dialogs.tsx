@@ -56,10 +56,14 @@ export type QuickPickSingleOptions<T = string> = {
 	empty?: string;
 	searchable?: boolean;
 	canPickMany?: false;
+	/** What stands in the box when it opens. */
+	value?: string;
 	/** More that fits what is typed, where `items` is not all there is. */
 	find?: (text: string) => Promise<QuickPickOption<T>[]>;
 	/** What is typed as a row of its own, where it may be taken as it is: below the others, or above them with `first`. */
 	typed?: (text: string) => (QuickPickOption<T> & { first?: boolean }) | null;
+	/** What belongs to the list and cannot be chosen, in a quiet line below it. */
+	note?: string;
 };
 
 export type QuickPickManyOptions<T = string> = {
@@ -109,6 +113,8 @@ export function browseWorkspaceFile(options: {
 	pinned?: FileBrowserPinned[];
 	pinnedLabel?: string;
 	exclude?: Iterable<string>;
+	/** What it looks for when it opens. */
+	query?: string;
 }): Promise<{ path: string; rel: string } | null> {
 	const exclude = new Set<string>();
 	for (const p of options.exclude ?? []) exclude.add(canonical(p));
@@ -119,6 +125,7 @@ export function browseWorkspaceFile(options: {
 		pinned: options.pinned,
 		pinnedLabel: options.pinnedLabel,
 		exclude,
+		query: options.query,
 	});
 }
 
@@ -154,7 +161,7 @@ function formatBytes(bytes: number): string {
 function QuickPickModal(props: { req: QuickPickRequest }) {
 	const req = props.req;
 	const listId = createUniqueId();
-	const [query, setQuery] = createSignal("");
+	const [query, setQuery] = createSignal(req.value ?? "");
 	// It opens on what is chosen now, as VS Code's lists do: Enter by mistake changes nothing.
 	const [chosen, setChosen] = createSignal<QuickPickItemData<any> | null>(req.items.find((item) => item.checked) ?? null);
 	let listEl: HTMLDivElement | undefined;
@@ -169,7 +176,7 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 		},
 	);
 
-	const filtered = createMemo(() => {
+	const fitting = createMemo(() => {
 		const q = query().trim();
 		if (!q) return req.items;
 		const listed = new Set(req.items.map((item) => item.value));
@@ -177,7 +184,8 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 		const whole = (item: QuickPickItemData<any>) => Number(item.label.toLowerCase() === q.toLowerCase());
 		const fits = [...req.items, ...found().filter((item) => !listed.has(item.value))]
 			.map((item) => {
-				const secondary = `${item.detail ?? ""} ${item.description ?? ""} ${item.badge?.text ?? ""} ${item.keywords ?? ""}`;
+				// A line that leads further is looked for by its name alone: what it says beside that is no thing of the list.
+				const secondary = item.further ? "" : `${item.detail ?? ""} ${item.description ?? ""} ${item.badge?.text ?? ""} ${item.keywords ?? ""}`;
 				return { item, score: matchWords(q, item.label, secondary) };
 			})
 			.filter((x) => x.score > 0)
@@ -187,6 +195,15 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 		if (!typed || fits.some((item) => item.value === typed.value)) return fits;
 		return typed.first ? [typed, ...fits] : [...fits, typed];
 	});
+	/** What fits, and under it the lines that lead further: they are the way on where nothing does. */
+	const filtered = createMemo(() => {
+		const q = query().trim();
+		const fits = fitting();
+		const on = req.items.filter((item) => item.further && !fits.includes(item));
+		return on.length ? [...fits, ...on.sort((a, b) => Number(b.meant?.(q) ?? false) - Number(a.meant?.(q) ?? false))] : fits;
+	});
+	/** Where the lines at the end begin that lead further, the first of which may itself fit what is typed. */
+	const leadsOn = createMemo(() => filtered().findLastIndex((item, at, all) => at > 0 && Boolean(item.further) && !all[at - 1]!.further));
 	/**
 	 * The number of the chosen row: the first until one is chosen with a key or the pointer. That one stays chosen when
 	 * more is found and the list is sorted anew, or Enter would take the row that has come to its place.
@@ -209,6 +226,7 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 	const move = (by: number) => choose(selected() + by);
 	const pick = (item: QuickPickItemData<any> | undefined) => {
 		if (!item) return;
+		if (typeof item.further === "function") item.further(fitting().includes(item) ? "" : query().trim());
 		finish(item.value);
 	};
 
@@ -237,6 +255,7 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 					aria-controls={listId}
 					aria-autocomplete="list"
 					aria-activedescendant={filtered().length ? `${listId}-${selected()}` : undefined}
+					aria-describedby={req.note ? `${listId}-note` : undefined}
 					autocomplete="off"
 					spellcheck="false"
 					placeholder={req.placeholder}
@@ -282,7 +301,7 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 								{
 									selected: i() === selected(),
 									"quick-noted": Boolean(item.description),
-									"quick-divide": Boolean(item.divide && !query().trim()),
+									"quick-divide": query().trim() ? i() === leadsOn() : Boolean(item.divide),
 									"quick-danger": Boolean(item.danger),
 								},
 							]}
@@ -321,6 +340,11 @@ function QuickPickModal(props: { req: QuickPickRequest }) {
 			<Show when={!filtered().length}>
 				<div class="quick-status" role="status">
 					{req.empty}
+				</div>
+			</Show>
+			<Show when={req.note}>
+				<div class="quick-status quick-below" id={`${listId}-note`}>
+					{req.note}
 				</div>
 			</Show>
 		</Modal>
@@ -589,7 +613,7 @@ export function createFileBrowserState(req: FileBrowserRequest) {
 	const multiRoot = () => wsFolders().length > 1 && wsFolders().some((f) => canonical(f.path) === canonical(req.root));
 	const [activeRoot, setActiveRoot] = createSignal(req.root);
 	const [dir, setDir] = createSignal(req.initialDir);
-	const [query, setQuery] = createSignal("");
+	const [query, setQuery] = createSignal(req.query ?? "");
 	const [selected, setSelected] = createSignal(0);
 	let inputEl: HTMLInputElement | undefined;
 	let listEl: HTMLDivElement | undefined;
