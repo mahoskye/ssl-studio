@@ -88,7 +88,7 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 
 | ID | Surface | Invariant |
 | --- | --- | --- |
-| `CTR-01` | ADR 0008 tables | `checkTables` enforces <=4 cols/width on docs, RTM, IQ runs, approvals, releases; nothing in Packets/Manifests is clipped. |
+| `CTR-01` | ADR 0008 tables | <=4 cols/width on docs, RTM, IQ runs, approvals and releases; packets and manifests clip nothing. |
 | `CTR-02` | ADR 0031 catalogs | Zero silent `INDEX.md` writes; `followNames`/`followPaths` skip `<!-- catalog -->` blocks. |
 | `CTR-03` | ADR 0033 specs | Specs live only in `docs/specs/`; `design/*.plan.md` pairs with `.plan.json`; no `.spec.md`. |
 | `CTR-04` | Text-first edits | `put()`/`editDocFrontMatter` edit live open models via `applyText` + `save(k, {format:false})`. |
