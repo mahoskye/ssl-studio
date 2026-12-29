@@ -448,6 +448,17 @@ export const breaks: readonly Break[] = [
 	},
 	{
 		...EDITOR,
+		task: "save",
+		what: "A file saved right after Enter has a line of nothing but a tab",
+		id: "REQ-25",
+		file: "src/view/editor/undoStops.ts",
+		find: "if (!own.length) return text;",
+		replace: "return text;",
+		test: "test/running.code-lines.test.ts",
+		name: "a line that only Enter has indented is empty in the file that is saved, and is written on where it was",
+	},
+	{
+		...EDITOR,
 		task: "write",
 		what: "Enter in front of :ENDPROC; puts it a level in",
 		id: "REQ-10",

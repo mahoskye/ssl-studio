@@ -63,6 +63,7 @@ import { trackDoc, trackJson, trackToml, trackXml } from "./docCheck";
 import { recall, remember } from "./graph/canvas";
 import { packPlaces, packTabs, packViews, placesKey, tabsKey, unpackPlaces, unpackTabs, unpackViews, viewsKey, type FilePlace } from "./editor/sessionTabs";
 import { writeAnew } from "./editor/writeAnew";
+import { textToSave } from "./editor/undoStops";
 import { movedAcross, othersOf, placed, previewed, rightOf, withPin } from "../shared/tabOrder";
 import { applyRecentPathDelete, applyRecentPathRename, mergeRecentPath } from "../shared/menuBar";
 import {
@@ -4102,7 +4103,7 @@ export async function save(
 			return false;
 		}
 		const version = doc.model.getAlternativeVersionId();
-		const text = named ? tableTextToWrite(path, doc.model.getValue(), doc.savedText) : doc.model.getValue();
+		const text = named ? tableTextToWrite(path, textToSave(doc.model), doc.savedText) : textToSave(doc.model);
 		// What is written over is kept as any other overwriting here keeps it.
 		if (onDisk) await backend.historyKeep(target).catch(() => {});
 		if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
@@ -4216,7 +4217,7 @@ export async function save(
 	doc.model.pushStackElement();
 	const version = doc.model.getAlternativeVersionId();
 	// A table Excel wrote keeps its bare LF inside cells: the model made every line end of it CRLF when it was opened.
-	const text = tableTextToWrite(path, doc.model.getValue(), doc.savedText);
+	const text = tableTextToWrite(path, textToSave(doc.model), doc.savedText);
 	options.writes?.(text);
 	// "It was read as text": a file that holds a zero byte the user typed is still theirs to save.
 	let result: { mtime: number; encoding?: string };

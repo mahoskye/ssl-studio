@@ -169,3 +169,27 @@ test("on a Mac Cmd+G goes to the next match and Shift+Cmd+G to the one before, i
 		await app.keys("escape");
 	}
 }));
+
+test("a line that only Enter has indented is empty in the file that is saved, and is written on where it was", inApp({ files }, async (app) => {
+	const lines = STATIONS;
+	const above = lines.slice(0, 6).join("\n"), below = lines.slice(6).join("\n");
+	await app.open("Stations.ssl");
+	await app.goTo(6, 1);
+	await app.keys("end", "enter", "mod+s");
+	await app.saved(FILE, `${above}\n\n${below}`);
+	await app.sees(/tab "Stations\.ssl" .*selected/);
+	// The cursor stands where it stood, and what is typed next is where it belongs.
+	await app.sees("Line 7, column 2.");
+	await app.type("sNote := 1;");
+	await app.keys("mod+s");
+	await app.saved(FILE, `${above}\n\tsNote := 1;\n${below}`);
+	// A space that somebody typed is theirs, and what stands within a comment is left alone.
+	await app.keys("enter");
+	await app.type(" ");
+	await app.keys("mod+s");
+	await app.saved(FILE, `${above}\n\tsNote := 1;\n\t \n${below}`);
+	await app.type("/* one", 40);
+	await app.keys("enter", "mod+s");
+	await app.until("the comment is saved", () => app.disk(FILE).includes("/* one"));
+	expect(app.disk(FILE)).toBe(`${above}\n\tsNote := 1;\n\t /* one\n\t \n${below}`);
+}));
