@@ -83,5 +83,5 @@ test("Copy for Designer takes what is chosen, else the procedure with the cursor
 	expect(await app.clipboard()).toBe(TIDY.join("\n").replace(" * 2 + 1", " * 2").replace("\tnFlow := nFlow * 2;\n", ""));
 	await app.sees(/tab "Gauges\.v2\.ssl" .*selected/);
 	expect(app.disk("src/Wells/Gauges.v2.ssl")).toBe(ROUGH.join("\r\n"));
-	expect(await app.keyboard()).toBe("the code editor");
+	await app.keyboardOn("the code editor");
 }));

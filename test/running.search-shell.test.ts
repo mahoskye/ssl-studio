@@ -39,13 +39,13 @@ test("the menu bar is gone through by the keyboard, its Edit menu is for the box
 	await app.keys("mod+a", "f10", "e");
 	await at(app, "Undo");
 	await app.keys("escape", "escape");
-	expect(await app.keyboard()).toBe('textbox "Search"');
+	await app.keyboardOn('textbox "Search"');
 	await app.keys("f10", "e");
 	await at(app, "Undo");
 	await app.keys("c");
 	await at(app, "Cut");
 	await app.keys("enter");
-	expect(await app.keyboard()).toBe('textbox "Search"');
+	await app.keyboardOn('textbox "Search"');
 	await app.sees(/textbox "Search" \(HAS/);
 	expect(await app.clipboard()).toBe("rain gauge");
 	// From the script: around the end of a menu, into a menu of it and out again.
@@ -65,7 +65,7 @@ test("the menu bar is gone through by the keyboard, its Edit menu is for the box
 	await app.keys("t");
 	await at(app, "Toggle line comment");
 	await app.keys("enter");
-	expect(await app.keyboard()).toBe("the code editor");
+	await app.keyboardOn("the code editor");
 	await app.keys("mod+s");
 	await app.saved("one.ssl", ONE.replace(":RETURN", "/* :RETURN"));
 	// What cannot be done now stays there and says why. Escape goes to the bar, and once more to the script.
@@ -76,7 +76,7 @@ test("the menu bar is gone through by the keyboard, its Edit menu is for the box
 	await at(app, "Run");
 	expect((await app.front()).dialogs).toEqual([]);
 	await app.keys("escape");
-	expect(await app.keyboard()).toBe("the code editor");
+	await app.keyboardOn("the code editor");
 }));
 
 /** Which panels are there, and how much of the window's width and height the editor has. */
@@ -113,13 +113,13 @@ test("the layout buttons show and hide the three panels, the editor takes the ro
 	await stands(app, "side,bottom");
 	// Hidden while the keyboard is in it, the keyboard goes to the script; shown again it stays there.
 	await app.keys("mod+shift+e");
-	expect(await app.keyboard()).toBe('treeitem "one.ssl"');
+	await app.keyboardOn('treeitem "one.ssl"');
 	await app.keys("mod+b");
 	await stands(app, "bottom");
-	expect(await app.keyboard()).toBe("the code editor");
+	await app.keyboardOn("the code editor");
 	await app.keys("mod+b");
 	await stands(app, "side,bottom");
-	expect(await app.keyboard()).toBe("the code editor");
+	await app.keyboardOn("the code editor");
 	await app.click("Maximize panel size");
 	await app.seesNo("1 | /* one;");
 	await app.click("Restore panel size");

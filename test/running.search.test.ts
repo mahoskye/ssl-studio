@@ -90,7 +90,7 @@ test("a file of the results is folded and opened, F4 goes through the matches, a
 	await app.click("Totals.ssl src/Rain");
 	await app.sees("RainOf", "[aria-label='Search results']");
 	await app.keys("down", "down", "down");
-	expect(await app.keyboard()).toBe('treeitem "4 :DECLARE nRain, nRainfall;"');
+	await app.keyboardOn('treeitem "4 :DECLARE nRain, nRainfall;"');
 	await app.keys("enter");
 	await app.until("the editor has the keyboard", async () => (await app.keyboard()) === "the code editor");
 	await app.type("Wet");
@@ -123,7 +123,7 @@ test("a word is replaced in one file and then in all others of two folders, but 
 	await app.hover("2 /* weir becomes sluice two;");
 	await app.click("Dismiss match on line 2");
 	await app.sees("13 results in 6 files");
-	expect(await app.keyboard()).toBe('textbox "Replace"');
+	await app.keyboardOn('textbox "Replace"');
 	// One of two files of a name: the other stays as it is.
 	await app.hover("Levels.ssl wells/src/Rivers 2");
 	await app.click("Replace all matches in Levels.ssl");
@@ -207,7 +207,7 @@ test("the word chosen in the editor is what is searched for, in the folder that 
 	await app.click('3 :RETURN "gauge";');
 	await app.sees('3 | :RETURN "gauge";');
 	await app.sees(/tab "Depths\.ssl, opened for a look/);
-	expect(await app.keyboard()).toBe('treeitem "3 :RETURN "gauge";"');
+	await app.keyboardOn('treeitem "3 :RETURN "gauge";"');
 	// So Delete takes the match off the list, and nothing out of the file.
 	await app.keys("delete");
 	await app.sees("3 results in 3 files");

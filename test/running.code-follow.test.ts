@@ -16,7 +16,7 @@ const at = async (app: RunningApp, folder: string, file: string, place: string) 
 	await app.sees(place);
 	await app.sees(folder, ".folio-hdr");
 	await app.sees(new RegExp(`tab "${file.replace(".", "\\.")}.*selected`));
-	expect(await app.keyboard()).toBe("the code editor");
+	await app.keyboardOn("the code editor");
 };
 
 /** The files that the list beside the code names: the one it shows, in its head, and those of its rows. */
@@ -109,7 +109,7 @@ test("the breadcrumbs and the outline say where the cursor is and lead to a name
 	await app.click("nBottom");
 	await app.sees("IsDry The cursor is in here 8", OUTLINE);
 	await app.sees(/Line 14, column \d+\./);
-	expect(await app.keyboard()).toBe("the code editor");
+	await app.keyboardOn("the code editor");
 }));
 
 test("with several folders open, the list of callers names each file with its folder in front", inApp({ files: FILES, beside: { stations: { "src/Sites.ssl": "/* The stations;\n:PROCEDURE Sites;\n:RETURN 0;\n:ENDPROC;\n" } } }, async (app) => {

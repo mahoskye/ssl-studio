@@ -86,7 +86,7 @@ test("a column's values are ticked off and on, each with how many rows the other
 	await app.click(`${value(6)} input`);
 	expect(await shown(app)).toBe("1 2 3 6");
 	await app.keys("escape");
-	expect(await app.keyboard()).toBe('button "Filter Level"');
+	await app.keyboardOn('button "Filter Level"');
 	await app.click("Filter River");
 	// One river, written in two ways.
 	expect(await values()).toBe("+Alder 3; +Brook 1; +Mill, upper 0");

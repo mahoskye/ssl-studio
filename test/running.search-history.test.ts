@@ -32,7 +32,7 @@ test("of three saved versions the first is compared and restored, and undo bring
 	await app.click("Restore this snapshot");
 	await app.sees("Snapshot restored into the editor. Save to keep it; undo to go back.");
 	await app.seesNo("The second", ".monaco-editor");
-	expect(await app.keyboard()).toBe("the code editor");
+	await app.keyboardOn("the code editor");
 	expect(app.disk("src/Rivers/Levels.ssl")).toBe(saved[3]!);
 	await app.keys("mod+z");
 	await app.sees(/9 \| \/\* The third;\n +10 \| \/\* Not saved;/);

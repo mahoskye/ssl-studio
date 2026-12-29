@@ -174,7 +174,7 @@ test("the last commit takes what is staged and other words, and is undone with i
 	const first = app.git("rev-parse", "HEAD~1");
 	await app.command("Git: Amend Last Commit");
 	await app.sees("Changing the last commit: WL-7 Mroe");
-	expect(await app.keyboard()).toBe('textbox "Commit message"');
+	await app.keyboardOn('textbox "Commit message"');
 	// "Mroe" is put right, and the paragraph under it stays.
 	await app.toStart();
 	await app.keys("end", "backspace", "backspace", "backspace");
@@ -220,7 +220,7 @@ test("a file is let go of only after the question, with what was typed and not w
 	await app.lists(ALL);
 	await onRow(app, "Changes", "Depths.ssl", "Discard the changes to Depths.ssl");
 	await app.sees("The file goes back to what git has of it, and the unsaved changes in the editor go with them.");
-	expect(await app.keyboard()).toBe('button "Cancel"');
+	await app.keyboardOn('button "Cancel"');
 	await app.keys("escape");
 	await app.lists(ALL);
 	await app.sees("/* Typed;", "main");
@@ -235,7 +235,7 @@ test("a file is let go of only after the question, with what was typed and not w
 		await app.hover("Changes");
 		await app.click("Discard All Changes…");
 		await app.sees("Discard unstaged changes? This will restore 2 modified files (each text file is kept in local history first). 1 untracked file is skipped");
-		expect(await app.keyboard()).toBe('button "Cancel"');
+		await app.keyboardOn('button "Cancel"');
 	};
 	await discardAll();
 	await app.keys("escape");
