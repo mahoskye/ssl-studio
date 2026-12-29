@@ -954,6 +954,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			wasOpenRoots.set(fileKey(realOrResolved(r)), rEntry);
 		}
 	};
+	const wasOpen = (root: unknown) =>
+		typeof root === "string" && root ? (wasOpenRoots.get(root) ?? wasOpenRoots.get(fileKey(root)) ?? wasOpenRoots.get(fileKey(realOrResolved(root)))) : undefined;
 	/**
 	 * What keeping unsaved text last failed with; null while it works. While it fails, the window is not let go
 	 * over a view that does not answer, and the person is told once for a cause, not at every key.
@@ -2352,9 +2354,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const allowed =
 				root === IN_SETTINGS
 					? { primary: dirs.config, roots: [dirs.config] }
-					: typeof root === "string" && root
-						? (wasOpenRoots.get(root) ?? wasOpenRoots.get(fileKey(root)) ?? wasOpenRoots.get(fileKey(realOrResolved(root))))
-						: undefined;
+					: wasOpen(root);
 			if (!allowed?.roots.length) {
 				throw new Error(`unsaved text is kept only for a folder that was opened here: ${String(root)}`);
 			}
@@ -2479,6 +2479,15 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				}
 			}
 			return out;
+		},
+		tabsKeep: async (key, tabs) => {
+			if (!wasOpen(key)) throw new Error(`tabs are kept only for a workspace that was opened here: ${String(key)}`);
+			if (typeof tabs !== "string") throw new Error("the tabs to be kept are not text");
+			await kept.keepTabs(key, tabs);
+		},
+		tabsKept: async (key) => {
+			if (!wasOpen(key)) throw new Error(`tabs are kept only for a workspace that was opened here: ${String(key)}`);
+			return kept.tabs(key);
 		},
 		docs: async (options) => {
 			const ws = need();

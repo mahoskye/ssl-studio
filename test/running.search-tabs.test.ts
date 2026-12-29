@@ -1,6 +1,8 @@
 // The everyday task `close` (docs/qa/README.md) and what goes with it, in the running app: tabs, split editors, Open
 // Editors, and closing with text that is not saved.
 import { expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { DOUBLE, inApp, RIGHT, type RunningApp } from "./runningApp";
 
 /** The tabs of each group, in order: "one.ssl | two.ssl (selected)". What is said of a tab beside its name stays. */
@@ -124,4 +126,75 @@ test("the app comes back as it was closed: both groups with their tabs, the pinn
 	await app.keys("mod+s");
 	await app.saved("../stations/Rain.ssl", "/* Rain;\r\n/* Snow;\r\n/* Wind; and frost;");
 	await shows(app, before.replaceAll(", unsaved changes", ""));
+}));
+
+test("after a crash the tabs are those of the moment before it, and the unsaved text is in them", inApp({
+	files: { "one.ssl": "/* one;\n", "two.ssl": "/* two;\n", "three.ssl": "/* three;\n" },
+}, async (app) => {
+	/** Whether the app has written these words down among its own files: what it is still to write a crash may take. */
+	const kept = (name: RegExp, words: string) => app.until(`the app has kept ${words}`, () => {
+		const own = join(app.base, "home");
+		return readdirSync(own, { recursive: true, encoding: "utf8" }).some((path) => name.test(basename(path)) && readFileSync(join(own, path), "utf8").includes(words));
+	});
+	for (const name of ["one.ssl", "two.ssl"]) await app.open(name);
+	await app.sees("1 | /* two;");
+	await app.type("/* Rain;");
+	await app.click(await app.in(TABS, "one.ssl"), RIGHT);
+	await app.click("Pin");
+	await kept(/^f-.*\.json$/, "/* Rain;");
+	await app.click(await app.in(TABS, "two.ssl"));
+	await app.keys("mod+\\");
+	await app.open("three.ssl");
+	const before = "one.ssl, pinned, two.ssl, unsaved changes (selected) | two.ssl, unsaved changes, three.ssl (selected)";
+	await shows(app, before);
+	await kept(/^tabs\.json$/, "three.ssl");
+	await app.killed();
+	await shows(app, before);
+	await app.sees("1 | /* Rain;/* two;");
+	expect(app.disk("two.ssl")).toBe("/* two;\n");
+	// Of one that was closed nothing is left.
+	await app.keys("mod+w");
+	await shows(app, "one.ssl, pinned, two.ssl, unsaved changes (selected) | two.ssl, unsaved changes (selected)");
+	await app.killed();
+	await shows(app, "one.ssl, pinned, two.ssl, unsaved changes (selected) | two.ssl, unsaved changes (selected)");
+}));
+
+test("a file that is unsaved in two tabs of the browser is said to be, in both, and what one gives up the other still has after a crash", inApp({
+	files: { "one.ssl": "/* one;\n", "two.ssl": "/* two;\n" },
+}, async (app) => {
+	const kept = (words: string) => app.until(`the app has kept ${words}`, () => {
+		const own = join(app.base, "home");
+		return readdirSync(own, { recursive: true, encoding: "utf8" }).some((path) => /^f-.*\.json$/.test(basename(path)) && readFileSync(join(own, path), "utf8").includes(words));
+	});
+	const SAID = "one.ssl has unsaved text in two tabs of the browser.";
+	await app.open("two.ssl");
+	await app.open("one.ssl");
+	await app.sees("1 | /* one;");
+	await app.type("/* Rain;");
+	await kept("/* Rain;");
+	await app.copied(async () => {
+		await app.sees("1 | /* Rain;/* one;");
+		// What is unsaved in one alone is nobody else's matter.
+		await app.open("two.ssl");
+		await app.sees("1 | /* two;");
+		await app.type("/* Wind;");
+		await kept("/* Wind;");
+		await app.seesNo("in two tabs of the browser");
+		await app.open("one.ssl");
+		await app.sees("1 | /* Rain;/* one;");
+		await app.type("/* Snow;");
+		await app.sees(SAID);
+		await app.keys("mod+w");
+		await app.click("Discard changes");
+		await shows(app, "two.ssl, unsaved changes (selected)");
+		await app.keys("mod+s");
+		await app.saved("two.ssl", "/* Wind;/* two;\n");
+	});
+	await app.sees(SAID);
+	await app.sees("1 | /* Rain;/* one;");
+	await app.killed();
+	await shows(app, "two.ssl (selected), one.ssl, unsaved changes");
+	await app.open("one.ssl");
+	await app.sees("/* Rain;");
+	expect(app.disk("one.ssl")).toBe("/* one;\n");
 }));

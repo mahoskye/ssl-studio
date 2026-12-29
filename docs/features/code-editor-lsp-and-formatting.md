@@ -215,6 +215,8 @@ Append-only log of changes from the initial design.
 | `2026-12-28` | Paths in a peek | From the disk's root | A file has its path in the project, its folder in front when several are open (`REQ-04`). |
 | `2026-12-28` | Two saves in a row | Typing between gone | A file saved again while it is read for a change is read once more (`REQ-21`). |
 | `2026-12-28` | Two quick starts | Server read nothing | An `initialized` that comes before the server has answered is not sent on (`CTR-04`). |
+| `2026-12-29` | Tabs after a crash | Of minutes before | The app keeps them with the unsaved text, as they change (`REQ-20`, ADR 0132). |
+| `2026-12-29` | Two browser tabs | Last typed wins | It is said in both, and what one gives up the other keeps (`REQ-20`, ADR 0132). |
 
 ---
 

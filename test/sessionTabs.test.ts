@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { packTabs, tabsKey, unpackTabs } from "../src/view/editor/sessionTabs";
+import { packTabs, unpackTabs } from "../src/view/editor/sessionTabs";
 
 test("the tabs of a folder come back as they were left", () => {
 	const groups = [
@@ -13,7 +13,6 @@ test("the tabs of a folder come back as they were left", () => {
 		],
 		activeGroup: 1,
 	});
-	expect(tabsKey("/w")).toBe("tabs:/w");
 });
 
 test("what storage holds is read with suspicion", () => {

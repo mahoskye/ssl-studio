@@ -461,9 +461,6 @@ export class RunningApp {
 				writeFileSync(join(root, path), text);
 			}
 		};
-		const heard: Heard = (method, params) => {
-			if (method === "Runtime.exceptionThrown") app.throws(params.exceptionDetails ?? {});
-		};
 		try {
 			mkdirSync(folder, { recursive: true });
 			if (setUp.from) cpSync(join(ROOT, setUp.from), folder, { recursive: true });
@@ -479,7 +476,7 @@ export class RunningApp {
 			}
 			await setUp.before?.(folder, (...args) => app.git(...args));
 			const chromium = (app.chromium = Chromium.now());
-			[app.browser] = await Promise.all([chromium.then((it) => it.open(setUp.size ?? { width: 1440, height: 900 }, join(base, "downloads"), app.mac, heard)), app.serve()]);
+			await Promise.all([app.window(), app.serve()]);
 			await (await chromium).empty(app.url, app.browser);
 			await app.drawn();
 			await app.browser.evaluate("navigator.clipboard.writeText('')");
@@ -488,6 +485,14 @@ export class RunningApp {
 			throw why;
 		}
 		return app;
+	}
+
+	/** A new window of the browser, for the app to be shown in. */
+	private async window() {
+		const chromium = await this.chromium!;
+		this.browser = await chromium.open(this.setUp.size ?? { width: 1440, height: 900 }, join(this.base, "downloads"), this.mac, (method, params) => {
+			if (method === "Runtime.exceptionThrown") this.throws(params.exceptionDetails ?? {});
+		});
 	}
 
 	/** An error says itself what it is. Of an event the browser says that it is one, and no more: it is asked what happened, and to what. */
@@ -776,6 +781,33 @@ export class RunningApp {
 		await left;
 		await this.serve();
 		await this.drawn();
+	}
+	/**
+	 * The app ends as in a crash, with nobody told, and is opened again. Its window's own storage is gone: a browser
+	 * writes that to the disk when it sees fit, and what it had not written yet is what a crash takes. The app's own files stay.
+	 */
+	async killed() {
+		const host = this.host!;
+		this.host = undefined;
+		host.kill("SIGKILL");
+		await host.exited;
+		// The page finds that nobody is there any more, and is gone before it can tell anybody.
+		await this.browser.close();
+		await Promise.all([this.window(), this.serve()]);
+		await (await this.chromium!).empty(this.url, this.browser);
+		await this.drawn();
+	}
+	/** A second tab of the browser with the same project, as one that was copied by hand. The hand is in it for the work, and it is closed then. */
+	async copied(work: () => Promise<void>) {
+		const first = this.browser;
+		await this.window();
+		try {
+			await this.drawn();
+			await work();
+		} finally {
+			await this.browser.close();
+			this.browser = first;
+		}
 	}
 	/** A command by its words in the palette. */
 	async command(words: string) {
