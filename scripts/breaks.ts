@@ -136,7 +136,10 @@ async function tryOut(each: Break, copy: string) {
 		const whole = readFileSync(path, "utf8");
 		writeFileSync(path, broken(whole, each));
 		// Most of these wait in vain for what they look at, and to their end. Unbroken a test waits as long as in any other run.
-		const after = await run(copy, each, [pagesOf(copy), pages].join(delimiter), { SSL_STUDIO_PATIENCE: "10000" });
+		const tried = () => run(copy, each, [pagesOf(copy), pages].join(delimiter), { SSL_STUDIO_PATIENCE: "10000" });
+		let after = await tried();
+		// On a busy machine a fault of the order in which things come can stay out for once. Missed is what is missed twice (ADR 0128).
+		if (after.ended && !after.failed && after.passed) after = await tried();
 		writeFileSync(path, whole);
 		if (!after.ended) why = "the test never ended";
 		else if (after.memory > LARGEST) why = `the test took ${(after.memory / 1024 ** 3).toFixed(1)} GB to say it: let it compare words and numbers, not elements of the page`;

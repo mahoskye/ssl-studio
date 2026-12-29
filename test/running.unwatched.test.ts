@@ -58,7 +58,7 @@ const replaced = (put: Record<string, string>) => inApp({ files: { "src/Lake.ssl
 	await search("LakeLevel");
 	await app.sees(/LakeLevel.*Lake\.ssl/s, "[role=dialog]");
 	await app.keys("escape");
-	renameSync(app.folder, `${app.folder}-away`);
+	await moved(app.folder, `${app.folder}-away`);
 	mkdirSync(app.folder);
 	for (const [path, text] of Object.entries(put)) {
 		mkdirSync(dirname(app.path(path)), { recursive: true });
@@ -90,13 +90,13 @@ const SOURCE = ":PROCEDURE DepthOf;\n:PARAMETERS sWell;\n\n\t:RETURN 12;\n:ENDPR
 const BEFORE = { "src/Wells/Depths.ssl": SOURCE, "src/Reports/Weekly.ssl": CALLS("Weekly"), "src/Reports/Dry.ssl": CALLS("Dry"), "src/Reports/Old.ssl": CALLS("Old") };
 const AFTER = { "src/Wells/Depths.ssl": SOURCE, "src/Reports/Weekly.ssl": CALLS("Weekly"), "src/Reports/Dry.ssl": CALLS("Dry", MORE), "src/Reports/Rain.ssl": CALLS("Rain") };
 /** The folder goes, and another one with these files stands in its place at once. */
-const putInPlace = (folder: string, files: Record<string, string>) => {
+const putInPlace = async (folder: string, files: Record<string, string>) => {
 	for (const [path, text] of Object.entries(files)) {
 		mkdirSync(dirname(join(`${folder}-new`, path)), { recursive: true });
 		writeFileSync(join(`${folder}-new`, path), text);
 	}
-	renameSync(folder, `${folder}-away`);
-	renameSync(`${folder}-new`, folder);
+	await moved(folder, `${folder}-away`);
+	await moved(`${folder}-new`, folder);
 	rmSync(`${folder}-away`, { recursive: true, force: true });
 };
 /** What the language server knows of the depths: every call in the graph, where a call leads, and who calls. */
@@ -145,7 +145,7 @@ const knownAfter = (nested: boolean) => inApp(nested ? { files: { "Readme.md": "
 	await app.sees('tab "Weekly.ssl, unsaved changes"');
 	await known(app, ["DepthOf", "Dry", "Old", "Weekly"]);
 
-	putInPlace(folder, AFTER);
+	await putInPlace(folder, AFTER);
 	await comesBack(app);
 	const now = await known(app, ["DepthOf", "Dry", "Rain", "Weekly"]);
 	expect(now).toEqual({ calls: "4 procedures, 3 calls", callers: ["1 symbol in Depths.ssl", "1 symbol in Rain.ssl", "2 symbols in Dry.ssl", "2 symbols in Weekly.ssl"] });
@@ -153,7 +153,7 @@ const knownAfter = (nested: boolean) => inApp(nested ? { files: { "Readme.md": "
 	expect(await known(app, ["DepthOf", "Dry", "Rain", "Weekly"])).toEqual(now);
 
 	// By a copy of itself: nothing in it is new, and it is another folder all the same.
-	putInPlace(folder, AFTER);
+	await putInPlace(folder, AFTER);
 	await comesBack(app);
 	expect(await known(app, ["DepthOf", "Dry", "Rain", "Weekly"])).toEqual(now);
 	await named(app);
@@ -173,7 +173,7 @@ const FILL = Object.fromEntries(Array.from({ length: 150 }, (_, n) => [`src/Aqui
 
 test("a rename that is asked for while a folder that was replaced is read again is made in every script or in none, and it is said which", inApp({ files: { ...AFTER, ...FILL } }, async (app) => {
 	await named(app);
-	putInPlace(app.folder, { ...AFTER, ...FILL });
+	await putInPlace(app.folder, { ...AFTER, ...FILL });
 	await comesBack(app);
 	await app.keys("enter");
 	const said = async () => (await app.front()).notices.map((each) => each.replace(/^ERROR /, "")).find((each) => /^(Renamed|Nothing was renamed|Cannot rename|Rename cancelled)/.test(each));

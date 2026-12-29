@@ -71,7 +71,8 @@ test("the words over a conflict that another program has settled meanwhile take 
 	await app.keys("escape");
 	expect(await text()).toBe(SNOW_SETTLED.trim());
 	await app.click((await words("Accept incoming")).at(-1)!);
-	expect(await text()).toBe(SNOW_SETTLED.replace(/<<<<<<<[^]*/, "/* There;"));
+	const settled = SNOW_SETTLED.replace(/<<<<<<<[^]*/, "/* There;");
+	await app.until("the last one is settled as it came in", async () => (await text()) === settled);
 }));
 
 /** The files that Source control lists, part after part, each with its folder and its letter. */
