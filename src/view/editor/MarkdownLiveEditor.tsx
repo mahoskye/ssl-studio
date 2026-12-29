@@ -1780,13 +1780,11 @@ export function MarkdownLiveEditor(props: { path: string; group: number; mode?: 
 					},
 					onCopyCodeForDesigner: async (code) => {
 						const { session } = await import("../lsp/session");
-						let out = code;
-						if (snapshot(state).lsp.state === "running") {
-							const folderRoot = folderForPath(props.path, snapshot(state).workspace)?.path;
-							out = await session.formatText(code, { tabSize: 4, insertSpaces: true }, "text.ssl", folderRoot).catch(() => code);
-						}
-						const { copyText } = await import("../commands");
-						await copyText(out, "Copied SSL code block, formatted, for Designer.");
+						const asked = snapshot(state).lsp.state === "running";
+						const folderRoot = folderForPath(props.path, snapshot(state).workspace)?.path;
+						const out = asked ? await session.formatText(code, { tabSize: 4, insertSpaces: true }, "text.ssl", folderRoot).catch(() => null) : null;
+						const { copiedForDesigner, copyText } = await import("../commands");
+						await copyText(out ?? code, copiedForDesigner("SSL code block", out !== null, asked));
 					},
 					onOpenCodeScratch: async (code, lang) => {
 						const { newUntitled } = await import("../state");
