@@ -60,7 +60,8 @@ async function run(name: string, more: Record<string, string> = {}): Promise<boo
  * the tests in it end when this process does, whatever stopped it: they see that nobody holds their input any more.
  */
 async function browser() {
-	const helper = Bun.spawn([process.execPath, join(root, "test", "runningHost.ts"), "browser"], { cwd: root, env, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+	// Detached on Windows, which would end it together with this process, before it has cleared up (test/runningApp.ts).
+	const helper = Bun.spawn([process.execPath, join(root, "test", "runningHost.ts"), "browser"], { cwd: root, env, stdin: "pipe", stdout: "pipe", stderr: "ignore", detached: process.platform === "win32" });
 	const { value } = await helper.stdout.getReader().read();
 	// Their apps are at one address, for which the browser reads the app's code once.
 	const free = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });

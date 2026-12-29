@@ -26438,6 +26438,17 @@ export const breaks: readonly Break[] = [
 		test: "test/planningModeViewAssurance.test.ts",
 		name: "[REQ-07] arrow keys that are pressed before the chart is laid out go to the same step as after that",
 	},
+	{
+		task: "save",
+		what: "A file that is saved twice in a row goes back to the first save where the look at the disk is slow: what was typed between is gone from the editor",
+		spec: "code-editor-lsp-and-formatting",
+		id: "REQ-21",
+		file: "src/view/state.ts",
+		find: "if (doc && docs.get(path) === doc && doc.savedVersion !== before) return fileChangedOnDisk(path, { treeAfter: true });",
+		replace: "",
+		test: "test/pass4LowsViewCore.test.ts",
+		name: "what was read of a file before it was saved once more does not come back into it",
+	},
 ];
 
 /** A file's text with the break in it. */

@@ -4671,6 +4671,7 @@ export async function fileChangedOnDisk(changed: string, options?: { deferTree?:
 		scriptsChanged.fire(path, startEpoch);
 		recheckPlans();
 	};
+	const before = doc?.savedVersion;
 	let file;
 	try {
 		file = await backend.read(path);
@@ -4703,6 +4704,8 @@ export async function fileChangedOnDisk(changed: string, options?: { deferTree?:
 	) {
 		return;
 	}
+	// It was saved here while it was read: this can be the text from before that, and it is read again.
+	if (doc && docs.get(path) === doc && doc.savedVersion !== before) return fileChangedOnDisk(path, { treeAfter: true });
 	told(true);
 	// It may have been let go, or moved away, while the file was read.
 	if (!doc || docs.get(path) !== doc || doc.model.isDisposed()) return;

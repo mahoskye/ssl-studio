@@ -19,22 +19,16 @@ const browserOf = (folder: string) => {
 	return { http: `http://127.0.0.1:${port}/json/version`, socket: `ws://127.0.0.1:${port}${path!.trim()}` };
 };
 
-/**
- * Until nothing is left of a run that was killed. Elsewhere its helpers live on for that moment and clear up (test/runningHost.ts).
- * Windows ends them with it, so nothing goes on running there either, and what was written goes when the next run starts.
- */
-const cleared = async ({ folder, made, next }: { folder: string; made: () => string[]; next: () => Promise<void> }) => {
-	if (process.platform === "win32") await next();
-	// Windows holds the folder of a process that is still there, and so tells of the language server too.
-	await until(() => `the folders of the run are gone. There are:\n${leftIn(folder)}`, () => !made().length, AS_LONG_AS_IT_TAKES);
-};
+/** Until nothing is left of a run that is over. Windows holds the folder of a process that is still there, and so tells of the language server too. */
+const cleared = ({ folder, made }: { folder: string; made: () => string[] }) =>
+	until(() => `the folders of the run are gone. There are:\n${leftIn(folder)}`, () => !made().length, AS_LONG_AS_IT_TAKES);
 
 test("a run that is killed takes its app, the language server and its browser along, and what they wrote", async () => {
 	await aRun(`test("waits", inApp({ files: { "Depths.ssl": "/* Depths;\\n" } }, async (app) => {
 		await app.open("Depths.ssl");
 		says(await app.measure("location.href"));
 		await app.sees("what never comes");
-	}));`, async ({ folder, made, kill, ended, next }) => {
+	}));`, async ({ folder, made, kill, ended }) => {
 		await until("the app is there", () => existsSync(join(folder, "says.txt")), 60_000);
 		const app = readFileSync(join(folder, "says.txt"), "utf8");
 		const browser = browserOf(folder).http;
@@ -42,14 +36,15 @@ test("a run that is killed takes its app, the language server and its browser al
 		kill();
 		await ended;
 		await until("the app and the browser are gone", async () => !(await answers(app)) && !(await answers(browser)), AS_LONG_AS_IT_TAKES);
-		await cleared({ folder, made, next });
+		await cleared({ folder, made });
 	});
 });
 
 test("scripts/test.ts that is killed takes the tests along that it runs, and the browser that it keeps for them", async () => {
 	// A file of several tests: without a word of it they would go on to the last, each in a browser of their own.
-	await aRun({ file: "running.git.test" }, async ({ folder, made, kill, ended, next }) => {
-		await until("an app and a browser are there", () => made().length === 2 && existsSync(join(folder, made().find((name) => name.includes("browser"))!, "DevToolsActivePort")), 60_000);
+	await aRun({ file: "running.git.test" }, async ({ folder, made, kill, ended }) => {
+		// With the app's host, which clears its folder. One that is only being filled goes when the next run starts.
+		await until("an app and a browser are there", () => made().length === 2 && ["DevToolsActivePort", "host.err"].every((file) => made().some((name) => existsSync(join(folder, name, file)))), 60_000);
 		const [those, browser] = [made(), browserOf(folder).http];
 		kill();
 		await ended;
@@ -60,7 +55,7 @@ test("scripts/test.ts that is killed takes the tests along that it runs, and the
 		await Bun.sleep(1500);
 		clearInterval(watch);
 		expect(others).toEqual([]);
-		await cleared({ folder, made, next });
+		await cleared({ folder, made });
 	});
 });
 

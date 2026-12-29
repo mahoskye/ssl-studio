@@ -77,8 +77,8 @@ function ended(pid: number): boolean {
 /** Whether the process that wrote its number there has ended. */
 const gone = (file: string) => existsSync(file) && ended(Number(readFileSync(file, "utf8")));
 /**
- * Clears away the folders of runs that were killed: each has the number of the process that made it in its name. Elsewhere such a
- * run clears up after itself (runningHost.ts). Windows ends what a killed program has started together with it, and nobody is left.
+ * Clears away the folders of runs that were killed: each has the number of the process that made it in its name. Its helpers
+ * clear up after it (runningHost.ts), unless they were killed as well.
  */
 const swept = () => {
 	for (const name of readdirSync(tmpdir())) {
@@ -171,6 +171,8 @@ async function build(): Promise<string> {
 }
 
 const HELPER = join(ROOT, "test", "runningHost.ts");
+/** Windows ends what a program has started together with it, but for what is detached: a helper has to clear up after the run that is over. */
+const detached = process.platform === "win32";
 
 /** The first line that a helper says: its address. What it says after that is let go. */
 async function address(helper: Bun.Subprocess<"pipe", "pipe", any>): Promise<string | undefined> {
@@ -246,7 +248,7 @@ class Chromium {
 		lent = "";
 		if (theirs) return new Chromium(theirs);
 		// None was lent, or it has ended since the file before this one.
-		const helper = Bun.spawn([process.execPath, HELPER, "browser"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+		const helper = Bun.spawn([process.execPath, HELPER, "browser"], { detached, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 		const at = await address(helper);
 		const own = at && (await this.reach(at));
 		if (own) return new Chromium(own, helper);
@@ -501,6 +503,7 @@ export class RunningApp {
 		for (const from = Date.now(); ; await sleep(100)) {
 			// The host serves `dist` beside its own source.
 			this.host = Bun.spawn([process.execPath, HELPER, "host", port, this.page, ...this.folders], {
+				detached,
 				cwd: this.base,
 				env: { ...this.surroundings, SSL_STUDIO_RUNNING: this.base },
 				stdin: "pipe",

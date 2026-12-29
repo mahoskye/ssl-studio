@@ -6,8 +6,8 @@
 // Each says its address in one line. Both are there for one process of tests, which holds the other end of their input:
 // that end closes when the process is gone, by whatever it was stopped, and then they end and clear away what they made.
 // Where these two are killed as well, nobody is left to do that, and the next run clears their folders away (test/runningApp.ts).
-// Windows does so with everything that a killed program has started, Chrome too. Elsewhere it takes a `killall -9 bun`, and
-// then Chrome goes on running and is to be ended by hand.
+// It takes a `killall -9 bun`, or its like on Windows, and Chrome goes on running then and is to be ended by hand. On Windows
+// they are started detached, or the system would end them with every run.
 import { existsSync, mkdtempSync, readFileSync, readlinkSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -90,6 +90,9 @@ async function browser() {
 	const chrome = installed();
 	const profile = mkdtempSync(join(tmpdir(), `ssl-studio-browser-${process.pid}-`));
 	const said = join(profile, "said.txt");
+	const { platform } = process;
+	// On Windows it begins a file there for some that it writes, and one stays when it is ended meanwhile. Elsewhere the path of its lock would be too long.
+	const temporary = platform === "win32" ? { TEMP: profile, TMP: profile } : {};
 	const program = Bun.spawn(
 		[
 			chrome, "--headless", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars=false", WITH_A_MOUSE,
@@ -98,7 +101,7 @@ async function browser() {
 			"about:blank",
 		],
 		// A group of its own, by which all that it starts can be ended. Windows would let a detached one outlive a run that is killed.
-		{ stdin: "ignore", stdout: "ignore", stderr: Bun.file(said), detached: process.platform !== "win32" },
+		{ stdin: "ignore", stdout: "ignore", stderr: Bun.file(said), detached: platform !== "win32", env: { ...process.env, ...temporary } },
 	);
 	/**
 	 * Clears away what it wrote, once it has ended. The programs that it started can go on for a moment, and one of them writes what
@@ -113,7 +116,7 @@ async function browser() {
 			}
 		};
 		// Windows clears no folder away that a program still has open.
-		if (process.platform !== "win32") for (const from = Date.now(); goOn() && Date.now() - from < 10_000; ) await Bun.sleep(5);
+		if (platform !== "win32") for (const from = Date.now(); goOn() && Date.now() - from < 10_000; ) await Bun.sleep(5);
 		try {
 			await clear(dirname(readlinkSync(join(profile, "SingletonSocket"))));
 		} catch {
