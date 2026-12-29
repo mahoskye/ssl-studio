@@ -43,15 +43,6 @@ export function matchFenceOpen(line: string): FenceOpener | null {
 	};
 }
 
-/**
- * The fence that a line opens for an export, and the language it names, without what else is written right behind that:
- * `js{1,3}` is `js`. An export goes line by line and knows no lists, so a fence that a tab sets in is one here.
- */
-export function exportedFence(line: string): { delim: FenceChar; len: number; lang: string } | null {
-	const open = matchFenceOpen(line.replace(/^[ \t]{0,3}/, ""));
-	return open && { delim: open.ch, len: open.len, lang: /^[\w+#.-]*/.exec(open.lang)![0] };
-}
-
 /** True when `line` closes `open` (same fence char, at least as long, only optional trailing whitespace). */
 export function isFenceClose(line: string, open: Pick<FenceOpener, "ch" | "len">): boolean {
 	const m = FENCE_CLOSE_RE.exec(line);
