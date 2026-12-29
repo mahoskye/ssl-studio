@@ -1286,12 +1286,12 @@ describe("the History panel's rows", () => {
 			await open(wells);
 			// Rows in the middle of the list: neither the newest nor the oldest is meant.
 			const [[, version, oldest], [, commit]] = [panel.snapshots(), panel.gitCommits()];
-			const [then, atCommit] = [["snapshot", wells, "2000-0"], ["gitShow", wells, sha(2)]];
+			const [then, atCommit] = [["snapshot", wells, "2000-0"], ["gitShow", wells, sha(2), "/ws"]];
 			/** All that is done with a row, and all that it asks the backend. */
 			const acts: [name: string, act: () => Promise<void>, asks: unknown[][]][] = [
 				["compare a version", () => panel.showSnapshot(version!), [then]],
 				["compare a commit", () => panel.showCommitVsCurrent(commit!), [atCommit]],
-				["what a commit changed", () => panel.showCommitDiff(commit!), [["gitCommitFile", wells, sha(2)]]],
+				["what a commit changed", () => panel.showCommitDiff(commit!), [["gitCommitFile", wells, sha(2), null, "/ws"]]],
 				["two versions", () => panel.compareTwoRevs(panel.snapToRev(version!), panel.commitToRev(commit!)), [atCommit, then]],
 				["name a version", () => panel.editSnapshotLabel(version!), [["historyLabel", wells, "2000-0", "Before the rain", true]]],
 				["pin a version", () => panel.togglePinSnapshot(version!), [["historyLabel", wells, "2000-0", null, true]]],

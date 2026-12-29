@@ -318,6 +318,10 @@ Append-only log of changes from the initial design.
 | `2026-12-28` | Folder while pulling | Pulling, for ever | The step ends with what git said when a folder comes to the project meanwhile (`REQ-21`). |
 | `2026-12-28` | Folder while at work | Git's answer lost | A commit, stash or tag is told of when a folder comes to the project meanwhile (`REQ-21`). |
 | `2026-12-28` | Formula, compared | Marks inside, pieces | A formula is drawn whole and marked whole, also in a list or a callout (`REQ-15`). |
+| `2026-12-28` | File in two lists | Step in the inner | A step is done in the repository whose list the row stands in, or it is refused (`REQ-21`). |
+| `2026-12-28` | Commit of all | Failed over one gone | What was asked about and is still changed is staged; what came since stays out (`REQ-05`). |
+| `2026-12-28` | Nothing left | Git's own refusal | With nothing left at the answer there is no commit, and that is said (`REQ-05`). |
+| `2026-12-28` | Removal in a folder | Unstage refused | What the last commit has of a folder with its own repository can be unstaged (`REQ-21`). |
 
 ## 6. Verification & Traceability
 

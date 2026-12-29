@@ -423,6 +423,21 @@ setTimeout(() => process.exit(0), 20000);
 		expect(JSON.parse(afterReset!).method).toBe("initialize");
 	});
 
+	test("[CTR-04] a language server that starts right after another one is told that the page is ready, or it reads no file of the project: a late word for the one before it does not count", () => {
+		const routes = createLspRoutes<string>();
+		const [begin, ready] = [{ id: 1, method: "initialize", params: {} }, { method: "initialized", params: {} }].map((message) => JSON.stringify({ jsonrpc: "2.0", ...message })) as [string, string];
+		const answered = (sent: string | null) => routes.fromServer(JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(sent!).id, result: { capabilities: {} } }));
+		answered(routes.fromTab("A", begin));
+		// The next one starts before the page, busy with something else, has said that it is ready for the first.
+		routes.reset();
+		const late = routes.fromTab("A", ready);
+		const next = routes.fromTab("A", begin);
+		// Nor does it count while the next one has not answered yet.
+		const early = routes.fromTab("B", ready);
+		answered(next);
+		expect([late, early, routes.fromTab("A", ready), routes.fromTab("A", ready)]).toEqual([null, null, ready, null]);
+	});
+
 	test("[REQ-21] Q3a: defaultExtensionForLanguage maps Language Mode IDs to natural extensions and defaults ssl/plaintext to .ssl", () => {
 		expect(defaultExtensionForLanguage("ssl")).toBe(".ssl");
 		expect(defaultExtensionForLanguage("plaintext")).toBe(".ssl");
@@ -839,7 +854,8 @@ describe("Seeded State-Machine Assurance (Backend: createLspRoutes & Unsaved)", 
 					// Tab sends initialized notification.
 					activeTabs.add(tab);
 					const out = routes.fromTab(tab, JSON.stringify({ jsonrpc: "2.0", method: "initialized", params: {} }));
-					if (forwardedInitializedCount === 0) {
+					// Before the server has answered, it is a word for the one before it.
+					if (initDone && forwardedInitializedCount === 0) {
 						expect(out).not.toBeNull();
 						forwardedInitializedCount++;
 					} else {

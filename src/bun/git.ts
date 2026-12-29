@@ -798,9 +798,10 @@ export class Git {
 	/**
 	 * A folder below the workspace's that is a repository of its own and has one of these files; null where they are all of
 	 * this one. git is no help there: it says that it has staged a file in such a folder, and stages nothing. A folder whose
-	 * files are followed here all the same (it was made a repository later) is this repository's too.
+	 * files are followed here all the same (it was made a repository later) is this repository's too. So it is to `unstage`
+	 * where only the last commit has files of it: that they are left out is what is staged, and it can be taken back.
 	 */
-	async repositoryWith(paths: readonly string[]): Promise<{ folder: string; path: string } | null> {
+	async repositoryWith(paths: readonly string[], unstage = false): Promise<{ folder: string; path: string } | null> {
 		const looked = new Set<string>();
 		for (const path of paths) {
 			const names = relative(this.root, dirname(resolve(path))).split(sep);
@@ -810,9 +811,10 @@ export class Git {
 				if (folder === this.root || looked.has(folder)) break;
 				looked.add(folder);
 				if (!existsSync(join(folder, ".git"))) continue;
-				// <mode> <id> <stage> TAB <path>: 160000 is a repository that is listed here as one entry.
-				const held = (await this.done(["ls-files", "-s", "-z", "--", await this.here(folder)])).split("\0").filter(Boolean);
-				if (held.some((entry) => !entry.startsWith("160000 "))) continue;
+				// Each entry begins with its mode, and 160000 is that of a repository that is listed here as one entry.
+				const files = (list: string) => list.split("\0").some((entry) => entry && !entry.startsWith("160000 "));
+				if (files(await this.done(["ls-files", "-s", "-z", "--", await this.here(folder)]))) continue;
+				if (unstage && (await this.hasCommit()) && files(await this.done(["ls-tree", "-r", "-z", "HEAD", "--", await this.here(folder)]))) continue;
 				// git passes over a `.git` that is none, and so do we.
 				const top = await this.run(["rev-parse", "--show-toplevel"], { cwd: folder });
 				if (top.code !== 0 || resolveRealPath(resolve(text(top.out).replace(/\r?\n$/, "")), folder) !== this.realTop) return { folder, path };

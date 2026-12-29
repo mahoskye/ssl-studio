@@ -348,7 +348,7 @@ describe("Round 6B frontend repair regression guards", () => {
 	test("Git.tsx handles subdirectory commits (inWorkspace === false), and workspace message reset", () => {
 		const src = readSrc("../src/view/panels/Git.tsx");
 		expect(src).toContain("f.inWorkspace === false");
-		expect(src).toContain("backend.gitCommitFile(targetPath, commitItem.since?.tip ?? commitItem.sha, repoPath, commitItem.since?.sha)");
+		expect(src).toContain("backend.gitCommitFile(targetPath, commitItem.since?.tip ?? commitItem.sha, repoPath, commitItem.since?.sha, root)");
 		expect(src).toContain("const req = ++commitDiffReq");
 		expect(src).toContain("if (root !== messageRoot)");
 	});
@@ -404,6 +404,6 @@ describe("Round 6B frontend repair regression guards", () => {
 		expect(tabStripSrc).toContain("tryCloseTab(path, state.activeGroup)");
 
 		const cmdSrc = readSrc("../src/view/commands.ts");
-		expect(cmdSrc).toContain("backend.gitCommitFile(p, blame.sha, blame.filename)");
+		expect(cmdSrc).toContain("backend.gitCommitFile(p, blame.sha, blame.filename, undefined, from)");
 	});
 });

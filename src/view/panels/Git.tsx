@@ -21,7 +21,7 @@ import { docAuditData } from "../docAudit";
 import { languageFor } from "../editor/languages";
 import { openComparison } from "../editor/Review";
 import { FileMark } from "../FileMark";
-import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, isOwnRepository, openConflict, projectLeft, refreshGit, remoteStepOf, repoAt, repoForPath, repoStatusFor, savedForCommit, showChange, showSide, stage, takeEverywhere, takeSide, tellGit, unstage, workIn, workOn } from "../git";
+import { branchText, canTrashInHost, commit, discard, discardMany, gitFailure, gitRepos, gitStatus, gitVersion, isOwnRepository, openConflict, projectLeft, refreshGit, remoteStepOf, repoAt, repoStatusFor, savedForCommit, showChange, showSide, stage, takeEverywhere, takeSide, tellGit, unstage, workIn, workOn } from "../git";
 import { recall, remember } from "../graph/canvas";
 import { CommitLanes, LanesBelow, lanesWidth } from "./CommitLanes";
 import { commitLanes } from "../../shared/commitLanes";
@@ -1117,11 +1117,11 @@ export function GitPanel() {
 		}
 	};
 	const initRepo = async () => initRepoFor(currentRepoRoot() || undefined, repoReadOnly());
-	const act = async (action: string | null, file: GitFile, repoRoot?: string) => {
+	const act = async (action: string | null, file: GitFile, repoRoot: string) => {
 		if (action === OPEN) await openFile(file.path, { keep: true });
 		else if (action === SHOW) await showChange(file, false);
 		else if (action === STAGE) await stage([file]);
-		else if (action === UNSTAGE) await unstage([file], repoRoot || currentRepoRoot() || undefined);
+		else if (action === UNSTAGE) await unstage([file], repoRoot);
 		else if (action === GIT_ACTIONS.acceptCurrent) await takeSide(file, "current");
 		else if (action === GIT_ACTIONS.acceptIncoming) await takeSide(file, "incoming");
 		else if (action === GIT_ACTIONS.currentChanges) await showSide(file, "current");
@@ -1129,7 +1129,7 @@ export function GitPanel() {
 		else if (action === GIT_ACTIONS.acceptAllCurrent) await takeEverywhere(file.path, "current");
 		else if (action === GIT_ACTIONS.acceptAllIncoming) await takeEverywhere(file.path, "incoming");
 		else if (action === GIT_ACTIONS.acceptAllBoth) await takeEverywhere(file.path, "both");
-		else if (action === STASH) await runGitStashFiles([file.path], repoRoot || currentRepoRoot() || undefined);
+		else if (action === STASH) await runGitStashFiles([file.path], repoRoot);
 		else if (action === DISCARD || action === TRASH) await discard(file);
 		else if (action === COPY_PATH || action === COPY_RELATIVE || action === COPY_NAME) {
 			await (await import("../commands")).copyPath(action === COPY_PATH ? "whole" : action === COPY_NAME ? "name" : "relative", file.path);
@@ -1139,7 +1139,7 @@ export function GitPanel() {
 	};
 	/** Several chosen: what goes for all of them. A change is shown, and a file opened, one at a time. */
 	const menuForSeveral = async (files: GitFile[], isStaged: boolean, readOnly: boolean, repoRoot: string | undefined, at: Point) => {
-		const stops = workOn(files[0]!.path, "Nothing was done");
+		const stops = workOn(files[0]!, "Nothing was done");
 		const COPY_PATHS = "Copy paths";
 		const stashable = !isStaged && !readOnly && files.every((f) => f.unstaged !== "conflict" && !isOwnRepository(f));
 		const entries: RowMenuEntry[] = [
@@ -1156,25 +1156,44 @@ export function GitPanel() {
 		else if (action === DISCARD) await discardMany(files, `${files.length} chosen files`);
 		else if (action === COPY_PATHS) await (await import("../commands")).copyText(files.map((f) => f.path).join("\n"), `Copied ${files.length} paths.`);
 	};
-	const menu = async (file: GitFile, isStaged: boolean, at: Point) => {
-		const stops = workOn(file.path, "Nothing was done");
+	const menu = async (file: GitFile, isStaged: boolean, repoRoot: string, at: Point) => {
+		const stops = workOn(file, "Nothing was done");
 		const inWorkspace = Boolean(state.workspace && isInsideWorkspace(file.path));
 		const entries = !isStaged && isOwnRepository(file) ? ownRepositoryMenu(inWorkspace) : rowMenuEntries(file, isStaged, inWorkspace);
-		const fileRepo = repoForPath(file.path);
-		const isRo = Boolean(isRepoReadOnly(fileRepo) || isPathReadOnly(file.path) || (!multiRepo() && repoReadOnly()));
+		const isRo = Boolean(isRepoReadOnly(repoAt(repoRoot)) || isPathReadOnly(file.path) || (!multiRepo() && repoReadOnly()));
 		const hostFiltered = canTrashInHost() ? entries : filterBrowserTrashMenu(entries);
 		const finalEntries = isRo ? filterReadOnlyGitMenu(hostFiltered) : hostFiltered;
 		const action = await chooseFromMenu(`Actions for ${baseName(file.path)}`, finalEntries, at);
 		if (!action || stops()) return;
 		if (action === SHOW) await showChange(file, isStaged);
-		else await act(action, file, fileRepo?.root);
+		else await act(action, file, repoRoot);
+	};
+	/**
+	 * Of files that somebody was asked about, those that are changed still at the answer, as git lists them then. One that
+	 * was taken from the disk meanwhile is none of them: its removal was not asked about, and over one that git does not
+	 * know it would refuse all the others.
+	 */
+	const stillChanged = async (asked: readonly GitFile[], root: string): Promise<GitFile[]> => {
+		await refreshGit();
+		const status = repoStatusFor(root);
+		if (!status) return [...asked];
+		const now = new Map(unstagedOf(status).map((file) => [canonical(file.path), file]));
+		return asked.flatMap((was) => {
+			const file = now.get(canonical(was.path));
+			return file && (file.unstaged !== "deleted" || was.unstaged === "deleted") ? [file] : [];
+		});
 	};
 	/**
 	 * What to do about a commit that cannot be made. With a message and changes, and only none of them staged, it is
 	 * asked whether all of them are meant, as VS Code asks; so it is with files that were in conflict and have none of
 	 * git's marks left. Else it is said why not. Gives what is to be staged first, and null where it does not go on.
 	 */
-	const mayCommit = async (why: string, text: string, status: GitStatus | null): Promise<(() => Promise<boolean>) | null> => {
+	const mayCommit = async (why: string, text: string, root: string, stops: () => boolean): Promise<(() => Promise<boolean>) | null> => {
+		const status = repoStatusFor(root);
+		const atAnswer = (asked: readonly GitFile[], take: (left: GitFile[]) => Promise<boolean>) => async () => {
+			const left = await stillChanged(asked, root);
+			return !stops() && take(left);
+		};
 		// What the merge brought in without a conflict is staged by git. Put right afterwards, it would go in as it came.
 		const again = status?.merging !== undefined ? status.files.filter((file) => file.staged && file.unstaged === "modified") : [];
 		const changedAgain = `${namesSaid(again.map((file) => file.path))} ${again.length === 1 ? "was" : "were"} changed after git had staged ${again.length === 1 ? "it" : "them"}`;
@@ -1183,7 +1202,7 @@ export function GitPanel() {
 			const [WITH, WITHOUT] = again.length === 1 ? ["Stage it and commit", "Commit without the change"] : ["Stage them and commit", "Commit without the changes"];
 			const answer = await choose(`${changedAgain}. What was changed since is not in the commit.`, [WITH!, WITHOUT!]);
 			// Not without the change after all, where git does not take it.
-			return answer ? async () => answer !== WITH || stage(again) : null;
+			return answer === WITH ? atAnswer(again, stage) : answer ? async () => true : null;
 		}
 		if (why === SETTLED_NOT_STAGED && text.trim() && status) {
 			const settled = unstagedOf(status).filter((file) => file.settled);
@@ -1193,7 +1212,8 @@ export function GitPanel() {
 			const out = rest.length ? ` ${rest.length === 1 ? "Another changed file stays" : `${rest.length} other changed files stay`} out: ${namesSaid(rest.map((file) => file.path))}.` : "";
 			const STAGE_THEM = "Stage and commit";
 			if ((await choose(`${namesSaid(settled.map((file) => file.path))} ${settled.length === 1 ? "has" : "have"} no conflict left${again.length ? `, and ${changedAgain}` : ""}. Stage ${all.length === 1 ? "it" : "them"} and commit?${out}`, [STAGE_THEM])) !== STAGE_THEM) return null;
-			return () => stage(all);
+			// Marks that came back meanwhile are not staged: the commit says that the file is in conflict.
+			return atAnswer(all, (left) => stage(left.filter((file) => file.unstaged !== "conflict" || file.settled)));
 		}
 		const files = status ? unstagedOf(status).filter((file) => !isOwnRepository(file)) : [];
 		const open = files.find((file) => file.unstaged === "conflict" && !file.settled);
@@ -1201,7 +1221,10 @@ export function GitPanel() {
 		if (why !== NOTHING_STAGED || !text.trim() || !files.length) return notify(`${why}.`), null;
 		const all = `Stage ${files.length === 1 ? "it" : `all ${files.length}`} and commit`;
 		if ((await choose(`Nothing is staged. ${files.length === 1 ? `Commit ${baseName(files[0]!.path)}` : `Commit all ${files.length} changed files`}?`, [all])) !== all) return null;
-		return () => stageAllFiles(unstagedOf(status!));
+		return atAnswer(unstagedOf(status!), async (left) => {
+			if (left.some((file) => !isOwnRepository(file))) return stageAllFiles(left);
+			return notify(`Not committed: ${namesSaid(files.map((file) => file.path))} ${files.length === 1 ? "has gone, or has" : "have gone, or have"} no change any more.`), false;
+		});
 	};
 	/** The files a commit would take now: the staged ones, or all of them where none is. */
 	const agentIsDone = async (status: GitStatus | null): Promise<boolean> => {
@@ -1221,7 +1244,7 @@ export function GitPanel() {
 		const problem = () => boxProblem(repoStatusFor(root), root, submitted);
 		if (submitted.trim() && (!(await savedForCommit(root, stops)) || !(await agentIsDone(repoStatusFor(root))))) return;
 		if (stops()) return;
-		const stageFirst = await mayCommit(problem(), submitted, repoStatusFor(root));
+		const stageFirst = await mayCommit(problem(), submitted, root, stops);
 		if (!stageFirst || stops()) return;
 		if (committing.has(key)) return notify("The commit is being made.");
 		isCommitting(key, true);
@@ -1347,7 +1370,7 @@ export function GitPanel() {
 		const targetPath = outside ? (root || resolved.gitTarget) : resolved.gitTarget;
 		const displayPath = resolved.displayPath;
 		try {
-			const { before, after } = await backend.gitCommitFile(targetPath, commitItem.since?.tip ?? commitItem.sha, repoPath, commitItem.since?.sha);
+			const { before, after } = await backend.gitCommitFile(targetPath, commitItem.since?.tip ?? commitItem.sha, repoPath, commitItem.since?.sha, root);
 			if (stale()) return;
 			if (before === null && after === null) {
 				notify(`Could not read text diff for ${f.path} at commit ${commitItem.shortSha}.`, "error");
@@ -1664,7 +1687,8 @@ export function GitPanel() {
 		const own = () => !props.staged && isOwnRepository(props.file);
 		const depth = () => treeCtx.depth();
 		const showDir = () => treeCtx.showDir();
-		const rowKey = () => `${props.staged ? "staged" : "changed"}:${props.file.path}`;
+		// Two repositories may list one file.
+		const rowKey = () => `${props.staged ? "staged" : "changed"}:${rowRoot()}:${props.file.path}`;
 		const item = createMemo(() => ({ file: props.file, staged: props.staged, root: rowRoot() }));
 		pick.drawn(rowKey, item);
 		/** What a button or the menu of this row is for: the chosen ones of its own list, when it is one of them. */
@@ -1694,7 +1718,7 @@ export function GitPanel() {
 					const files = chosen();
 					if (files.length > 1) return void menuForSeveral(files, props.staged, rowRo() || files.some((f) => isPathReadOnly(f.path)), rowRoot() || undefined, at);
 					pick.none();
-					void menu(props.file, props.staged, at);
+					void menu(props.file, props.staged, rowRoot(), at);
 				}}
 			>
 				<IndentGuides depth={depth()} />

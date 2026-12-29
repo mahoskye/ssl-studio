@@ -25,7 +25,7 @@ import { level } from "../../shared/houseStyle";
 import { backend } from "../backend";
 import { linksTo } from "../linksTo";
 import { regionColor } from "../editor/regions";
-import { canonical, documents, folderForPath, isCallGraphScriptPath, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openAtName, openFile, openToSide, primaryFolder, readOnlyFolderForPath, relativeInWorkspace, restartLsp, scriptsChanged, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
+import { canonical, documents, folderForPath, isInsideWorkspace, isPathReadOnly, isPrimaryReadOnly, notify, onWorkspaceFullReset, openAtName, openFile, openToSide, primaryFolder, readOnlyFolderForPath, relativeInWorkspace, restartLsp, scriptsChanged, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "../state";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { relativeInWorkspace as relativeInWs } from "../../shared/workspaceFile";
 import { canvasMeasure, clearLabels, clearOf, fitShare, fitView, legibleScale, mapArea, nodeClicks, outOfSight, nearest, placeEdgeBadges, recall, remember, reveal, smoothEdgePath, wheelZoom, zoomAt, type Click, type Point } from "./canvas";
@@ -952,7 +952,6 @@ export function GraphView() {
 		scriptsChanged.listen(({ path, epoch }) => {
 			if (closed || epoch !== workspaceResetEpoch()) return;
 			if (!untrack(() => state.workspace?.root) || !untrack(() => isInsideWorkspace(path))) return;
-			if (!isCallGraphScriptPath(path)) return;
 			scriptChangeSeq++;
 			if (untrack(graph)) setScriptsStale(true);
 		}),

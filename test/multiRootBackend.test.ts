@@ -92,6 +92,7 @@ function initTestRepo(cwd: string) {
 	runGit(cwd, ["init"]);
 	runGit(cwd, ["config", "user.name", "Test Dev"]);
 	runGit(cwd, ["config", "user.email", "test@example.com"]);
+	runGit(cwd, ["config", "core.autocrlf", "false"]);
 }
 
 afterEach(() => {
@@ -497,6 +498,226 @@ describe("ADR 0056: Multi-repo Git routing & shared-repo read-only locks", () =>
 			await api.addWorkspaceFolder(gauges);
 			await api.gitStage([join(gauges, "Snow.ssl")]);
 			expect([own(), says()[1]![1]]).toEqual(["M  Level.ssl\n M Rain.ssl\nM  gauges/Level.ssl\n?? gauges/Snow.ssl", "MM Level.ssl\n M Rain.ssl\nA  Snow.ssl"]);
+		} finally {
+			await dispose();
+		}
+	}, 30_000);
+
+	test("[REQ-21] that the files of a folder with a repository of its own are left out of the next commit is unstaged in the repository around it, whichever way it came about, and in a submodule nothing is", async () => {
+		const at = (wells: string, name: string) => join(wells, "gauges", name);
+		for (const [how, leaves] of Object.entries({
+			"deleted, and staged here": async (wells: string, api: { gitStage(paths: string[], root: string): Promise<unknown> }) => {
+				for (const name of ["Level.ssl", "Rain.ssl"]) rmSync(at(wells, name));
+				await api.gitStage([at(wells, "Level.ssl"), at(wells, "Rain.ssl")], wells);
+			},
+			"taken out by git": async (wells: string) => runGit(wells, ["rm", "-q", "-r", "--cached", "gauges"]),
+			"taken out, and the folder put in as one entry": async (wells: string) => (runGit(wells, ["rm", "-q", "-r", "--cached", "gauges"]), runGit(wells, ["add", "gauges"])),
+			"moved out of it": async (wells: string) => (runGit(wells, ["rm", "-q", "--cached", "gauges/Level.ssl"]), runGit(wells, ["mv", "gauges/Rain.ssl", "Snow.ssl"])),
+		}))
+			for (const both of [false, true]) {
+				const { wells, gauges, says } = oneInAnother("followed too");
+				const { host } = makeTestHost();
+				const { api, dispose } = createBackend(host);
+				const listed = (words: string) => Bun.spawnSync(["git", ...words.split(" "), "--", "gauges"], { cwd: wells }).stdout.toString();
+				try {
+					await api.openFolder(wells);
+					if (both) await api.addWorkspaceFolder(gauges);
+					const [before, last] = [says()[1]!.slice(-3), listed("ls-tree -r HEAD")];
+					await leaves(wells, api);
+					expect([how, listed("ls-files"), last.split("\n").length]).toEqual([how, how.endsWith("one entry") ? "gauges\n" : "", 3]);
+					await api.gitUnstage(["Level.ssl", "Rain.ssl"].map((name) => at(wells, name)), wells);
+					expect([how, both, listed("diff --cached --name-status --no-renames")]).toEqual([how, both, ""]);
+					expect([says()[1]!.slice(-3), listed("ls-tree -r HEAD")]).toEqual([before, last]);
+				} finally {
+					await dispose();
+				}
+			}
+
+		// The last commit has only one entry for a submodule, and so nothing of its files.
+		const { wells, says } = oneInAnother("new here");
+		runGit(wells, ["add", "gauges"]);
+		runGit(wells, ["commit", "-q", "-m", "Submodule", "--", "gauges"]);
+		runGit(wells, ["rm", "-q", "--cached", "gauges"]);
+		const { host } = makeTestHost();
+		const { api, dispose } = createBackend(host);
+		try {
+			await api.openFolder(wells);
+			const before = says();
+			await expect(api.gitUnstage([at(wells, "Level.ssl")])).rejects.toThrow("“Level.ssl” is in “gauges”, a repository of its own that is not open in this project. Nothing was done.");
+			expect(says()).toEqual(before);
+		} finally {
+			await dispose();
+		}
+	}, 60_000);
+
+	test("[REQ-21] of a file that two open repositories follow, whatever is done or read is done in the one that is named, and without a name in the innermost", async () => {
+		for (const [named, at] of [["wells", 0], ["gauges", 1], ["", 1]] as const) {
+			const both = oneInAnother("followed too");
+			const { host, trashed } = makeTestHost();
+			const { api, dispose } = createBackend(host);
+			const [level, rain, depth] = ["Level.ssl", "Rain.ssl", "Depth.ssl"].map((name) => join(both.gauges, name)) as [string, string, string];
+			const root = named ? both[named] : undefined;
+			const here = both[at ? "gauges" : "wells"];
+			const git = (words: string) => Bun.spawnSync(["git", ...words.split(" ")], { cwd: here }).stdout.toString().split("\n").flatMap((line) => (at ? line || [] : /^gauges\/(.*)$/.exec(line)?.[1] ?? []));
+			try {
+				// Each has a text of its own of one file, and one of them alone has had another one before.
+				writeFileSync(depth, at ? ":RETURN 7;\n" : ":RETURN 8;\n");
+				runGit(here, ["add", depth]);
+				runGit(here, ["commit", "-m", `Depth of ${named || "gauges"}`, "--", depth]);
+				writeFileSync(depth, ":RETURN 9;\n");
+				if (at) runGit(here, ["reset", "-q", "--", level]);
+				await api.openFolder(both.wells);
+				await api.addWorkspaceFolder(both.gauges);
+				const mine = at ? 1 : 0;
+				const others = () => both.says()[1 - mine];
+				const before = others();
+				const done: Record<string, unknown> = {};
+				const [last] = await api.gitLog(depth, 5, root);
+				done.log = last!.subject;
+				// What the page leaves out before another argument comes as null.
+				const none = null as unknown as undefined;
+				done.show = [await api.gitShow(depth, last!.sha, none, root), await api.gitCommitFile(depth, last!.sha, none, none, root)];
+				done.base = [await api.gitBase(depth, "head", root), await api.gitBase(depth, "index", root)];
+				await api.gitStage([level, rain], root);
+				done.stage = git("diff --cached --name-only");
+				await api.gitUnstage([rain], root);
+				done.unstage = git("diff --cached --name-only");
+				const original = (await api.gitBase(rain, "index", root))!;
+				await api.gitStageParts(rain, { original, proposed: ":RETURN 4;\n", changes: partsBetween(original, ":RETURN 4;\n")! }, root);
+				done.lines = git("diff --cached --name-only");
+				await api.gitDiscard(depth, root);
+				done.discard = [readFileSync(depth, "utf8"), git("diff --name-only")];
+				done.blame = (await api.gitBlameLine(depth, 1, root))!.summary;
+				const [text, subject] = [at ? ":RETURN 7;\n" : ":RETURN 8;\n", `Depth of ${named || "gauges"}`];
+				expect([named, done]).toEqual([
+					named,
+					{
+						log: subject,
+						show: [text, { before: null, after: text }],
+						base: [text, text],
+						stage: ["Level.ssl", "Rain.ssl"],
+						unstage: ["Level.ssl"],
+						lines: ["Level.ssl", "Rain.ssl"],
+						discard: [text, []],
+						blame: subject,
+					},
+				]);
+				// The other one has another file than before in its folder, and nothing else.
+				const kept = (said?: string[]) => said!.filter((_, i) => i !== 1 && i !== 2);
+				expect([named, kept(others())]).toEqual([named, kept(before)]);
+				expect(trashed).toEqual([]);
+			} finally {
+				await dispose();
+			}
+		}
+	}, 60_000);
+
+	test("[REQ-21] of a file in conflict that two open repositories follow, both sides are those of the one that is named", async () => {
+		const { wells, gauges } = oneInAnother("followed too");
+		const rain = join(gauges, "Rain.ssl");
+		// Each has a merge of its own, with texts of other lengths.
+		for (const [at, name, texts] of [[wells, "gauges/Rain.ssl", ["", "\n"]], [gauges, "Rain.ssl", ["\n\n\n", "\n\n\n\n"]]] as const) {
+			runGit(at, ["reset", "-q", "--hard"]);
+			runGit(at, ["branch", "side"]);
+			for (const [branch, more] of [["side", texts[1]], ["-", texts[0]]] as const) {
+				runGit(at, ["checkout", "-q", "-f", branch]);
+				writeFileSync(rain, `:RETURN 5${more.length};\n${more}`);
+				runGit(at, ["add", name]);
+				runGit(at, ["commit", "-q", "-m", `Rain ${branch}`, "--", name]);
+			}
+			Bun.spawnSync(["git", "merge", "-q", "side"], { cwd: at });
+		}
+		writeFileSync(rain, ":RETURN 50;\n");
+		const { host } = makeTestHost();
+		const { api, dispose } = createBackend(host);
+		try {
+			await api.openFolder(wells);
+			await api.addWorkspaceFolder(gauges);
+			const outer = { current: 12, incoming: 13, folder: "current" };
+			const inner = { current: 15, incoming: 16, folder: "neither" };
+			expect([await api.gitSides(rain, wells), await api.gitSides(rain, gauges), await api.gitSides(rain)] as unknown[]).toEqual([outer, inner, inner]);
+		} finally {
+			await dispose();
+		}
+	}, 30_000);
+
+	test("[REQ-21] a file is not done with in a repository that is named and does not have it, whether the one that has it is open or not, and not where the one that is named is not open", async () => {
+		const { wells, gauges, says } = oneInAnother("new here");
+		const { host, trashed } = makeTestHost();
+		const { api, dispose } = createBackend(host);
+		const rain = join(gauges, "Rain.ssl");
+		const refused = (step: Promise<unknown>) => step.then((said) => `done: ${JSON.stringify(said)}`, (e) => String(e.message));
+		const all = async (root: string) => [...new Set([await refused(api.gitStage([rain], root)), await refused(api.gitUnstage([rain], root)), await refused(api.gitStageParts(rain, LINES, root)), await refused(api.gitDiscard(rain, root)), await refused(api.gitTakeSide(rain, "incoming", root))])];
+		try {
+			await api.openFolder(wells);
+			await api.addWorkspaceFolder(gauges);
+			const before = says();
+			expect(await all(wells)).toEqual(["“Rain.ssl” is in “gauges”, a repository of its own. Nothing was done."]);
+			expect((await refused(api.gitStage([join(wells, "Rain.ssl")], gauges))).startsWith("outside the workspace")).toBe(true);
+			await api.removeWorkspaceFolder(gauges);
+			expect(await all(wells)).toEqual(["“Rain.ssl” is in “gauges”, a repository of its own that is not open in this project. Nothing was done."]);
+			expect(await all(gauges)).toEqual(["“gauges” is not in this project any more. Nothing was done."]);
+			expect([says(), trashed]).toEqual([before, []]);
+		} finally {
+			await dispose();
+		}
+	}, 30_000);
+
+	test("[REQ-21] a repository that several folders of the project lie in has the files of all of them, and the old name of one that came into them from beside them", async () => {
+		const wells = makeTempDir();
+		const [deep, flat, old] = [join(wells, "deep"), join(wells, "flat"), join(wells, "old")];
+		for (const each of [deep, flat, old]) mkdirSync(each);
+		initTestRepo(wells);
+		for (const each of [deep, flat, old]) writeFileSync(join(each, "Level.ssl"), `:RETURN "${each.length} ${each === old}";\n`);
+		runGit(wells, ["add", "."]);
+		runGit(wells, ["commit", "-m", "Levels"]);
+		writeFileSync(join(flat, "Level.ssl"), ":RETURN 2;\n");
+		renameSync(join(old, "Level.ssl"), join(deep, "Rain.ssl"));
+		runGit(wells, ["add", "old", "deep"]);
+		const { host } = makeTestHost();
+		const { api, dispose } = createBackend(host);
+		const staged = () => Bun.spawnSync(["git", "diff", "--cached", "--name-status", "--no-renames"], { cwd: wells }).stdout.toString().trim().split("\n");
+		try {
+			await api.openFolder(deep);
+			await api.addWorkspaceFolder(flat);
+			await api.gitStage([join(flat, "Level.ssl")], deep);
+			expect(staged()).toEqual(["A\tdeep/Rain.ssl", "M\tflat/Level.ssl", "D\told/Level.ssl"]);
+			await api.gitUnstage([join(deep, "Rain.ssl"), join(old, "Level.ssl")], deep);
+			expect(staged()).toEqual(["M\tflat/Level.ssl"]);
+		} finally {
+			await dispose();
+		}
+	}, 30_000);
+
+	test("[REQ-21] a file that lies deep in a repository that is not open is not that of the one around it, nor is one of a submodule; a “.git” that is no repository is passed by", async () => {
+		const wells = makeTempDir();
+		const [station, submodule, plain] = [join(wells, "station"), join(wells, "submodule"), join(wells, "plain")];
+		for (const each of [wells, station, submodule]) {
+			mkdirSync(join(each, "deep/down"), { recursive: true });
+			initTestRepo(each);
+			writeFileSync(join(each, "deep/down/Level.ssl"), ":RETURN 1;\n");
+			runGit(each, ["add", "deep"]);
+			runGit(each, ["commit", "-m", "Level"]);
+			writeFileSync(join(each, "deep/down/Rain.ssl"), ":RETURN 1;\n");
+		}
+		// As `git submodule add` lists it: one entry, with the commit that it is at.
+		const at = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: submodule }).stdout.toString().trim();
+		runGit(wells, ["update-index", "--add", "--cacheinfo", `160000,${at},submodule`]);
+		runGit(wells, ["commit", "-m", "Submodule"]);
+		mkdirSync(join(plain, ".git"), { recursive: true });
+		writeFileSync(join(plain, "Snow.ssl"), ":RETURN 1;\n");
+		const { host, trashed } = makeTestHost();
+		const { api, dispose } = createBackend(host);
+		const refused = (step: Promise<unknown>) => step.then(() => "done", (e) => String(e.message));
+		try {
+			await api.openFolder(wells);
+			for (const inner of [station, submodule]) {
+				const file = join(inner, "deep/down/Rain.ssl");
+				const why = `“Rain.ssl” is in “${inner === station ? "station" : "submodule"}”, a repository of its own that is not open in this project. Nothing was done.`;
+				expect([await refused(api.gitStage([file])), await refused(api.gitDiscard(file)), await refused(api.gitStage([file], wells)), existsSync(file), trashed]).toEqual([why, why, why, true, []]);
+			}
+			await api.gitStage([join(plain, "Snow.ssl")]);
+			expect(Bun.spawnSync(["git", "diff", "--cached", "--name-only"], { cwd: wells }).stdout.toString().trim()).toBe("plain/Snow.ssl");
 		} finally {
 			await dispose();
 		}

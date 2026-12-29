@@ -10,6 +10,8 @@ import { dialogs, documents, files, first, pushed, setState, state, textOf, unti
 const git = await import("../src/view/git");
 const commands = await import("../src/view/commands");
 const { GitPanel, gitPanelStateForTest } = await import("../src/view/panels/Git");
+const { currentReviewSync } = await import("../src/view/editor/Review");
+const { handleRemoteWorkspaceChange } = await import("../src/view/state");
 const { setChanges } = await import("../src/view/agent/editorTools");
 const { setAgent } = await import("../src/view/agent/store");
 
@@ -152,6 +154,7 @@ test("[REQ-21] a file is said to be removed by git only where the step at hand h
 		"a discard, and it is gone after it": { git: { gitDiscard: gone }, run: () => git.discard(file(DEPTH, null, "modified") as any), said: [byAnother] },
 		"one side is taken that has none": { git: { gitTakeSide: gone }, run: () => git.takeSide(file(DEPTH, null, "conflict", { gone: "there" }) as any, "incoming"), said: [byGit, "Depth.ssl is removed, and staged."] },
 		"a discard of a new file": { git: { gitDiscard: gone }, run: () => git.discard(file(DEPTH, null, "untracked") as any), said: [WAS("moved to BIN")] },
+		"a discard of two new files": { git: { gitDiscard: (path: string) => (files.disk.delete(path), null) }, run: () => git.discardMany([file(DEPTH, null, "untracked"), file("/ours/Snow.ssl", null, "untracked")] as any), said: [WAS("moved to BIN")] },
 	})) {
 		await begin({ open: ":RETURN 1;\n", typed: true, git: scene.git }, "beside");
 		dialogs.choose = (_question, options = []) => options.find((one) => /without/i.test(one)) ?? options[0];
@@ -175,6 +178,24 @@ test("[REQ-21] a file without unsaved text goes from its tab where git removed i
 		if (stays) await until(() => snapshot(state).conflicts["/ours/Depth.ssl"] === "gone");
 		await settled();
 		expect([name, documents.has("/ours/Depth.ssl"), says()]).toEqual([name, stays, ["Done."]]);
+	}
+});
+
+test("[REQ-21] what a step put into a file is in its tab when the step is said, also where it stopped at a conflict or only staged it, and one that git refused reads nothing again", async () => {
+	const DEPTH = "/ours/Depth.ssl";
+	const MARKS = "<<<<<<< HEAD\n:RETURN 1;\n=======\n:RETURN 2;\n>>>>>>> side\n";
+	for (const [name, answer, shown] of [
+		["done", DONE, MARKS],
+		["a conflict", { ok: false, message: "Depth.ssl is in conflict.", conflict: true }, MARKS],
+		["staged", { ok: false, message: "Its changes are staged.", staged: true }, MARKS],
+		["refused", { ok: false, message: "A merge is not finished." }, ":RETURN 1;\n"],
+	] as const) {
+		// The disk says nothing by itself here.
+		await begin({ open: ":RETURN 1;\n", git: { gitCherryPick: () => (files.disk.set(DEPTH, { text: MARKS, mtime: 2 }), answer) } }, "beside");
+		dialogs.quickPick = ({ items }) => items[0]!.value;
+		await commands.gitCherryPickForRepo("/ours");
+		await settled();
+		expect([name, textOf(DEPTH), says()]).toEqual([name, shown, [answer.message]]);
 	}
 });
 
@@ -205,6 +226,80 @@ test("[REQ-05] a commit is of the words that stood there when it was asked for, 
 	}
 });
 
+test("[REQ-21] a change that is shown is followed in the repository whose list it stands in, also when nothing is left of it", async () => {
+	const DEPTH = { ...file("/ours/Depth.ssl", null, "modified"), root: "/ours" } as any;
+	let left: object[] = [DEPTH];
+	await begin({ files: [DEPTH] }, "beside");
+	const inner = first.answers;
+	const asked: unknown[][] = [];
+	first.answers = async (method, args) => {
+		if (method === "gitBase") return asked.push(args), args[2] === "/ours" ? ":RETURN 0;\n" : ":RETURN 7;\n";
+		const answer: any = await inner(method, args);
+		return method === "gitRepos" ? answer.map((repo: any) => (repo.root === "/ours" ? { ...repo, status: { ...repo.status, files: left } } : repo)) : answer;
+	};
+	await git.showChange(DEPTH, false);
+	const shown = currentReviewSync()!;
+	left = [];
+	await git.refreshGit();
+	await settled();
+	expect([shown.original, (await shown.follow!())?.original]).toEqual([":RETURN 0;\n", ":RETURN 0;\n"]);
+	expect(asked.map((args) => args.join(" ")).filter((words) => words !== "/ours/Depth.ssl index /ours")).toEqual([]);
+});
+
+test("[REQ-21] whether a step on a row may be done is asked of the repository in whose list it stands, and not of one within that has the file too", async () => {
+	// The outer one is locked with another folder of it, "deep", and the one within with a folder of its own.
+	const repos = { "/ours/flat": ["/ours/deep", "/ours/flat"], "/ours/flat/gauges": ["/ours/flat/gauges", "/ours/flat/gauges/deep"] };
+	const folders = Object.values(repos).flat();
+	const steps = { stage: "gitStage", unstage: "gitUnstage", discard: "gitDiscard" } as const;
+	for (const locked of ["/ours/deep", "/ours/flat/gauges/deep"])
+		for (const [root, roots] of Object.entries(repos))
+			for (const step of ["stage", "unstage", "discard"] as const) {
+				await begin({}, "beside");
+				const unstages = step === "unstage";
+				const row = { ...file("/ours/flat/gauges/Level.ssl", unstages ? "modified" : null, unstages ? null : "modified"), root } as any;
+				const [inner, told] = [first.answers, [] as unknown[]];
+				first.answers = (asked, args) => {
+					if (asked === "gitRepos") return Object.values(repos).map((of) => ({ root: of[0], name: of[0], folderRoots: of, readOnly: of.includes(locked), status: { branch: "main", files: [{ ...row, root: undefined }] } }));
+					return asked === steps[step] ? (told.push(args.at(-1)), null) : inner(asked, args);
+				};
+				setState((s) => void (s.workspace = { root: folders[0]!, name: "ours", folders: folders.map((path, at) => ({ path, name: path, primary: !at, readOnly: path === locked })) } as any));
+				await git.refreshGit();
+				await settled();
+				dialogs.choose = (_question, options = []) => options[0];
+				await (step === "discard" ? git.discard(row) : git[step]([row]));
+				await settled();
+				const may = !roots.includes(locked);
+				expect([locked, root, step, told, says().filter((text) => /read-only/.test(text)).length]).toEqual([locked, root, step, may ? [root] : [], may ? 0 : 1]);
+			}
+});
+
+test("[REQ-21] where several folders of the project lie in one repository, a step on a file is done also when another one of them is taken out of the project meanwhile", async () => {
+	const folders = ["/ours/deep", "/ours/flat"];
+	const project = (of: string[]) => ({ root: of[0]!, name: "ours", folders: of.map((path, at) => ({ path, name: path, primary: !at })) }) as any;
+	await begin({}, "beside");
+	const [inner, told] = [first.answers, [] as unknown[][]];
+	let open = folders;
+	first.answers = (method, args) => {
+		if (method === "gitRepos" || method === "gitStatus") {
+			const status = { branch: "main", files: [file("/ours/flat/Level.ssl", null, "modified")] };
+			return method === "gitStatus" ? status : [{ root: open[0], name: "ours", folderRoots: open, readOnly: false, status }];
+		}
+		return method === "gitDiscard" ? (told.push(args), null) : inner(method, args);
+	};
+	setState((s) => void (s.workspace = project(folders)));
+	await git.refreshGit();
+	await settled();
+	const row = git.repoStatusFor("/ours/deep")!.files[0]!;
+	dialogs.choose = async (_question, options = []) => {
+		open = ["/ours/flat"];
+		await handleRemoteWorkspaceChange(project(open), "mutation");
+		return options[0];
+	};
+	await git.discard(row);
+	await settled();
+	expect([told, says()]).toEqual([[["/ours/flat/Level.ssl", "/ours/flat"]], []]);
+});
+
 test("[REQ-05] the words of a commit go and it is said as soon as git has made it, and a second press meanwhile asks nothing and makes no other", async () => {
 	await begin({ panel: true, message: "WL-7 gauge", open: ":RETURN 1;\n", typed: true, files: [file("/ours/Depth.ssl", "modified", null)] }, "beside");
 	const asked: string[] = [];
@@ -228,6 +323,36 @@ test("[REQ-05] the words of a commit go and it is said as soon as git has made i
 	letGo.pop()!();
 	await over;
 	expect(git.repoStatusFor("/ours")?.files).toEqual([]);
+});
+
+test("[REQ-05] what is staged for a commit after a question is what was asked about and is changed still at the answer, and marks of git's that came back are not", async () => {
+	const at = (name: string, staged: string | null, unstaged: string | null, more = {}) => file(`/ours/${name}.ssl`, staged, unstaged, more);
+	const SETTLED = { settled: true, twoTexts: true };
+	const MADE = "Committed: WL-7 gauge (ccccccc)";
+	for (const [name, status, asked, then, staged, said] of [
+		["all", {}, [at("Depth", null, "modified"), at("Dry", null, "deleted"), at("Rain", null, "modified"), at("Snow", null, "untracked")], [at("Depth", null, "modified"), at("Dry", null, "deleted"), at("Rain", null, "deleted"), at("Later", null, "untracked")], ["Depth,Dry"], MADE],
+		["all, and nothing is left", {}, [at("Depth", null, "modified"), at("Snow", null, "untracked")], [at("Depth", null, "deleted")], [], "Not committed: Depth.ssl and Snow.ssl have gone, or have no change any more."],
+		["changed after a merge staged it", { merging: "Merge side" }, [at("Depth", "modified", "modified"), at("Rain", "modified", "modified")], [at("Depth", "modified", null), at("Rain", "modified", "modified")], ["Rain"], MADE],
+		["the same, and put back", { merging: "Merge side" }, [at("Depth", "modified", "modified")], [at("Depth", "modified", null)], [], MADE],
+		// A lock file for one: git says nothing of the files at that moment, and that is not that they are gone.
+		["all, and git does not say what is changed then", {}, [at("Depth", null, "modified"), at("Rain", null, "modified")], null, ["Depth,Rain"], MADE],
+		["settled", { merging: "Merge side" }, [at("Depth", null, "conflict", SETTLED), at("Rain", null, "conflict", SETTLED)], [at("Depth", null, "conflict", SETTLED), at("Rain", null, "conflict", { twoTexts: true })], ["Depth"], "Rain.ssl is in conflict"],
+	] as const) {
+		await begin({ panel: true, message: "WL-7 gauge", files: [...asked], status }, "beside");
+		const inner = first.answers;
+		let now: readonly object[] | null | undefined;
+		first.answers = async (method, args) => {
+			const answer: any = await inner(method, args);
+			if (method === "gitStage") now = now?.map((each: any) => (args.flat().includes(each.path) ? { ...each, staged: "modified", unstaged: null } : each));
+			if (method === "gitRepos" && now === null) return (now = undefined), answer.map((repo: any) => (repo.root === "/ours" ? { ...repo, status: null, error: "the index is locked" } : repo));
+			return method === "gitRepos" && now ? answer.map((repo: any) => (repo.root === "/ours" ? { ...repo, status: { ...repo.status, files: now } } : repo)) : answer;
+		};
+		const told = toldOf("gitStage");
+		dialogs.choose = (_question, options = []) => ((now = then), options[0]);
+		await panel().make("/ours");
+		await settled();
+		expect([name, told.map((paths) => paths.replaceAll(/\/ours\/|\.ssl/g, "")), says().filter((text) => text.includes(said)).length]).toEqual([name, staged as any, 1]);
+	}
 });
 
 test("[REQ-05] of two presses that are both asked about only one makes a commit", async () => {

@@ -10,6 +10,17 @@ test("[REQ-21] whatever is done with git comes to the end that is written down f
 		expect(await wrong(round, ({ told, said, asked, stands }, end, undisturbed) => [{ git: told, says: said, asked, stands }, { ...end, asked: undisturbed.asked, stands: undisturbed.stands }])).toEqual([]);
 });
 
+test("[REQ-21] nor is any of it done in the repository of a folder within, which has the same files and comes to the project at any place where it waits", async () => {
+	for (const round of rounds("comes", "beside", "within"))
+		expect(
+			await wrong({ ...round, ofFiles: true }, ({ told, said, asked, stands, unnamed }, end, undisturbed) => [
+				// What git only is asked, the text of a file for one, is of that repository too.
+				{ git: told, says: said, asked, stands, unnamed: [...undisturbed.unnamed, ...unnamed] },
+				{ ...end, asked: undisturbed.asked, stands: undisturbed.stands, unnamed: [] },
+			]),
+		).toEqual([]);
+});
+
 test("[REQ-21] whatever is done with git ends without another word when another project is opened at any place where it waits", async () => {
 	for (const round of rounds("left", "beside")) expect(await wrong(round, ({ since, after, opened }) => [{ since, after, opened }, { since: [], after: [], opened: false }])).toEqual([]);
 });

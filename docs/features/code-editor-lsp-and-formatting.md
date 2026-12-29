@@ -212,6 +212,7 @@ Append-only log of changes from the initial design.
 | `2026-12-28` | Category with a dot | Calls left behind | A category that is renamed takes its calls along, whatever dots it has (`REQ-22`). |
 | `2026-12-28` | F2 in a region | Nothing to rename | A class that stands in a region asks for the name of its file as well (`REQ-22`). |
 | `2026-12-28` | Close several tabs | Some went, then stop | All is asked first: on a Cancel, or a save that fails, every tab stays open (`REQ-22`). |
+| `2026-12-28` | Two quick starts | Server read nothing | An `initialized` that comes before the server has answered is not sent on (`CTR-04`). |
 
 ---
 

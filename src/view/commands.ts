@@ -2798,7 +2798,8 @@ async function gitBlameLineCommand() {
 	const isStale = projectLeft();
 	const line = activeLiveEditor()?.getPosition().lineNumber ?? activeEditor()?.getPosition()?.lineNumber ?? state.cursor.line ?? 1;
 	const isDirty = Boolean(state.dirty[canonical(p)]);
-	const blame = await backend.gitBlameLine(p, line).catch(() => null);
+	const from = folderForPath(p)?.path;
+	const blame = await backend.gitBlameLine(p, line, from).catch(() => null);
 	if (isStale()) return;
 	if (!blame) {
 		const { countDiskLines } = await import("../shared/gitStatus");
@@ -2809,7 +2810,7 @@ async function gitBlameLineCommand() {
 			const disk = await backend.read(p).catch(() => null);
 			if (isStale()) return;
 			const diskLines = disk && !disk.binary ? countDiskLines(disk.text) : 0;
-			const tracked = (await backend.gitBase(p, "head").catch(() => null)) !== null || (await backend.gitBase(p, "index").catch(() => null)) !== null;
+			const tracked = (await backend.gitBase(p, "head", from).catch(() => null)) !== null || (await backend.gitBase(p, "index", from).catch(() => null)) !== null;
 			if (isStale()) return;
 			if (tracked && diskLines > 0 && line > diskLines) {
 				return notify(`Line ${line} of ${baseName(p)} is past the end of the saved file on disk (${diskLines} ${diskLines === 1 ? "line" : "lines"}). Save your changes first.`);
@@ -2870,7 +2871,7 @@ async function gitBlameLineCommand() {
 	}
 	if (action === "diff") {
 		try {
-			const { before, after } = await backend.gitCommitFile(p, blame.sha, blame.filename);
+			const { before, after } = await backend.gitCommitFile(p, blame.sha, blame.filename, undefined, from);
 			if (isStale()) return;
 			if (before === null && after === null) {
 				return notify(`Could not read text diff for ${baseName(p)} at ${blame.shortSha}.`, "error");

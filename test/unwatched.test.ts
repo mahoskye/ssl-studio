@@ -3,7 +3,7 @@
 // as soon as the system has room.
 import { afterAll, afterEach, beforeAll, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { createRoot, flush, snapshot } from "solid-js";
@@ -11,22 +11,24 @@ import { createBackend } from "../src/bun/backend";
 import { WorkspaceFiles } from "../src/bun/workspace";
 import { DEFAULT_SETTINGS } from "../src/shared/protocol";
 import { allAnswered } from "./late";
-import { connectTestRpc, disconnectTestRpc, first, pushed, resetAll, setState, state, until } from "./viewWithFakeServer";
+import { connectTestRpc, disconnectTestRpc, files, first, handshake, lsp, openFile, PROCEDURE, pushed, resetAll, serverRuns, session, setState, SILENT, sleep, state, textOf, until } from "./viewWithFakeServer";
 
 const { useUnwatched } = await import("../src/view/unwatched");
-const { handleRemoteWorkspaceChange } = await import("../src/view/state");
+const { loadImageUrl } = await import("../src/view/editor/imageResolve");
+const { handleRemoteWorkspaceChange, scriptsChanged } = await import("../src/view/state");
 
 // Git, the disk and a whole window: longer on a busy machine.
 setDefaultTimeout(30_000);
 
-const watchWith = WorkspaceFiles.watchWith;
+const { watchWith, watchCoalesceMs } = WorkspaceFiles;
 const { changedSince } = WorkspaceFiles.prototype;
 const full = (path = "/x") => Object.assign(new Error(`ENOSPC: no space left on device, watch '${path}'`), { code: "ENOSPC", path });
 /** The system as it is without a watch for the folders that `refused` names: an error for the first of them comes when the whole folder is asked for, and each asked for by itself is refused. Without `says` that error does not come. */
 const system = { asked: [] as string[], told: undefined as undefined | ((event: string, name: string) => void), watchers: [] as EventEmitter[] };
 const without = (refused: string[], says = true, none = full) => {
 	WorkspaceFiles.watchWith = ((path: string, options: unknown, heard: typeof system.told) => {
-		const watcher = Object.assign(new EventEmitter(), { close() {} });
+		// As the system's own, it says that it is closed, a moment later.
+		const watcher = Object.assign(new EventEmitter(), { close: () => queueMicrotask(() => watcher.emit("close")) });
 		if (typeof options === "function") {
 			if (refused.some((each) => path === join(dir, each))) throw none(path);
 			return watcher;
@@ -58,7 +60,7 @@ beforeEach(() => {
 afterEach(() => {
 	dispose();
 	dispose = () => {};
-	WorkspaceFiles.watchWith = watchWith;
+	Object.assign(WorkspaceFiles, { watchWith, watchCoalesceMs });
 	WorkspaceFiles.prototype.changedSince = changedSince;
 	first.answers = () => undefined;
 	Object.assign((globalThis as any).window, { addEventListener, removeEventListener });
@@ -195,32 +197,238 @@ test("[REQ-17] only the folder that is not watched whole is asked for again, and
 	}
 });
 
-test("[REQ-17] of a folder that is gone it is not said that its changes come late: that it is gone is told once, and so is one that is put in its place, with all that is in it", async () => {
+/** What is told of folders that are replaced, by their names, and how often the language server is started anew for them. */
+const replacedIn = (made: ReturnType<typeof backendOf>) => {
+	let [from, starts] = [0, 0];
+	made.api.lspRestart = async () => void starts++;
+	return () => {
+		const all = made.of("folderReplaced");
+		const now = [all.slice(from).map(({ path }) => basename(path)), starts];
+		[from, starts] = [all.length, 0];
+		return now;
+	};
+};
+
+test("[REQ-17] of a folder that is gone it is not said that its changes come late: that it is gone is told once, and so is that there is one again, and of none that is in it by itself", async () => {
 	mkdirSync(join(dir, "project"));
 	const [root, away] = [join(dir, "project"), join(dir, "away")];
 	writeFileSync(join(root, "Depth.ssl"), ":RETURN 1;\n");
 	without([]);
 	const made = backendOf();
+	const told = replacedIn(made);
 	try {
 		await made.api.openFolder(root);
+		await made.api.watchAgain();
+		expect(told()).toEqual([[], 0]);
 		renameSync(root, away);
 		system.watchers.at(-1)!.emit("error", Object.assign(new Error("EPERM: operation not permitted, watch"), { code: "EPERM" }));
 		await made.api.watchAgain();
 		await made.api.watchAgain();
-		expect([made.of("unwatched"), made.of("fileChanged")]).toEqual([[], [{ path: root }]]);
+		expect([told(), made.of("unwatched")]).toEqual([[["project"], 1], []]);
 		for (const names of [["Snow.ssl"], []]) {
 			rmSync(root, { recursive: true, force: true });
 			// Between the two there is none, or the system gives the new one the number of the old.
 			await made.api.watchAgain();
-			const told = made.of("fileChanged").length;
+			told();
 			mkdirSync(root);
 			for (const name of names) writeFileSync(join(root, name), ":RETURN 1;\n");
 			system.asked = [];
 			for (let times = 0; times < 2; times++) await made.api.watchAgain();
-			expect([names, system.asked, made.of("fileChanged").slice(told), made.of("unwatched")]).toEqual([names, ["project"], [root, ...names.map((name) => join(root, name))].map((path) => ({ path })), []]);
+			expect([names, system.asked, told(), made.of("fileChanged"), made.of("unwatched")]).toEqual([names, ["project"], [["project"], 1], [], []]);
 		}
 	} finally {
 		await made.dispose();
+	}
+});
+
+test("[REQ-17] a folder that was away while a file of it was read is told of when it is there again, though it is the same one: what was read then counts as gone, and nothing else says that it is not", async () => {
+	const [root, away] = [join(dir, "project"), join(dir, "away")];
+	mkdirSync(join(root, "wells"), { recursive: true });
+	for (const name of ["Dry.ssl", "wells/Level.ssl"]) writeFileSync(join(root, name), ":RETURN 1;\n");
+	without([]);
+	const made = backendOf();
+	const told = replacedIn(made);
+	const reads = (name: string) => made.api.read(join(root, name)).then(() => "read", () => "not read");
+	const look = async () => (await made.api.watchAgain(), told());
+	try {
+		await made.api.openFolder(root);
+		told();
+		// A file that is not there says nothing of the folder.
+		expect([await reads("Snow.ssl"), await look()]).toEqual(["not read", [[], 0]]);
+		renameSync(root, away);
+		renameSync(away, root);
+		expect([await reads("Dry.ssl"), await look()]).toEqual(["read", [[], 0]]);
+		renameSync(root, away);
+		expect(await reads("wells/Level.ssl")).toBe("not read");
+		renameSync(away, root);
+		expect([await look(), await look()]).toEqual([[["project"], 1], [[], 0]]);
+		// Looked at while it is away as well, it is told of twice, and not at each look.
+		renameSync(root, away);
+		expect([await reads("Dry.ssl"), await look(), await reads("Dry.ssl"), await look()]).toEqual(["not read", [["project"], 1], "not read", [[], 0]]);
+		renameSync(away, root);
+		expect([await look(), await look()]).toEqual([[["project"], 1], [[], 0]]);
+	} finally {
+		await made.dispose();
+	}
+});
+
+test("[REQ-17] a folder that was put in the place of another one is not taken for watched whole where the system has no watch left for a part of it, and says nothing of that itself", async () => {
+	const root = join(dir, "project");
+	mkdirSync(root);
+	without([]);
+	const made = backendOf();
+	try {
+		await made.api.openFolder(root);
+		renameSync(root, join(dir, "away"));
+		mkdirSync(join(root, "wells"), { recursive: true });
+		without(["project/wells"], false);
+		await made.api.watchAgain();
+		expect(made.of("unwatched")).toEqual([{ folders: [{ folder: root, why: WHY }] }]);
+	} finally {
+		await made.dispose();
+	}
+});
+
+test("[REQ-17] a watch that ended by itself was for another folder than the one that stands there, whatever number the system gives that one; one that the app ends was not", async () => {
+	const other = realpathSync.native(mkdtempSync(join(tmpdir(), "stations-")));
+	try {
+		for (const ends of ["close", "error"]) {
+			without([]);
+			const made = await open();
+			const told = replacedIn(made);
+			try {
+				// With a folder more all are asked for anew, and the language server starts with it.
+				mkdirSync(join(other, ends));
+				await made.api.addWorkspaceFolder(join(other, ends));
+				await allAnswered();
+				expect([ends, told()]).toEqual([ends, [[], 1]]);
+				await made.api.watchAgain();
+				expect([ends, told()]).toEqual([ends, [[], 0]]);
+				const watcher = system.watchers.findLast((_, at) => system.asked[at] === basename(dir))!;
+				if (ends === "close") watcher.emit("close");
+				else {
+					// The folder is there again by the time of the next look, with its number.
+					const away = `${dir}-away`;
+					renameSync(dir, away);
+					watcher.emit("error", Object.assign(new Error("EPERM: operation not permitted, watch"), { code: "EPERM" }));
+					renameSync(away, dir);
+				}
+				await made.api.watchAgain();
+				await made.api.watchAgain();
+				expect([ends, told(), made.of("unwatched")]).toEqual([ends, [[basename(dir)], 1], []]);
+			} finally {
+				await made.dispose();
+			}
+		}
+	} finally {
+		rmSync(other, { recursive: true, force: true });
+	}
+});
+
+test("[REQ-17] of the folders of the project that lie in a folder of it each is told of that is another one since, together and at once, and none for a new date, a file in it, or another folder", async () => {
+	for (const each of ["wells/deep", "wells-old", "notes"]) mkdirSync(join(dir, each), { recursive: true });
+	// Told of at once, and not a moment later with what else is told of by then.
+	WorkspaceFiles.watchCoalesceMs = 0;
+	const swapped = (path: string) => (renameSync(join(dir, path), join(dir, `was-${system.asked.length}-${basename(path)}`)), mkdirSync(join(dir, path), { recursive: true }));
+	without([]);
+	const made = await open([join(dir, "wells"), join(dir, "wells/deep"), join(dir, "wells-old")]);
+	const told = replacedIn(made);
+	/** The system names the folder, or what is in it, as something that changed. */
+	const says = (path: string) => (system.told!("rename", join(path)), told());
+	const last = () => made.of("fileChanged").at(-1)?.path;
+	try {
+		utimesSync(join(dir, "wells"), 9, 9);
+		expect([says("wells"), last()]).toEqual([[[], 0], join(dir, "wells")]);
+		writeFileSync(join(dir, "wells/Level.ssl"), ":RETURN 1;\n");
+		expect(says("wells/Level.ssl")).toEqual([[], 0]);
+		swapped("notes");
+		expect([says("notes"), last()]).toEqual([[[], 0], join(dir, "notes")]);
+
+		swapped("wells/deep");
+		expect(says("wells/deep")).toEqual([["deep"], 1]);
+		expect(says("wells/deep")).toEqual([[], 0]);
+		// The folder within is another one with the one that it lies in.
+		swapped("wells");
+		mkdirSync(join(dir, "wells/deep"));
+		expect(says("wells")).toEqual([["wells", "deep"], 1]);
+		expect(says("wells/deep")).toEqual([[], 0]);
+		// Not told of by the system, it is found on coming back.
+		swapped("wells-old");
+		await made.api.watchAgain();
+		expect(told()).toEqual([["wells-old"], 1]);
+		await made.api.watchAgain();
+		expect(told()).toEqual([[], 0]);
+	} finally {
+		await made.dispose();
+	}
+});
+
+test("[REQ-17] a project folder within another one that is opened by a link is told of at once as well when it is another one since", async () => {
+	mkdirSync(join(dir, "wells/gauges"), { recursive: true });
+	const link = `${dir}-link`;
+	symlinkSync(join(dir, "wells"), link, "junction");
+	WorkspaceFiles.watchCoalesceMs = 0;
+	without([]);
+	const made = backendOf();
+	const told = replacedIn(made);
+	try {
+		await made.api.openFolder(link);
+		await made.api.addWorkspaceFolder(join(link, "gauges"));
+		told();
+		renameSync(join(dir, "wells/gauges"), join(dir, "was"));
+		mkdirSync(join(dir, "wells/gauges"));
+		system.told!("rename", "gauges");
+		expect(told()).toEqual([["gauges"], 1]);
+	} finally {
+		await made.dispose();
+		rmSync(link, { force: true });
+	}
+});
+
+test("[REQ-17] a folder that is another one since is told of also where a folder comes to the project, or goes, before the window is come back to", async () => {
+	const other = realpathSync.native(mkdtempSync(join(tmpdir(), "stations-")));
+	mkdirSync(join(dir, "wells"));
+	without([]);
+	const made = backendOf();
+	const told = replacedIn(made);
+	const swapped = (n: number) => (renameSync(join(dir, "wells"), join(dir, `was-${n}`)), mkdirSync(join(dir, "wells")));
+	try {
+		await made.api.openFolder(join(dir, "wells"));
+		told();
+		swapped(1);
+		await made.api.addWorkspaceFolder(other);
+		expect(told()[0]).toEqual(["wells"]);
+		swapped(2);
+		await made.api.removeWorkspaceFolder(other);
+		expect(told()[0]).toEqual(["wells"]);
+		await made.api.watchAgain();
+		expect(told()).toEqual([[], 0]);
+	} finally {
+		await made.dispose();
+		rmSync(other, { recursive: true, force: true });
+	}
+});
+
+test("[REQ-17] of a folder that is not watched whole and is another one since, the files are not told of one by one as well, and those of the one around it are", async () => {
+	mkdirSync(join(dir, "wells"));
+	without([""]);
+	const made = await open([join(dir, "wells")]);
+	const told = replacedIn(made);
+	try {
+		await made.look();
+		renameSync(join(dir, "wells"), `${dir}-away`);
+		mkdirSync(join(dir, "wells"));
+		for (const name of ["wells/Level.ssl", "Depth.ssl"]) writeFileSync(join(dir, name), ":RETURN 1;\n");
+		// The one around it is looked through, and it with that one.
+		const through: string[] = [];
+		WorkspaceFiles.prototype.changedSince = function () {
+			return through.push(basename(this.root)), changedSince.call(this);
+		};
+		expect([await made.look(), told(), through]).toEqual([["Depth.ssl"], [["wells"], 1], [basename(dir)]]);
+		expect([await made.look(), told()]).toEqual([[], [[], 0]]);
+	} finally {
+		await made.dispose();
+		rmSync(`${dir}-away`, { recursive: true, force: true });
 	}
 });
 
@@ -341,4 +549,86 @@ test("[REQ-17] coming back to the window asks for a look and has the Explorer re
 	flush();
 	expect(await back()).toEqual([0, 1]);
 	expect((await back(() => handleRemoteWorkspaceChange(inView("/stations"), "reset")))[1]).toBe(0);
+});
+
+/** What the language server hears of files, without what it is asked. */
+const heard = () => lsp.sent.splice(0).flatMap(({ id, method, params }) => (id !== undefined || !/didChangeWatchedFiles|didSave/.test(method!) ? [] : method === "textDocument/didSave" ? [`saved ${params.textDocument.uri}`] : params.changes.map((each: any) => `${["", "made", "changed", "gone"][each.type]} ${each.uri}`)));
+
+test("[REQ-17] of the file of an open script that changed on the disk, or is there again, the language server hears as of one that was saved, or it does not read it; of any other only what became of it", async () => {
+	setState((s) => void (s.workspace = inView("/wells")));
+	first.answers = settings;
+	await serverRuns((request) => (request.method === "initialize" ? handshake : SILENT));
+	await session.waitReady();
+	for (const name of ["Depth", "Level"]) files.disk.set(`/wells/${name}.ssl`, { text: PROCEDURE, mtime: 1 });
+	await openFile("/wells/Depth.ssl", { keep: true });
+	await until(() => lsp.sent.some(({ method }) => method === "textDocument/didOpen"));
+	heard();
+	const after = async (name: string) => (pushed("fileChanged", { path: `/wells/${name}.ssl` }), await allAnswered(), heard());
+	files.disk.set("/wells/Depth.ssl", { text: `${PROCEDURE}\n`, mtime: 2 });
+	expect([await after("Depth"), await after("Level")]).toEqual([["changed file:///wells/Depth.ssl", "saved file:///wells/Depth.ssl"], ["changed file:///wells/Level.ssl"]]);
+	for (const name of ["Depth", "Level"]) files.disk.delete(`/wells/${name}.ssl`);
+	expect([await after("Depth"), await after("Level")]).toEqual([["gone file:///wells/Depth.ssl"], ["gone file:///wells/Level.ssl"]]);
+});
+
+test("[REQ-17] a folder of the project that is another one since is read again by all who had read what is in it: its tabs, the call graph, the project's settings and what it is", async () => {
+	const project = inView("/wells");
+	project.folders.push({ path: "/stations", name: "stations", primary: false });
+	setState((s) => void (s.workspace = project));
+	const asked: string[] = [];
+	first.answers = (method) => (asked.push(method), settings(method));
+	await serverRuns((request) => (request.method === "initialize" ? handshake : SILENT));
+	await session.waitReady();
+	for (const path of ["/stations/Rain.ssl", "/wells/Depth.ssl", "/wells/notes.md"]) {
+		files.disk.set(path, { text: "1\n", mtime: 1 });
+		await openFile(path, { keep: true });
+		files.disk.set(path, { text: "2\n", mtime: 2 });
+	}
+	await allAnswered();
+	const graph: string[] = [];
+	const stop = scriptsChanged.listen(({ path }) => graph.push(path));
+	try {
+		asked.length = 0;
+		pushed("folderReplaced", { path: "/wells" });
+		await until(() => ["/wells/Depth.ssl", "/wells/notes.md"].every((path) => textOf(path) === "2\n"));
+		await allAnswered();
+		// The graph has all scripts of the folder to read again, also those that no tab has.
+		expect(graph).toContain("/wells");
+		expect([textOf("/stations/Rain.ssl"), ["settings", "project"].filter((method) => asked.includes(method))]).toEqual(["1\n", ["settings", "project"]]);
+	} finally {
+		stop();
+	}
+});
+
+test("[REQ-17] a plan is checked again once the language server knows the folder that was put in the place of a project folder", async () => {
+	setState((s) => void (s.workspace = inView("/wells")));
+	const asked: string[] = [];
+	first.answers = (method, args) => (asked.push(method === "read" ? String(args[0]) : method), method === "files" ? [] : settings(method));
+	const starts = async () => (await serverRuns((request) => (request.method === "initialize" ? handshake : SILENT)), await session.waitReady());
+	await starts();
+	files.disk.set("/wells/Wells.plan.json", { text: JSON.stringify({ version: 1, title: "Wells", nodes: [], edges: [] }), mtime: 1 });
+	await openFile("/wells/Wells.plan.json", { keep: true });
+	// It is checked as it opens, and once more when the server should have read all.
+	while (asked.filter((method) => method === "files").length < 2) await sleep(10);
+	pushed("folderReplaced", { path: "/wells" });
+	await allAnswered();
+	session.reset();
+	lsp.sent = [];
+	asked.length = 0;
+	await starts();
+	// With what its paper says now: the one that was read is of the folder that was there.
+	await until(() => asked.includes("files") && asked.includes("/wells/Wells.plan.md"));
+});
+
+test("[REQ-17] a picture of a folder that is another one since is read again, and not shown as it was", async () => {
+	setState((s) => void (s.workspace = inView("/wells")));
+	flush();
+	let shown = "MQ==";
+	first.answers = (method) => (method === "image" ? { type: "image/png", base64: shown } : method === "files" ? ["/wells/Level.png"] : settings(method));
+	const picture = async () => (await loadImageUrl("Level.png", "/wells/notes.md"))?.url;
+	expect(await picture()).toBe("data:image/png;base64,MQ==");
+	shown = "Mg==";
+	expect(await picture()).toBe("data:image/png;base64,MQ==");
+	pushed("folderReplaced", { path: "/wells" });
+	expect(await picture()).toBe("data:image/png;base64,Mg==");
+	await allAnswered();
 });

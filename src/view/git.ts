@@ -78,8 +78,16 @@ export function workIn(root: string | undefined, not: string): () => boolean {
 	};
 }
 
-/** The same for files: the folder that has the first of them, as the project is now. */
-export const workOn = (path: string, not: string): (() => boolean) => workIn(folderForPath(path, snapshot(state).workspace)?.path, not);
+/** A file of a list, or one that is only open: the folder in whose repository a step on it is done. */
+type OfList = Pick<GitFile, "path" | "root">;
+/**
+ * That folder, as it is named to git. A file of a list says it itself, also when a folder within has come to the project since
+ * the list was drawn, with a repository of its own that follows the file too. One that stands in none is the innermost folder's.
+ */
+const rootOf = (file: OfList): string | undefined => file.root ?? folderForPath(file.path, snapshot(state).workspace)?.path;
+
+/** The same for files, by the first of them. */
+export const workOn = (file: OfList, not: string): (() => boolean) => workIn(rootOf(file), not);
 
 /**
  * The one way in which git is told to do something from here, for work that is still to go on (`workIn`). What git answers
@@ -150,23 +158,20 @@ export function gitKindMapForAll(): Map<string, GitChangeKind> {
 }
 
 /** Finds the workspace git repository that owns `path` (longest matching folder root wins). */
-export const repoForPath = (path: string | null | undefined): WorkspaceGitRepo | null => repoAmong(repos(), path);
+export const repoForPath = (path: string | null | undefined): WorkspaceGitRepo | null => reposAmong(repos(), path)[0] ?? null;
 
-function repoAmong(list: readonly WorkspaceGitRepo[] | undefined, path: string | null | undefined): WorkspaceGitRepo | null {
-	if (!path) return null;
-	if (!list?.length) return null;
-	let best: WorkspaceGitRepo | null = null;
-	let bestLen = -1;
-	for (const repo of list) {
-		const roots = repo.folderRoots?.length ? repo.folderRoots : [repo.root];
-		for (const r of roots) {
-			if (isInside(r, path) && r.length > bestLen) {
-				best = repo;
-				bestLen = r.length;
-			}
-		}
-	}
-	return best;
+/** The innermost folder of a repository that has a path. */
+const folderIn = (repo: WorkspaceGitRepo, path: string): string | undefined =>
+	(repo.folderRoots?.length ? repo.folderRoots : [repo.root]).filter((root) => isInside(root, path)).sort((a, b) => b.length - a.length)[0];
+
+/** The repositories that have a path in one of their folders, the innermost first. */
+function reposAmong(list: readonly WorkspaceGitRepo[] | undefined, path: string | null | undefined): WorkspaceGitRepo[] {
+	if (!path || !list?.length) return [];
+	return list
+		.map((repo) => ({ repo, depth: folderIn(repo, path)?.length ?? -1 }))
+		.filter(({ depth }) => depth >= 0)
+		.sort((a, b) => b.depth - a.depth)
+		.map(({ repo }) => repo);
 }
 
 /** The question to git that is under way, for the folders as they were when it was asked. */
@@ -205,7 +210,8 @@ async function askGit(wanted: () => boolean): Promise<boolean> {
 		setFailure("");
 		setStatus(undefined);
 		setRepos(undefined);
-		setConflictedPaths((conflicts = []));
+		conflicts = [];
+		setConflictedPaths([]);
 		return true;
 	}
 	if (statusRoot !== root) {
@@ -235,6 +241,7 @@ async function askGit(wanted: () => boolean): Promise<boolean> {
 			const primary = ws.folders?.find((f) => f.primary) ?? ws.folders?.[0];
 			nextRepos = [{ root: wsRoot, name: ws.name, folderRoots: [wsRoot], readOnly: Boolean(primary && isPathReadOnly(primary.path, ws)), status: next }];
 		}
+		for (const repo of nextRepos) for (const file of repo.status?.files ?? []) file.root = folderIn(repo, file.path) ?? repo.root;
 		const firstForRoot = statusRoot !== root;
 		statusRoot = root;
 		if (repoErrors.length) {
@@ -248,11 +255,11 @@ async function askGit(wanted: () => boolean): Promise<boolean> {
 		setRepos(nextRepos);
 		answered = nextRepos;
 		conflicts = [
-			...nextRepos.flatMap((repo) => repo.status?.files ?? []).filter((file) => file.unstaged === "conflict" && !file.settled).map((file) => canonical(file.path)),
+			...nextRepos.flatMap((repo) => repo.status?.files ?? []).filter((file) => file.unstaged === "conflict" && !file.settled).map((file) => ({ path: canonical(file.path), root: canonical(file.root!) })),
 			// What git could not say this time, over a lock file for one, is as it said last: a page is not turned over that.
-			...conflicts.filter((path) => repoAmong(nextRepos, path)?.error),
+			...conflicts.filter(({ root }) => nextRepos.some((repo) => repo.error && (repo.folderRoots ?? [repo.root]).some((each) => canonical(each) === root))),
 		];
-		setConflictedPaths(conflicts);
+		setConflictedPaths(conflicts.map(({ path }) => path));
 		if (firstForRoot && primaryStatus) {
 			log(`Repository ready on ${branchLabel(primaryStatus)} (${primaryStatus.files.length} changed ${primaryStatus.files.length === 1 ? "file" : "files"}).`, "git", "info");
 		}
@@ -271,10 +278,16 @@ async function askGit(wanted: () => boolean): Promise<boolean> {
 
 /** What git answered last, there at once: the signals above say it only when the next drawing begins. */
 let answered: readonly WorkspaceGitRepo[] = [];
-/** The files in conflict that are not settled yet, as git last said of each repository. */
-let conflicts: string[] = [];
-/** What git answered last of one file; undefined where it lists none of that name. */
-const listedNow = (path: string): GitFile | undefined => repoAmong(answered, path)?.status?.files.find((each) => canonical(each.path) === canonical(path));
+/** The files in conflict that are not settled yet, as git last said of each repository, and the folder in whose list each stands. */
+let conflicts: { path: string; root: string }[] = [];
+/** The repository of a file as git answered last, and what it lists of it; undefined where it lists none of that name. */
+const repoOf = (file: OfList): WorkspaceGitRepo | undefined => (file.root ? repoAt(file.root) : reposAmong(answered, file.path)[0]);
+const listedNow = (file: OfList): GitFile | undefined => repoOf(file)?.status?.files.find((each) => canonical(each.path) === canonical(file.path));
+/** What git has of a file in conflict, whichever of the repositories that its folders lie in is the one with the merge. */
+const conflictAt = (path: string): GitFile | undefined =>
+	reposAmong(repos(), path)
+		.flatMap((repo) => repo.status?.files ?? [])
+		.find((file) => file.unstaged === "conflict" && canonical(file.path) === canonical(path));
 
 /** Asks git again soon: a run of saves or file changes is one question. */
 export function refreshGitSoon() {
@@ -382,20 +395,20 @@ export const changedCount = () => {
 
 const failed = (what: string) => (e: any) => notify(`${what}: ${String(e?.message ?? e)}`, "error");
 
-const isFileOrRepoReadOnly = (path: string): boolean => {
-	const repo = repoForPath(path);
-	return Boolean(isPathReadOnly(path) || repo?.readOnly || repo?.folderRoots?.some((fr) => isPathReadOnly(fr)));
+const isFileOrRepoReadOnly = (file: OfList): boolean => {
+	const repo = repoOf(file);
+	return Boolean(isPathReadOnly(file.path) || repo?.readOnly || repo?.folderRoots?.some((fr) => isPathReadOnly(fr)));
 };
 
 /** Puts files in the staging area. False where git did not take them, which is said. */
 export async function stage(files: GitFile[]): Promise<boolean> {
 	if (!files.length) return true;
-	if (files.some((f) => isFileOrRepoReadOnly(f.path))) {
+	if (files.some(isFileOrRepoReadOnly)) {
 		notify("Cannot stage files in a read-only workspace folder.", "error");
 		return false;
 	}
 	const isStale = projectLeft();
-	if (!(await tellGit("Not staged", workOn(files[0]!.path, "Not staged"), () => backend.gitStage(files.map((file) => file.path))))) return false;
+	if (!(await tellGit("Not staged", workOn(files[0]!, "Not staged"), () => backend.gitStage(files.map((file) => file.path), rootOf(files[0]!))))) return false;
 	// git stages what is on disk: edits that are only in the editor are not in it, and that is said.
 	const curDirty = snapshot(state).dirty;
 	const unsaved = files.filter((file) => curDirty[canonical(file.path)]);
@@ -421,12 +434,12 @@ export function unstagePaths(files: readonly GitFile[], root?: string | null): s
 }
 
 export async function unstage(files: GitFile[], repoRoot?: string): Promise<void> {
-	if (files.some((f) => isFileOrRepoReadOnly(f.path))) {
+	if (files.some(isFileOrRepoReadOnly)) {
 		notify("Cannot unstage files in a read-only workspace folder.", "error");
 		return;
 	}
 	const paths = unstagePaths(files, repoRoot ?? snapshot(state).workspace?.root);
-	if (paths.length && (await tellGit("Not unstaged", workOn(paths[0]!, "Not unstaged"), () => backend.gitUnstage(paths)))) await refreshGit();
+	if (paths.length && (await tellGit("Not unstaged", workOn(files[0]!, "Not unstaged"), () => backend.gitUnstage(paths, rootOf(files[0]!))))) await refreshGit();
 }
 
 /** What git says of the repository at `repoRoot`, or of the first folder's where none is named. Never of another one. */
@@ -472,16 +485,19 @@ export async function savedForCommit(repoRoot: string, stops = workIn(repoRoot, 
 	if (answer === null || stops()) return false;
 	if (answer === WITHOUT) return true;
 	for (const path of unsaved) if (!(await save(path)) || stops()) return false;
-	if (staged.size && !(await tellGit("Not staged", stops, () => backend.gitStage(unsaved)))) return false;
+	if (staged.size && !(await tellGit("Not staged", stops, () => backend.gitStage(unsaved, repoRoot)))) return false;
 	await refreshGit();
 	return !stops();
 }
 
 /** What git has of a file that is in conflict and holds no marks to settle it by; undefined for any other. */
-export const conflictWithoutMarks = (path: string): GitFile | undefined => repoForPath(path)?.status?.files.find((file) => file.unstaged === "conflict" && !file.twoTexts && !isOwnRepository(file) && canonical(file.path) === canonical(path));
+export const conflictWithoutMarks = (path: string): GitFile | undefined => {
+	const file = conflictAt(path);
+	return file && !file.twoTexts && !isOwnRepository(file) ? file : undefined;
+};
 
 /** Whether git has the file as one in conflict that is not staged yet. */
-export const isInConflict = (path: string): boolean => Boolean(repoForPath(path)?.status?.files.some((file) => file.unstaged === "conflict" && canonical(file.path) === canonical(path)));
+export const isInConflict = (path: string): boolean => conflictAt(path) !== undefined;
 
 /**
  * Opens a file in conflict where the first of git's marks is, ready to be settled. One that git put no marks in (a
@@ -489,8 +505,8 @@ export const isInConflict = (path: string): boolean => Boolean(repoForPath(path)
  * offers both sides (FileView); of any other the question is which side it is to be.
  */
 export async function openConflict(path: string): Promise<void> {
-	const stops = workOn(path, `${baseName(path)} is not settled`);
-	const file = repoForPath(path)?.status?.files.find((each) => each.unstaged === "conflict" && canonical(each.path) === canonical(path));
+	const file = conflictAt(path);
+	const stops = workOn(file ?? { path }, `${baseName(path)} is not settled`);
 	if (file && !file.twoTexts && !isOwnRepository(file)) {
 		const inFolder = await backend.read(path).catch(() => null);
 		if (stops()) return;
@@ -505,7 +521,7 @@ export async function openConflict(path: string): Promise<void> {
 
 /** Asks which side a file is to be, where git could not put the two together. */
 async function chooseSide(file: GitFile): Promise<void> {
-	const stops = workOn(file.path, `${baseName(file.path)} is not settled`);
+	const stops = workOn(file, `${baseName(file.path)} is not settled`);
 	const OPEN = "Open the file";
 	const picked = await quickPick<string>({
 		title: baseName(file.path),
@@ -527,9 +543,9 @@ async function chooseSide(file: GitFile): Promise<void> {
 
 /** What one side of a conflict changed in the text git compares both with, to be read beside the marks. Nothing here changes the file. */
 export async function showSide(file: GitFile, side: "current" | "incoming"): Promise<void> {
-	const stops = workOn(file.path, "Not shown");
+	const stops = workOn(file, "Not shown");
 	const name = baseName(file.path);
-	const [before, after] = await Promise.all([backend.gitBase(file.path, "before"), backend.gitBase(file.path, side === "current" ? "here" : "there")]).catch(() => [null, null] as const);
+	const [before, after] = await Promise.all([backend.gitBase(file.path, "before", rootOf(file)), backend.gitBase(file.path, side === "current" ? "here" : "there", rootOf(file))]).catch(() => [null, null] as const);
 	if (stops()) return;
 	if (after === null) return notify(`${name} is not text in git, or not in conflict any more: there is nothing of it to compare.`);
 	await openReview({
@@ -549,21 +565,21 @@ export async function showSide(file: GitFile, side: "current" | "incoming"): Pro
 export async function takeSide(file: GitFile, side: "current" | "incoming"): Promise<void> {
 	const isStale = projectLeft();
 	const not = `${baseName(file.path)} is not settled`;
-	const stops = workOn(file.path, not);
-	const root = repoForPath(file.path)?.root;
-	if (isFileOrRepoReadOnly(file.path)) return notify("Cannot settle a conflict in a read-only workspace folder.", "error");
+	const stops = workOn(file, not);
+	const root = rootOf(file);
+	if (isFileOrRepoReadOnly(file)) return notify("Cannot settle a conflict in a read-only workspace folder.", "error");
 	if (documents.get(canonical(file.path)) && snapshot(state).dirty[canonical(file.path)]) {
 		const TAKE = "Take it";
 		if ((await choose(`${baseName(file.path)} has changes that are not saved. They go when one side is taken whole.`, [TAKE], { danger: TAKE })) !== TAKE || stops()) return;
 	}
 	// A workbook put together by hand is neither side, and only a text has its copy in the local history.
-	const [sides, now] = await Promise.all([backend.gitSides(file.path), backend.read(file.path)]).catch(() => [null, null] as const);
+	const [sides, now] = await Promise.all([backend.gitSides(file.path, root), backend.read(file.path)]).catch(() => [null, null] as const);
 	if (stops()) return;
 	if (sides?.folder === "neither" && now?.binary) {
 		const REPLACE = "Replace it";
 		if ((await choose(`${baseName(file.path)} is in the folder as neither side has it, perhaps put together by hand. That is replaced, and no copy of it is kept.`, [REPLACE], { danger: REPLACE })) !== REPLACE) return;
 	}
-	if (!(await tellGit(not, stops, () => changingOnDisk(file.path, () => backend.gitTakeSide(file.path, side))))) return;
+	if (!(await tellGit(not, stops, () => changingOnDisk(file.path, () => backend.gitTakeSide(file.path, side, root))))) return;
 	const removed = file.gone === "both" || file.gone === (side === "current" ? "here" : "there");
 	await shownAgain(file.path, removed ? BY_GIT : undefined, isStale);
 	if (isStale()) return;
@@ -579,8 +595,9 @@ const notOpenAnyMore = (path: string) => notify(`${baseName(path)} is not open a
 
 /** Takes a side in every place of a file that is in conflict. The rest stays as git put it together, and nothing is saved. */
 export async function takeEverywhere(path: string, side: Side): Promise<void> {
-	const stops = workOn(path, `${baseName(path)} is not settled`);
-	if (isFileOrRepoReadOnly(path)) return notify("Cannot settle a conflict in a read-only workspace folder.", "error");
+	const file = conflictAt(path) ?? { path };
+	const stops = workOn(file, `${baseName(path)} is not settled`);
+	if (isFileOrRepoReadOnly(file)) return notify("Cannot settle a conflict in a read-only workspace folder.", "error");
 	await openConflict(path);
 	if (stops()) return;
 	const { takeAll, afterLastConflict } = await import("./editor/conflictMarks");
@@ -600,12 +617,13 @@ export async function openFirstConflict(repoRoot: string): Promise<void> {
 
 /** Saves a file in which nothing is left to settle, stages it, and opens the next one that has something. */
 export async function stageSettled(path: string): Promise<void> {
-	const stops = workOn(path, "Not staged");
-	const root = repoForPath(path)?.root;
+	const file = { path, root: rootOf(conflictAt(path) ?? { path }) };
+	const stops = workOn(file, "Not staged");
+	const { root } = file;
 	// An undo since then may have brought a conflict back.
 	if (hasConflictMarks(documents.get(canonical(path))?.model.getValue() ?? "")) return openConflict(path);
 	if (snapshot(state).dirty[canonical(path)] && !(await save(canonical(path)))) return;
-	if (stops() || !(await stage([{ path, staged: null, unstaged: "conflict", settled: true }]))) return;
+	if (stops() || !(await stage([{ ...file, staged: null, unstaged: "conflict", settled: true }]))) return;
 	const status = root ? repoStatusFor(root) : null;
 	if (!root || !status) return;
 	if (status.files.some((each) => each.unstaged === "conflict" && !each.settled)) return openFirstConflict(root);
@@ -669,12 +687,12 @@ export async function remoteStep(step: RemoteStep, repoRoot?: string, options?: 
 export async function discard(file: GitFile): Promise<void> {
 	// Not asked, and not done: the backend refuses it too (`Git.follows`).
 	if (isOwnRepository(file)) return notify(ownRepositoryNote(file, `It is not discarded or moved to ${OS.theBin} from here.`));
-	if (isFileOrRepoReadOnly(file.path)) {
+	if (isFileOrRepoReadOnly(file)) {
 		notify("Cannot discard changes in a read-only workspace folder.", "error");
 		return;
 	}
 	const isStale = projectLeft();
-	const stops = workOn(file.path, "Not discarded");
+	const stops = workOn(file, "Not discarded");
 	const canon = canonical(file.path);
 	const name = baseName(file.path);
 	const untracked = file.unstaged === "untracked";
@@ -689,12 +707,12 @@ export async function discard(file: GitFile): Promise<void> {
 		? `${name} is new, and git has nothing of it to go back to. Move it to ${OS.theBin}?`
 		: `Discard the changes to ${name} that are not staged? The file goes back to what git has of it${unsaved ? ", and the unsaved changes in the editor go with them" : ""}. Where it is text, the file as it is now on disk is kept in its local history.`;
 	if ((await choose(what, [DISCARD], { danger: DISCARD })) !== DISCARD || stops()) return;
-	if (isFileOrRepoReadOnly(file.path)) {
+	if (isFileOrRepoReadOnly(file)) {
 		notify("Cannot discard changes in a read-only workspace folder.", "error");
 		return;
 	}
 	// The file changes under the editor's copy on purpose: no "changed on disk" is raised while it does.
-	if (!(await tellGit("Not discarded", stops, () => changingOnDisk(file.path, () => backend.gitDiscard(file.path))))) return;
+	if (!(await tellGit("Not discarded", stops, () => changingOnDisk(file.path, () => backend.gitDiscard(file.path, rootOf(file)))))) return;
 	await shownAgain(file.path, untracked ? BINNED : undefined, isStale);
 	if (isStale()) return;
 	bumpTreeWithoutDoubleGitPoll();
@@ -753,13 +771,13 @@ export async function discardMany(files: readonly GitFile[], scopeLabel?: string
 		}
 		return;
 	}
-	if (eligible.some((f) => isFileOrRepoReadOnly(f.path))) {
+	if (eligible.some(isFileOrRepoReadOnly)) {
 		notify("Cannot discard changes in a read-only workspace folder.", "error");
 		return;
 	}
 	if (eligible.length === 1 && !skippedUntracked.length) return discard(eligible[0]!);
 	const isStale = projectLeft();
-	const stops = workOn(eligible[0]!.path, "Not discarded");
+	const stops = workOn(eligible[0]!, "Not discarded");
 	const untracked = eligible.filter((f) => f.unstaged === "untracked");
 	const tracked = eligible.filter((f) => f.unstaged !== "untracked");
 	const curDirty = snapshot(state).dirty;
@@ -784,7 +802,7 @@ export async function discardMany(files: readonly GitFile[], scopeLabel?: string
 	const DISCARD_ALL = `Discard ${eligible.length} ${eligible.length === 1 ? "file" : "files"}`;
 	const what = `Discard unstaged changes${where}? This will ${parts.join(" and ")}.${unsavedNote}${browserNote}`;
 	if ((await choose(what, [DISCARD_ALL], { danger: DISCARD_ALL })) !== DISCARD_ALL || stops()) return;
-	if (eligible.some((f) => isFileOrRepoReadOnly(f.path))) {
+	if (eligible.some(isFileOrRepoReadOnly)) {
 		notify("Cannot discard changes in a read-only workspace folder.", "error");
 		return;
 	}
@@ -792,12 +810,12 @@ export async function discardMany(files: readonly GitFile[], scopeLabel?: string
 	let done = 0;
 	for (const file of eligible) {
 		if (stops()) break;
-		if (isFileOrRepoReadOnly(file.path)) {
+		if (isFileOrRepoReadOnly(file)) {
 			failedNames.push(`${baseName(file.path)}: read-only workspace folder`);
 			continue;
 		}
 		try {
-			await changingOnDisk(file.path, () => backend.gitDiscard(file.path));
+			await changingOnDisk(file.path, () => backend.gitDiscard(file.path, rootOf(file)));
 		} catch (e: any) {
 			failedNames.push(`${baseName(file.path)}: ${String(e?.message ?? e)}`);
 			continue;
@@ -877,7 +895,7 @@ let showingChange = 0;
 
 /** Shows a change: the file as git has it beside the file as it is. `staged` is the change that is staged for the next commit. */
 export async function showChange(file: GitFile, staged: boolean): Promise<void> {
-	const stops = workOn(file.path, "Not shown");
+	const stops = workOn(file, "Not shown");
 	const req = ++showingChange;
 	const stale = () => req !== showingChange || stops();
 	const kind = staged ? file.staged : file.unstaged;
@@ -899,7 +917,7 @@ export async function showChange(file: GitFile, staged: boolean): Promise<void> 
 			effect: "The file and what git has of it. Nothing here changes the file.",
 			follow: () => comparedNow(file, staged),
 			...(kind === "modified" || kind === "renamed" || (staged && kind === "added")
-				? { parts: { unstage: staged, take: (changes, texts) => takeParts(file.path, staged, changes, texts) } }
+				? { parts: { unstage: staged, take: (changes, texts) => takeParts(file, staged, changes, texts) } }
 				: {}),
 			onAccept: () => {},
 		});
@@ -914,8 +932,8 @@ async function textsOf(file: GitFile, staged: boolean): Promise<Compared | strin
 	const name = baseName(file.path);
 	const kind = staged ? file.staged : file.unstaged;
 	// Staged: the last commit against what is staged. Not staged: what is staged against the folder.
-	const was = kind === "added" ? "" : await backend.gitBase(file.from && staged ? file.from : file.path, staged ? "head" : "index");
-	const staging = staged && file.staged !== "deleted" ? await backend.gitBase(file.path, "index") : "";
+	const was = kind === "added" ? "" : await backend.gitBase(file.from && staged ? file.from : file.path, staged ? "head" : "index", rootOf(file));
+	const staging = staged && file.staged !== "deleted" ? await backend.gitBase(file.path, "index", rootOf(file)) : "";
 	// git has it, and not as text: bytes are not shown side by side.
 	if (was === null || staging === null) return `${name} is not text in git: there is nothing of it to compare.`;
 	let after = "";
@@ -940,7 +958,7 @@ async function textsOf(file: GitFile, staged: boolean): Promise<Compared | strin
 /** What a change that is shown has become: what is left of it, or that nothing is. Null where that cannot be told. */
 async function comparedNow(was: GitFile, staged: boolean): Promise<Compared | null> {
 	const name = baseName(was.path);
-	const file = listedNow(was.path);
+	const file = listedNow(was);
 	const kind = staged ? file?.staged : file?.unstaged;
 	if (kind === "conflict" || kind === "untracked") return null;
 	if (file && kind) {
@@ -949,10 +967,10 @@ async function comparedNow(was: GitFile, staged: boolean): Promise<Compared | nu
 		return sameLines(shown.original, shown.proposed) && kind === "modified" ? { ...shown, same: "No line of it differs: what git lists is in its line ends, its encoding or its permissions." } : shown;
 	}
 	// A repository that did not answer lists nothing, and has not said that nothing differs.
-	const repo = repoAmong(answered, was.path);
+	const repo = repoOf(was);
 	if (!repo?.status || repo.error) return null;
 	// Nothing of it is listed any more: the text it now has, on both sides.
-	const text = (await backend.gitBase(was.path, "index").catch(() => null)) ?? "";
+	const text = (await backend.gitBase(was.path, "index", rootOf(was)).catch(() => null)) ?? "";
 	return {
 		title: `${name}: ${staged ? "nothing staged" : "no change"}`,
 		original: text,
@@ -964,18 +982,19 @@ async function comparedNow(was: GitFile, staged: boolean): Promise<Compared | nu
 }
 
 /** Puts chosen lines of a file into the next commit, or takes them out of it. True when it was done. */
-async function takeParts(path: string, unstage: boolean, changes: PartChange[], texts: { original: string; proposed: string }): Promise<boolean> {
+async function takeParts(file: OfList, unstage: boolean, changes: PartChange[], texts: { original: string; proposed: string }): Promise<boolean> {
+	const { path } = file;
 	const what = unstage ? "Not unstaged" : "Not staged";
-	if (isFileOrRepoReadOnly(path)) return notify(`${what}: the folder is open read-only.`, "error"), false;
+	if (isFileOrRepoReadOnly(file)) return notify(`${what}: the folder is open read-only.`, "error"), false;
 	const isStale = projectLeft();
-	const stops = workOn(path, what);
+	const stops = workOn(file, what);
 	// git takes what is on disk: lines that are only in the editor would be in the next commit and in no file.
 	if (!unstage && snapshot(state).dirty[canonical(path)]) {
 		notify(`${baseName(path)} has unsaved changes. Save it, then choose what to stage.`, "info", { label: "Save", run: () => void save(canonical(path)) });
 		return false;
 	}
-	const from = unstage ? listedNow(path)?.from : undefined;
-	const taken = await tellGit(what, stops, () => backend.gitStageParts(path, { ...texts, changes, ...(unstage ? { unstage } : {}), ...(from ? { from } : {}) }));
+	const from = unstage ? listedNow(file)?.from : undefined;
+	const taken = await tellGit(what, stops, () => backend.gitStageParts(path, { ...texts, changes, ...(unstage ? { unstage } : {}), ...(from ? { from } : {}) }, rootOf(file)));
 	if (isStale()) return false;
 	await refreshGit();
 	return Boolean(taken) && !isStale();
@@ -993,8 +1012,10 @@ export async function stageSelection(unstage: boolean, at: { first: number; last
 	const open = path ? documents.get(canonical(path)) : undefined;
 	if (!path || !open || open.binary) return notify("Open a file git follows, and put the cursor in a change or select its lines.");
 	if (!at) return notify(`Open the change of ${baseName(path)} in Source control, and choose the lines there.`);
-	const stops = workOn(path, "Not staged");
-	const original = await backend.gitBase(path, "index").catch(() => null);
+	// Named once: a folder within may come to the project between the two, and what git has of the file is then another text.
+	const file = { path, root: rootOf({ path }) };
+	const stops = workOn(file, "Not staged");
+	const original = await backend.gitBase(path, "index", file.root).catch(() => null);
 	if (stops()) return;
 	if (open.model.isDisposed()) return notOpenAnyMore(path);
 	if (original === null) return notify(`Git has no text of ${baseName(path)} yet: stage the file whole.`);
@@ -1003,5 +1024,5 @@ export async function stageSelection(unstage: boolean, at: { first: number; last
 	if (!changes) return notify(`Too much of ${baseName(path)} has changed to tell its lines apart: stage it whole.`);
 	const chosen = at.empty ? [changeAt(changes, at.first)].filter((each) => each !== undefined) : chosenOf(changes, { first: at.first, last: at.last, side: "after" });
 	if (!chosen.length) return notify(changes.length ? "The cursor is in no change. Put it in one, or select the lines." : `Nothing of ${baseName(path)} is left to stage.`);
-	if (await takeParts(path, false, chosen, { original, proposed })) mention(`Staged ${at.empty ? "the change" : "the selected lines"} of ${baseName(path)}.`);
+	if (await takeParts(file, false, chosen, { original, proposed })) mention(`Staged ${at.empty ? "the change" : "the selected lines"} of ${baseName(path)}.`);
 }

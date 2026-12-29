@@ -552,8 +552,10 @@ export class WorkspaceFiles {
 	readonly realRoot: string;
 	private watcher?: FSWatcher;
 	private _unwatched?: string;
-	/** Which folder it was that is watched: another one may be put in its place, of which the system tells nothing. */
-	private watchedRoot = "";
+	/** Which folder stood here when it was looked at last: another one may be put in its place. None yet, before the first look. */
+	private known?: string;
+	/** The watch ended by itself: the folder it was for is no more, though the next one may have the number of that one. */
+	private ended = false;
 	/** Each file with its times and its size as it was looked at last, from when the system does not tell of all. */
 	private seen?: Map<string, string>;
 	private looking?: Promise<void>;
@@ -665,6 +667,7 @@ export class WorkspaceFiles {
 			const { text, encoding } = decode(bytes);
 			return { path: full, text, mtime, encoding };
 		} catch (e: any) {
+			this.endsHere();
 			// What the file system says is left as it says it; what the reading found names the file.
 			throw e instanceof Error && !("code" in e) ? new Error(`${relative(this.root, full)}: ${e.message}`) : e;
 		}
@@ -1450,9 +1453,28 @@ export class WorkspaceFiles {
 		return this._unwatched;
 	}
 
-	/** Whether the folder that was watched is gone, or another one stands in its place. The system tells nothing of that one. */
+	/**
+	 * Whether the folder that stood here is gone, or another one stands in its place: by which folder it is and by whether the
+	 * watch ended, never by a date. A new date on a folder says that a file was made in it, or nothing at all.
+	 */
 	get wasReplaced(): boolean {
-		return this.watchedRoot !== whichFolder(this.root);
+		return this.known !== undefined && (this.ended || this.known !== whichFolder(this.root));
+	}
+
+	/**
+	 * Whether there is no folder here now. One that was known is over with that, also where the same one comes back: what was
+	 * asked for meanwhile was not there.
+	 */
+	private endsHere(): boolean {
+		if (attempt(() => whichFolder(this.root)) !== "") return false;
+		this.ended = Boolean(this.known);
+		return true;
+	}
+
+	/** The folder that stands here now is the one that is known from here on. */
+	know() {
+		this.known = whichFolder(this.root);
+		this.ended = false;
 	}
 
 	/** Whether what changed here has to be looked for. */
@@ -1505,8 +1527,9 @@ export class WorkspaceFiles {
 	}
 
 	private notWhole(e: unknown) {
-		// Of a folder that is gone nothing comes late. When there is one again it is another one (`late`).
-		if (this._unwatched !== undefined || !whichFolder(this.root)) return;
+		// Of a folder that is gone nothing comes late. When there is one again it is another one (`wasReplaced`).
+		if (this.endsHere()) return;
+		if (this._unwatched !== undefined) return;
 		// Without a watch left the system gives up at the first folder, which may be of git's own store, and names only that.
 		if ((e as { code?: string })?.code === "ENOSPC" && !this.refused()) return;
 		this._unwatched = whyNotWatched(e);
@@ -1521,7 +1544,7 @@ export class WorkspaceFiles {
 	 */
 	watch(onChange: (path: string) => void, onGit?: () => void, onUnwatched?: () => void) {
 		this.close();
-		this.watchedRoot = whichFolder(this.root);
+		this.know();
 		this.onUnwatched = onUnwatched;
 		// One command of git's touches several of its files.
 		const gitSoon = () => {
@@ -1582,6 +1605,9 @@ export class WorkspaceFiles {
 			watcher.on("error", (e) => {
 				if (this.watcher === watcher) this.notWhole(e);
 			});
+			watcher.on("close", () => {
+				if (this.watcher === watcher) this.ended = true;
+			});
 			this.watcher = watcher;
 		} catch (e) {
 			this.notWhole(e);
@@ -1613,8 +1639,10 @@ export class WorkspaceFiles {
 		this.watchPending.clear();
 		for (const timer of this.askedAgain.values()) clearTimeout(timer);
 		this.askedAgain.clear();
-		this.watcher?.close();
+		// It says that it is closed, and that is not its end by itself.
+		const watcher = this.watcher;
 		this.watcher = undefined;
+		watcher?.close();
 		this._unwatched = undefined;
 	}
 }

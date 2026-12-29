@@ -776,15 +776,15 @@ export class LspSession {
 		}
 	}
 
-	/** A file changed outside the editor. The server re-reads it, so what it knows across files stays true. */
+	/**
+	 * A file changed outside the editor. The server re-reads it, so what it knows across files stays true. That of an open
+	 * script it reads only when it hears that it is saved: until then the callers of one whose file was away are not known.
+	 */
 	fileChanged(path: string, exists: boolean) {
-		if (this.readyFlag) this.client.notify("workspace/didChangeWatchedFiles", { changes: [{ uri: monaco.Uri.file(path).toString(), type: exists ? 2 : 3 }] });
-	}
-
-	/** Another folder stands in the place of this one, or none: the server forgets what was in it, and reads what is there now. */
-	folderReplaced(path: string) {
+		if (!this.readyFlag) return;
 		const uri = monaco.Uri.file(path).toString();
-		if (this.readyFlag) this.client.notify("workspace/didChangeWatchedFiles", { changes: [{ uri, type: 3 }, { uri, type: 1 }] });
+		this.client.notify("workspace/didChangeWatchedFiles", { changes: [{ uri, type: exists ? 2 : 3 }] });
+		if (exists && (this.versions.get(uri) ?? 0) > 0) this.client.notify("textDocument/didSave", { textDocument: { uri } });
 	}
 
 	/** The server's syntax tree for text not in any editor. */

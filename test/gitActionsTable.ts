@@ -26,6 +26,8 @@ afterEach(() => (dispose(), (dispose = () => {})));
 export type Place = "beside" | "within";
 const at: Record<Place, string> = { beside: "/ours", within: "/rain/ours" };
 let ours = at.within;
+/** The folder in it that the files lie in, where that folder comes to the project with a repository of its own. */
+let folder = "";
 
 type File = { path: string; staged: string | null; unstaged: string | null; [more: string]: unknown };
 type Repo = { root: string; name: string; status: Record<string, any> & { files: File[] } };
@@ -62,21 +64,23 @@ const known = (each: Repo) => ({ ...each, folderRoots: [each.root], readOnly: fa
 type Answers = Record<string, (...args: any[]) => unknown>;
 /**
  * What git answers. As the backend does, it refuses a repository that is not in the project, and a file of it, also where
- * it lies in a folder that is open; what is only read is read from whichever folder has it.
+ * it lies in a folder that is open. A file is the repository's that is named with it, else the innermost folder's.
  */
 function answersOf(method: string, args: any[], more: Answers): unknown {
-	const [DEPTH, NEW] = [`${ours}/Depth.ssl`, `${ours}/Snow.ssl`];
+	const [DEPTH, NEW] = [`${ours}${folder}/Depth.ssl`, `${ours}${folder}/Snow.ssl`];
 	const paths = args.flatMap((each) => (each?.paths ? each.paths : each)).filter((each) => typeof each === "string" && each.startsWith("/")) as string[];
 	const within = (path: string) => project.filter((each) => path === each.root || path.startsWith(`${each.root}/`)).sort((a, b) => b.root.length - a.root.length)[0];
 	const base = (path: string) => path.split("/").at(-1)!;
+	const named = paths.find((path) => !/\.ssl$/.test(path));
+	const holder = (path: string) => (named ? project.find((each) => each.root === named && path.startsWith(`${named}/`)) : within(path));
 	if (/^git/.test(method))
 		for (const path of paths) {
 			if (!/\.ssl$/.test(path)) {
 				if (!project.some((each) => each.root === path)) throw new Error(`“${base(path)}” is not in this project any more. Nothing was done.`);
-			} else if (!within(path)) throw new Error(`outside the workspace: ${path}`);
-			else if (CHANGES.test(method) && path.startsWith(`${ours}/`) && within(path)!.root !== ours) throw new Error(`“${base(path)}” is in “ours”, a repository of its own that is not open in this project. Nothing was done.`);
+			} else if (!holder(path)) throw new Error(`outside the workspace: ${path}`);
+			else if (CHANGES.test(method) && path.startsWith(`${ours}/`) && !holder(path)!.root.startsWith(ours)) throw new Error(`“${base(path)}” is in “ours”, a repository of its own that is not open in this project. Nothing was done.`);
 		}
-	const { status } = (paths.length ? within(paths[0]!) : project[0]) ?? project[0]!;
+	const { status } = (named ? project.find((each) => each.root === named) : paths.length ? within(paths[0]!) : project[0]) ?? project[0]!;
 	const each = (of: string[], become: (file: File) => File | null) => (status.files = status.files.flatMap((file) => (of.includes(file.path) ? (become(file) ?? []) : file)));
 	if (method in more) return more[method]!(...args);
 	const done = { ok: true, message: "Done.", conflict: false };
@@ -136,35 +140,37 @@ const panel = () => gitPanelStateForTest().mounted()!;
 const make = { panel: true, message: "WL-7 gauge", run: () => panel().make(ours) } as const;
 const AT = { ref: "refs/tags/v4.2", name: "v4.2" };
 const actions = (): Record<string, Action> => {
-	const DEPTH = `${ours}/Depth.ssl`;
-	const [CHANGED, STAGED, NEW] = [file(DEPTH, null, "modified"), file(DEPTH, "modified", null), file(`${ours}/Snow.ssl`, null, "untracked")];
-	const [BOTH, SETTLED] = [file(DEPTH, null, "conflict"), file(DEPTH, null, "conflict", { twoTexts: true, settled: true })];
+	const DEPTH = `${ours}${folder}/Depth.ssl`;
+	// As they stand in the list: each says in whose.
+	const row = (path: string, staged: string | null, unstaged: string | null, more: object = {}) => file(path, staged, unstaged, { ...more, root: ours });
+	const [CHANGED, STAGED, NEW] = [row(DEPTH, null, "modified"), row(DEPTH, "modified", null), row(`${ours}${folder}/Snow.ssl`, null, "untracked")];
+	const [BOTH, SETTLED] = [row(DEPTH, null, "conflict"), row(DEPTH, null, "conflict", { twoTexts: true, settled: true })];
 	return {
-		stage: { files: [CHANGED], run: () => git.stage([CHANGED] as any), end: { git: ["gitStage Depth.ssl"], says: [] } },
-		"stage what is not saved": { files: [CHANGED], open: ":RETURN 1;\n", typed: true, run: () => git.stage([CHANGED] as any), end: { git: ["gitStage Depth.ssl"], says: ["Depth.ssl has unsaved changes: what is staged is what is saved."] } },
-		"stage what git refuses": { files: [CHANGED], git: { gitStage: () => Promise.reject(new Error("the index is locked")) }, run: () => git.stage([CHANGED] as any), end: { git: ["gitStage Depth.ssl"], says: ["! Not staged: the index is locked"] } },
-		"stage all": { files: [CHANGED, NEW], panel: true, run: () => panel().stageAll(), end: { git: ["gitStage Depth.ssl Snow.ssl"], says: [] } },
-		unstage: { files: [STAGED], run: () => git.unstage([STAGED] as any, ours), end: { git: ["gitUnstage Depth.ssl"], says: [] } },
-		"stage lines": { files: [CHANGED], open: ":RETURN 1;\n", run: () => git.stageSelection(false, { first: 1, last: 1, empty: true }), end: { git: ["gitStageParts Depth.ssl"], says: ["~Staged the change of Depth.ssl."] } },
-		"take one side": { files: [BOTH], open: ":RETURN 1;\n", run: () => git.takeSide(BOTH as any, "incoming"), end: { git: ["gitTakeSide Depth.ssl incoming"], says: ["~Depth.ssl is taken as it came in, and staged."] } },
-		"take one side over unsaved text": { files: [BOTH], open: ":RETURN 1;\n", typed: true, run: () => git.takeSide(BOTH as any, "current"), end: { git: ["gitTakeSide Depth.ssl current"], says: ["~Depth.ssl is kept as it was here, and staged."] } },
-		"open a conflict without marks": { files: [BOTH], run: () => git.openConflict(DEPTH), end: { git: ["gitTakeSide Depth.ssl current"], says: ["~Depth.ssl is kept as it was here, and staged."] } },
+		stage: { files: [CHANGED], run: () => git.stage([CHANGED] as any), end: { git: ["gitStage Depth.ssl ours"], says: [] } },
+		"stage what is not saved": { files: [CHANGED], open: ":RETURN 1;\n", typed: true, run: () => git.stage([CHANGED] as any), end: { git: ["gitStage Depth.ssl ours"], says: ["Depth.ssl has unsaved changes: what is staged is what is saved."] } },
+		"stage what git refuses": { files: [CHANGED], git: { gitStage: () => Promise.reject(new Error("the index is locked")) }, run: () => git.stage([CHANGED] as any), end: { git: ["gitStage Depth.ssl ours"], says: ["! Not staged: the index is locked"] } },
+		"stage all": { files: [CHANGED, NEW], panel: true, run: () => panel().stageAll(), end: { git: ["gitStage Depth.ssl Snow.ssl ours"], says: [] } },
+		unstage: { files: [STAGED], run: () => git.unstage([STAGED] as any, ours), end: { git: ["gitUnstage Depth.ssl ours"], says: [] } },
+		"stage lines": { files: [CHANGED], open: ":RETURN 1;\n", run: () => git.stageSelection(false, { first: 1, last: 1, empty: true }), end: { git: ["gitStageParts Depth.ssl ours"], says: ["~Staged the change of Depth.ssl."] } },
+		"take one side": { files: [BOTH], open: ":RETURN 1;\n", run: () => git.takeSide(BOTH as any, "incoming"), end: { git: ["gitTakeSide Depth.ssl incoming ours"], says: ["~Depth.ssl is taken as it came in, and staged."] } },
+		"take one side over unsaved text": { files: [BOTH], open: ":RETURN 1;\n", typed: true, run: () => git.takeSide(BOTH as any, "current"), end: { git: ["gitTakeSide Depth.ssl current ours"], says: ["~Depth.ssl is kept as it was here, and staged."] } },
+		"open a conflict without marks": { files: [BOTH], run: () => git.openConflict(DEPTH), end: { git: ["gitTakeSide Depth.ssl current ours"], says: ["~Depth.ssl is kept as it was here, and staged."] } },
 		"look at one side": { files: [BOTH], run: () => git.showSide(BOTH as any, "incoming"), end: { git: [], says: [] } },
 		"take one side everywhere": { files: [{ ...SETTLED, settled: false }], onDisk: MARKS, run: () => git.takeEverywhere(DEPTH, "current"), end: { git: [], says: ["No conflict is left in Depth.ssl."] } },
-		"stage what is settled": { files: [SETTLED], open: ":RETURN 1;\n", typed: true, status: { merging: "Merge side" }, run: () => git.stageSettled(DEPTH), end: { git: ["write Depth.ssl", "gitStage Depth.ssl"], says: [] } },
-		discard: { files: [CHANGED], open: ":RETURN 1;\n", typed: true, run: () => git.discard(CHANGED as any), end: { git: ["gitDiscard Depth.ssl"], says: [] } },
-		"discard a new file": { files: [NEW], run: () => git.discard(NEW as any), end: { git: ["gitDiscard Snow.ssl"], says: [] } },
-		"discard that git refuses": { files: [CHANGED], git: { gitDiscard: () => Promise.reject(new Error("the index is locked")) }, run: () => git.discard(CHANGED as any), end: { git: ["gitDiscard Depth.ssl"], says: ["! Not discarded: the index is locked"] } },
-		"discard all where git refuses one": { files: [CHANGED, NEW], git: { gitDiscard: (path) => (path === DEPTH ? Promise.reject(new Error("the index is locked")) : void files.disk.delete(path)) }, run: () => git.discardMany([CHANGED, NEW] as any), end: { git: ["gitDiscard Depth.ssl", "gitDiscard Snow.ssl"], says: ["! Some files were not discarded: Depth.ssl: the index is locked"] } },
-		"discard all": { files: [CHANGED, NEW], open: ":RETURN 1;\n", run: () => git.discardMany([CHANGED, NEW] as any), end: { git: ["gitDiscard Depth.ssl", "gitDiscard Snow.ssl"], says: [] } },
+		"stage what is settled": { files: [SETTLED], open: ":RETURN 1;\n", typed: true, status: { merging: "Merge side" }, run: () => git.stageSettled(DEPTH), end: { git: ["write Depth.ssl", "gitStage Depth.ssl ours"], says: [] } },
+		discard: { files: [CHANGED], open: ":RETURN 1;\n", typed: true, run: () => git.discard(CHANGED as any), end: { git: ["gitDiscard Depth.ssl ours"], says: [] } },
+		"discard a new file": { files: [NEW], run: () => git.discard(NEW as any), end: { git: ["gitDiscard Snow.ssl ours"], says: [] } },
+		"discard that git refuses": { files: [CHANGED], git: { gitDiscard: () => Promise.reject(new Error("the index is locked")) }, run: () => git.discard(CHANGED as any), end: { git: ["gitDiscard Depth.ssl ours"], says: ["! Not discarded: the index is locked"] } },
+		"discard all where git refuses one": { files: [CHANGED, NEW], git: { gitDiscard: (path) => (path === DEPTH ? Promise.reject(new Error("the index is locked")) : void files.disk.delete(path)) }, run: () => git.discardMany([CHANGED, NEW] as any), end: { git: ["gitDiscard Depth.ssl ours", "gitDiscard Snow.ssl ours"], says: ["! Some files were not discarded: Depth.ssl: the index is locked"] } },
+		"discard all": { files: [CHANGED, NEW], open: ":RETURN 1;\n", run: () => git.discardMany([CHANGED, NEW] as any), end: { git: ["gitDiscard Depth.ssl ours", "gitDiscard Snow.ssl ours"], says: [] } },
 		"show a change": { files: [CHANGED], run: () => git.showChange(CHANGED as any, false), end: { git: [], says: [] } },
 		"show a staged change": { files: [STAGED], run: () => git.showChange(STAGED as any, true), end: { git: [], says: [] } },
 		commit: { files: [STAGED], ...make, end: { git: ["gitCommit WL-7 gauge ours"], says: ["~Committed: WL-7 gauge (ccccccc)"] } },
-		"commit with nothing staged": { files: [CHANGED], ...make, end: { git: ["gitStage Depth.ssl", "gitCommit WL-7 gauge ours"], says: ["~Committed: WL-7 gauge (ccccccc)"] } },
-		"commit with a file not saved": { files: [STAGED], open: ":RETURN 1;\n", typed: true, ...make, end: { git: ["write Depth.ssl", "gitStage Depth.ssl", "gitCommit WL-7 gauge ours"], says: ["~Committed: WL-7 gauge (ccccccc)"] } },
+		"commit with nothing staged": { files: [CHANGED], ...make, end: { git: ["gitStage Depth.ssl ours", "gitCommit WL-7 gauge ours"], says: ["~Committed: WL-7 gauge (ccccccc)"] } },
+		"commit with a file not saved": { files: [STAGED], open: ":RETURN 1;\n", typed: true, ...make, end: { git: ["write Depth.ssl", "gitStage Depth.ssl ours", "gitCommit WL-7 gauge ours"], says: ["~Committed: WL-7 gauge (ccccccc)"] } },
 		"commit without what is not saved": { files: [STAGED], open: ":RETURN 1;\n", typed: true, choose: /what is saved/, ...make, end: { git: ["gitCommit WL-7 gauge ours"], says: ["~Committed: WL-7 gauge (ccccccc)"] } },
-		"commit a merge that was settled": { files: [SETTLED], status: { merging: "Merge side" }, ...make, end: { git: ["gitStage Depth.ssl", "gitCommit WL-7 gauge ours"], says: ["~Committed: WL-7 gauge (ccccccc)"] } },
-		"commit a merge with a file changed since": { files: [file(DEPTH, "modified", "modified")], status: { merging: "Merge side" }, ...make, end: { git: ["gitStage Depth.ssl", "gitCommit WL-7 gauge ours"], says: ["~Committed: WL-7 gauge (ccccccc)"] } },
+		"commit a merge that was settled": { files: [SETTLED], status: { merging: "Merge side" }, ...make, end: { git: ["gitStage Depth.ssl ours", "gitCommit WL-7 gauge ours"], says: ["~Committed: WL-7 gauge (ccccccc)"] } },
+		"commit a merge with a file changed since": { files: [file(DEPTH, "modified", "modified")], status: { merging: "Merge side" }, ...make, end: { git: ["gitStage Depth.ssl ours", "gitCommit WL-7 gauge ours"], says: ["~Committed: WL-7 gauge (ccccccc)"] } },
 		"commit a merge without that change": { files: [file(DEPTH, "modified", "modified")], status: { merging: "Merge side" }, choose: /without/, ...make, end: { git: ["gitCommit WL-7 gauge ours"], says: ["~Committed: WL-7 gauge (ccccccc)"] } },
 		"commit that git refuses": { files: [STAGED], git: { gitCommit: () => Promise.reject(new Error("the hook wants a ticket")) }, ...make, end: { git: ["gitCommit WL-7 gauge ours"], says: ["! Not committed. git said: the hook wants a ticket"] } },
 		"turn to the last commit": { files: [STAGED], run: () => startAmend(ours), end: { git: [], says: [] } },
@@ -200,8 +206,8 @@ const actions = (): Record<string, Action> => {
 		"pop the last stash": { choose: /^Pop/, run: () => commands.gitStashForRepo(ours), end: { git: [`gitStash pop stash@{0} ours {"id":"ccccccc"}`], says: ["~Done."] } },
 		"apply a stash": { choose: /^Apply/, run: () => commands.gitStashChoose(STASH as any, ours, false), end: { git: [`gitStash apply stash@{0} ours {"id":"ccccccc"}`], says: ["~Done."] } },
 		"drop a stash": { choose: /^Drop/, run: () => commands.gitStashChoose(STASH as any, ours, false), end: { git: [`gitStash drop stash@{0} ours {"id":"ccccccc"}`], says: ["Done."] } },
-		"stage all, asked where": { files: [CHANGED, NEW], panel: true, run: () => commands.gitPanelCommand("stage-all"), end: { git: ["gitStage Depth.ssl Snow.ssl"], says: [] } },
-		"unstage all, asked where": { files: [STAGED], panel: true, run: () => commands.gitPanelCommand("unstage-all"), end: { git: ["gitUnstage Depth.ssl"], says: [] } },
+		"stage all, asked where": { files: [CHANGED, NEW], panel: true, run: () => commands.gitPanelCommand("stage-all"), end: { git: ["gitStage Depth.ssl Snow.ssl ours"], says: [] } },
+		"unstage all, asked where": { files: [STAGED], panel: true, run: () => commands.gitPanelCommand("unstage-all"), end: { git: ["gitUnstage Depth.ssl ours"], says: [] } },
 		"commit, asked where": { files: [STAGED], panel: true, message: "WL-7 gauge", run: () => commands.gitPanelCommand("commit"), end: { git: ["gitCommit WL-7 gauge ours"], says: ["~Committed: WL-7 gauge (ccccccc)"] } },
 		"turn to the last commit, asked where": { files: [STAGED], panel: true, run: () => commands.gitLastCommitCommand("amend"), end: { git: [], says: [] } },
 		"undo the last commit, asked where": { run: () => commands.gitLastCommitCommand("undo"), end: { git: ["gitUndoCommit bbbbbbb ours"], says: ["~Undid “Last gauge”. Its changes are staged again."] } },
@@ -216,27 +222,33 @@ const actions = (): Record<string, Action> => {
 const CHANGES = /^(write|create|git(Stage|StageParts|Unstage|Commit|Amend|UndoCommit|Discard|TakeSide|Remote|Checkout|CheckoutAt|CreateBranch|Merge|MergeAbort|CherryPick|Revert|CreateTag|DeleteTag|PushTag|Stash|Init))$/;
 /** A folder that comes to the project, with a repository of its own. */
 const MORE = () => repo("/more", [file("/more/Gauge.ssl", "modified", null)]);
+/** The same of the folder that our files lie in: both repositories follow them, and in this one each has a change too. */
+const WITHIN = () => repo(`${ours}${folder}`, [file(`${ours}${folder}/Depth.ssl`, null, "modified"), file(`${ours}${folder}/Snow.ssl`, null, "modified")]);
 
 /** The project changes, as another window of the app says it: the repository goes, a folder comes, or another project is opened. */
 export function becomes(change: Change): Promise<void> {
-	project = change === "comes" ? [...project, MORE()] : change === "goes" ? project.filter((each) => each.root !== ours) : [repo("/other")];
+	project = change === "comes" ? [...project, folder ? WITHIN() : MORE()] : change === "goes" ? project.filter((each) => each.root !== ours) : [repo("/other")];
 	return handleRemoteWorkspaceChange(workspace(project), change === "left" ? "reset" : "mutation");
 }
 
 /** A call as it is written down in the table: paths from the repository on, the commits by their first letters, and of a text that is written or staged only the file. */
 const brief = (method: string, args: any[]) =>
-	[method, .../^(write|create|gitStageParts)$/.test(method) ? args.slice(0, 1) : args.flat()]
+	[method, .../^(write|create|gitStageParts)$/.test(method) ? args.filter((each, at) => !at || (method === "gitStageParts" && typeof each === "string")) : args.flat()]
 		.filter((each) => each !== undefined && each !== null && !(typeof each === "object" && !Object.keys(each).length))
 		.map((each) => (typeof each === "string" ? each : JSON.stringify(each)))
 		.join(" ")
+		.replaceAll(`${ours}${folder}/`, "")
 		.replaceAll(`${ours}/`, "")
 		.replaceAll(ours, "ours")
 		.replace(/\b([a-e])\1{39}\b/g, (whole) => whole.slice(0, 7));
 
 /** A folder comes to the project, the repository is taken out of it, or another project is opened. */
 export type Change = "comes" | "goes" | "left";
-/** `listed`: whether git has said what the folders are now by the time the answer is heard, or only says it after. */
-export type Round = { change: Change; place: Place; listed: "before" | "after" };
+/**
+ * `listed`: whether git has said what the folders are now by the time the answer is heard, or only says it after. `ofFiles`:
+ * the folder that comes is the one that our files lie in.
+ */
+export type Round = { change: Change; place: Place; listed: "before" | "after"; ofFiles?: true };
 export const rounds = (change: Change, ...places: Place[]): Round[] => places.flatMap((place) => (["before", "after"] as const).map((listed) => ({ change, place, listed })));
 /** The app with the project open: our repository, by itself or in the folder of another one, and what an action has to begin with. */
 export async function begin(action: Omit<Action, "run" | "end">, place: Place, alone = false) {
@@ -245,7 +257,7 @@ export async function begin(action: Omit<Action, "run" | "end">, place: Place, a
 	closeReview();
 	resetAll();
 	gitPanelStateForTest().seedForTest({}, [], null);
-	const [DEPTH, NEW] = [`${ours}/Depth.ssl`, `${ours}/Snow.ssl`];
+	const [DEPTH, NEW] = [`${ours}${folder}/Depth.ssl`, `${ours}${folder}/Snow.ssl`];
 	const around = repo("/rain", [file("/rain/Sums.ssl", "modified", null), file("/rain/Dry.ssl", null, "modified"), file("/rain/Frost.ssl", null, "conflict"), ...(place === "within" ? [file(ours, null, "untracked", { repository: true })] : [])]);
 	const mine = repo(ours, action.files, action.status);
 	project = place === "within" ? [around, mine] : alone ? [mine] : [mine, around];
@@ -281,6 +293,8 @@ export async function doing(action: Action, { change, place, listed }: Round, wa
 	const told: string[] = [];
 	const asked: string[] = [];
 	const since: string[] = [];
+	/** What git was asked or told of a file without the name of our repository. */
+	const unnamed: string[] = [];
 	/** How much of the two was before that. */
 	let [toldBefore, askedBefore] = [Infinity, Infinity];
 	/** What was said before the project changed. */
@@ -321,6 +335,8 @@ export async function doing(action: Action, { change, place, listed }: Round, wa
 	let going = true;
 	first.answers = counted((method, args) => {
 		if (!going || !/^git|^(read|write|create|sizes)$/.test(method)) return inner(method, args);
+		const named = args.flatMap((each) => (typeof each === "string" && each.startsWith("/") ? [each] : []));
+		if (/^git/.test(method) && !named.includes(ours) && (named.length || Array.isArray(args[0]))) unnamed.push(brief(method, args));
 		if (CHANGES.test(method) && !(method === "gitStash" && args[0] === "list")) note(told, brief(method, args));
 		const list = /^git(Repos|Status)$/.test(method);
 		if (held && list) askedAgain();
@@ -346,7 +362,7 @@ export async function doing(action: Action, { change, place, listed }: Round, wa
 	const now = snapshot(state);
 	const after = words();
 	return {
-		waits, changed, told, asked, since, after, toldSince: told.slice(toldBefore), askedSince: asked.slice(askedBefore),
+		waits, changed, told, asked, since, unnamed, after, toldSince: told.slice(toldBefore), askedSince: asked.slice(askedBefore),
 		said: [...before, ...after],
 		opened: !shownBefore && currentReviewSync() !== null,
 		conflicts: now.conflicts,
@@ -362,6 +378,7 @@ export const inTurn = (place: Place, only?: string): [string, Action][] => ((our
 /** Each of them, with the project changed at each place where it waits, one after another; and which of them do not come to what they should. */
 export async function wrong(round: Round, look: (now: Run, end: End, undisturbed: Run) => [is: unknown, should: unknown]): Promise<unknown[]> {
 	const found: unknown[] = [];
+	folder = round.ofFiles ? "/gauges" : "";
 	for (const [name, action] of inTurn(round.place)) {
 		const undisturbed = await doing(action, round);
 		if (!undisturbed.waits) found.push(`${name}: it waits for nothing`);

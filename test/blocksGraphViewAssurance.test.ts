@@ -3131,6 +3131,14 @@ describe("Cycle 3 Adversarial Runtime & Hardening Ratchets (C3-BG-01..C3-BG-12)"
 						flush();
 						expect(graphBridgeMod.activeGraphBridge()?.scriptsStale?.()).toBe(false);
 
+						// A folder that is another one since is told of by itself, with all scripts in it
+						pushEvent("folderReplaced", { path: rootSec });
+						await waitUntil(() => graphBridgeMod.activeGraphBridge()?.scriptsStale?.() === true);
+						expect(graphBridgeMod.activeGraphBridge()?.scriptsStale?.()).toBe(true);
+						graphBridgeMod.activeGraphBridge()!.refresh();
+						await waitUntil(() => graphBridgeMod.activeGraphBridge()?.scriptsStale?.() === false);
+						expect(graphBridgeMod.activeGraphBridge()?.scriptsStale?.()).toBe(false);
+
 						// Mark stale via scriptsCameTo when renaming a script away to a non-script (Main.ssl -> Main.txt), then close clears stale
 						await stateMod.scriptsCameTo(join(rootPrimary, "src", "Main.txt"), scriptPrimary, "file");
 						await waitUntil(() => graphBridgeMod.activeGraphBridge()?.scriptsStale?.() === true);

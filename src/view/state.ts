@@ -4296,7 +4296,8 @@ export const historyChanged = (() => {
 
 /**
  * Notifies Call Graph when a workspace SSL/DS script changes on disk via local save,
- * move/copy, removal, or WebSocket peer/watcher `fileChanged` (`C3-BG-Q1` Option A).
+ * move/copy, removal, or WebSocket peer/watcher `fileChanged` (`C3-BG-Q1` Option A), and
+ * with the folder's own path when a folder of the project was replaced, with all scripts in it.
  * Filters out `.ssl-studio/` scratch files, non-script docs/configs, external paths,
  * and stale events from earlier workspace epochs.
  */
@@ -4304,8 +4305,8 @@ export const scriptsChanged = (() => {
 	const listeners = new Set<(info: { path: string; epoch: number }) => void>();
 	return {
 		fire: (path: string, epoch = workspaceResetEpoch()) => {
-			if (!path || !isCallGraphScriptPath(path)) return;
 			const ws = snapshot(state).workspace;
+			if (!path || !(isCallGraphScriptPath(path) || workspaceFolders(ws).some((folder) => canonical(folder.path) === canonical(path)))) return;
 			if (!ws || epoch !== workspaceResetEpoch() || !isInsideWorkspace(path, ws)) return;
 			const payload = { path: canonical(path), epoch };
 			for (const l of listeners) l(payload);
@@ -4597,6 +4598,18 @@ function scheduleWatcherTreeRefresh(root: string | undefined, epoch = workspaceR
 }
 
 on("fileChanged", ({ path }) => fileChangedOnDisk(path, { deferTree: true }));
+/**
+ * Another folder stands in the place of one of the project, or none. Of what is in it no file is told of by itself: what was
+ * read of one is read again, as it is wanted. The language server is started anew by who tells this, and knows it from there.
+ */
+on("folderReplaced", ({ path }) => {
+	invalidateImageCache();
+	bumpPlanDocVersion();
+	scriptsChanged.fire(path);
+	void fileChangedOnDisk(path, { deferTree: true });
+	for (const own of ["settings.json", "project.toml"]) void fileChangedOnDisk(`${path}/.ssl-studio/${own}`, { deferTree: true });
+	const started = session.onReady(() => (started(), recheckPlans()));
+});
 on("historyChanged", ({ path }) => {
 	historyChanged.fire(path ? canonical(path) : "");
 });
@@ -4657,7 +4670,6 @@ export async function fileChangedOnDisk(changed: string, options?: { deferTree?:
 	const doc = docs.get(path);
 	// A folder that is moved or renamed is told of by its own name alone: what is open of it is looked at too.
 	if (!doc) for (const open of [...docs.keys()]) if (open !== path && isInside(path, open)) void fileChangedOnDisk(open, { deferTree: true });
-	if (workspaceFolders(curWs).some((folder) => canonical(folder.path) === path)) session.folderReplaced(path);
 	// The kinds of file the server asks to be told about.
 	const script = isScript(path);
 	const planCompanion = /\.plan\.md$/i.test(path);

@@ -257,7 +257,8 @@ export function createLspRoutes<Tab>() {
 			if (!message) return text;
 			if (!has(message.id)) {
 				if (message.method === "initialized") {
-					if (initializedSent) return null;
+					// One that comes before this server has answered is for the server before it, and would be taken for this one's.
+					if (initializedSent || initCached === null) return null;
 					initializedSent = true;
 				}
 				return text;
