@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { parseCsv } from "../src/shared/csv";
 import { ticketTemplate } from "../src/shared/projectDocs";
 import { criteriaOf, ticketsFromJson, ticketsFromTable, type ImportedTicket } from "../src/shared/ticketImport";
-import { changedSince, mergedTicket, signsOf, withComments } from "../src/shared/ticketMerge";
+import { changedHere, changedSince, mergedTicket, signsAfter, signsOf, withComments } from "../src/shared/ticketMerge";
 
 const ticket = (more: Partial<ImportedTicket> = {}): ImportedTicket => ({ key: "RGT-1", title: "Check lots", status: "To Do", related: [], description: "What to check.", ...more });
 const file = (of: ImportedTicket) => withComments(ticketTemplate(of), of.comments ?? []);
@@ -332,5 +332,60 @@ describe("an export after the first", () => {
 	});
 	test("leaves no word of a ticket in what is kept of it", () => {
 		expect(JSON.stringify(signsOf(first))).not.toMatch(/Check|lots|High|To Do/);
+	});
+	test("a part that an export does not hold keeps what an earlier one said of it", () => {
+		const { status: _, ...short } = { ...first, title: "Check the lots", description: "", acceptanceCriteria: undefined };
+		const known = signsAfter(signsOf(first), short, ["status", "description", "acceptanceCriteria"]);
+		expect(changedSince(first, known)).toEqual({ key: "RGT-1", title: "Check lots", related: [], description: "" });
+		expect(mergedTicket(worked, changedSince({ ...first, title: "Check the lots" }, known)).changes).toEqual([]);
+		expect(changedSince(first, signsAfter(undefined, short, ["description"])).description).toBe("What to check.");
+		// One that is there and empty says that there is none now: set again as it was, it is something new.
+		expect(changedSince(first, signsAfter(signsOf(first), short, ["description"])).status).toBe(first.status);
+	});
+	test("what an export has no column or field for is told of it, and what is only empty is not", () => {
+		const table = ticketsFromTable(parseCsv("Issue key,Summary,Due date,Labels,Description\nWL-1,Well 1,,dry,\nWL-2,Well 2,,,\n"));
+		expect(table.unsaid?.toSorted()).toEqual(["acceptanceCriteria", "blockedBy", "blocks", "comments", "parent", "priority", "related", "release", "source", "status", "type"]);
+		const json = ticketsFromJson([{ key: "WL-1", fields: { summary: "Well 1", status: { name: "Open" }, duedate: null, labels: [], issuelinks: [], comment: { comments: [] } } }, { key: "WL-2", fields: { summary: "Well 2", description: "Dip it.", parent: { key: "WL-1" } } }]);
+		expect(json.unsaid?.toSorted()).toEqual(["acceptanceCriteria", "priority", "release", "source", "type"]);
+	});
+	test("what was changed here since is named beside what the export changed, and only where an import is remembered", () => {
+		const asked = ticket();
+		const last = signsOf(asked);
+		const now = { ...asked, description: "What to check at noon." };
+		const here = file(asked).replace("status: To Do", "status: Done").replace("What to check.", "What to check, and when.");
+		expect(changedHere(file(asked), asked, last)).toEqual([]);
+		expect(changedHere(here, asked, last)).toEqual(["status Done", "description"]);
+		expect(mergedTicket(here, changedSince(now, last)).changes).toEqual(["description"]);
+		expect(changedHere(here, now, last)).toEqual(["status Done", "description"]);
+		// The text is as it came in: only the export has another one.
+		expect(changedHere(file(asked).replace("status: To Do", "status: Done").replaceAll("\n", "\r\n"), now, last)).toEqual(["status Done"]);
+		expect(changedHere(here, now, undefined)).toEqual([]);
+		// A field that both sides changed is said with both of its values where the difference is named.
+		const both = { ...asked, status: "In Review" };
+		expect(mergedTicket(here, changedSince(both, last)).changes).toEqual(["status: Done → In Review"]);
+		expect(changedHere(here, both, last)).toEqual(["description"]);
+	});
+	test("a description that was changed there and has no heading here is told, and comes in under one of its own", () => {
+		const asked = ticket();
+		const laid = file(asked).replace("## What is asked", "## The task");
+		const now = { ...asked, description: "What to check at noon." };
+		const merge = mergedTicket(laid, changedSince(now, signsOf(asked)), true);
+		expect(merge.changes).toEqual(['description, under a new "What is asked"']);
+		expect(merge.fieldsOnly).toBe(false);
+		expect(merge.text).toBe(laid.replace("## The task", "## What is asked\n\nWhat to check at noon.\n\n## The task"));
+		// Once it is there it is one as any other, and so it is where its words stand under another heading.
+		expect(mergedTicket(merge.text, changedSince({ ...asked, description: "Nothing." }, signsOf(now)), true).changes).toEqual(["description"]);
+		expect(mergedTicket(laid.replace("What to check.", "What to check at noon."), changedSince(now, signsOf(asked)), true).changes).toEqual([]);
+		// Of one that no import is remembered of, nobody knows that it was changed there: its words are left as they are.
+		expect(mergedTicket(laid, now).changes).toEqual([]);
+		// A ticket that has no heading at all, and one in the line endings of Windows.
+		const bare = "---\r\nticket: RGT-1\r\ntitle: Check lots\r\nstatus: To Do\r\n---\r\n\r\nMy own words.\r\n";
+		expect(mergedTicket(bare, changedSince(now, signsOf(asked)), true).text).toBe(`${bare}\r\n## What is asked\r\n\r\nWhat to check at noon.\r\n`);
+	});
+	test("criteria that are ticked are something changed here: they come in open", () => {
+		const two = ticket({ acceptanceCriteria: "* One reading\n* Two readings" });
+		const here = (mark: string) => ticketTemplate(two).replace(/- \[ \] What must[^\n]*/, `- [${mark}] One reading\n- [ ] Two readings`);
+		expect(changedHere(here(" "), two, signsOf(two))).toEqual([]);
+		expect(changedHere(here("x"), two, signsOf(two))).toEqual(["1 of 2 ticked"]);
 	});
 });

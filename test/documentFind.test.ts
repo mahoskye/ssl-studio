@@ -1,8 +1,10 @@
 // The document's find box (ADR 0032: the keys are those of VS Code), with only as much of a page as the box asks for.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { getSearchQuery, search, SearchQuery, setSearchQuery } from "@codemirror/search";
+import { closeSearchPanel, getSearchQuery, openSearchPanel, search, SearchQuery, setSearchQuery } from "@codemirror/search";
 import { EditorState } from "@codemirror/state";
-import { cmFindPanel, openFind } from "../src/view/editor/cmFindPanel";
+import { asTyped, findsOverLines, wasTyped } from "../src/view/editor/cmFindOverLines";
+import { cmFindPanel, matchCount, openFind } from "../src/view/editor/cmFindPanel";
+import { readOnlyModeFacet } from "../src/view/editor/cmFlow";
 
 class El {
 	name = "";
@@ -151,6 +153,62 @@ describe("the find box of a document", () => {
 		for (const run of box.listeners.input!) run({ target: box });
 		expect(box.rows).toBe(2);
 		expect(view.state.selection.main).toMatchObject({ from: 2, to: 11 });
+	});
+
+	test("in the reading view a blank is also the end of a wrapped line, and the bar keeps what was typed and which switches were pressed", () => {
+		const { view, at, bar } = open();
+		const doc = "The staff (cm) is\n  read at noon.\n\n> A well is\n> dipped at noontide";
+		const inView = (read: boolean) => (view.state = EditorState.create({ doc, extensions: [search({ literal: true }), readOnlyModeFacet.of(read), findsOverLines] }));
+		const box = at("search");
+		const [caseBtn, wordBtn, regexBtn] = ["Aa", "ab", ".*"].map((name) => bar.all().find((el) => el.textContent === name)! as any);
+		const all = (words: string) => {
+			box.value = words;
+			for (const run of box.listeners.input!) run({ target: box });
+			const found: string[] = [];
+			const cursor = getSearchQuery(view.state).getCursor(view.state);
+			for (let next = cursor.next(); !next.done; next = cursor.next()) found.push(doc.slice(next.value.from, next.value.to));
+			return found;
+		};
+		inView(true);
+		expect(all("(cm) IS read")).toEqual(["(cm) is\n  read"]);
+		expect(all("well is dipped")).toEqual(["well is\n> dipped"]);
+		expect(all("noon. A well")).toEqual([]);
+		expect(all("at noon")).toEqual(["at noon", "at noon"]);
+		wordBtn.listeners.click[0]();
+		expect(all("is read at noon")).toEqual(["is\n  read at noon"]);
+		expect(all("at noon")).toEqual(["at noon"]);
+		expect(all("aff (cm)")).toEqual([]);
+		caseBtn.listeners.click[0]();
+		expect(all("a well")).toEqual([]);
+		expect([caseBtn, wordBtn, regexBtn].map((each) => each.ariaPressed)).toEqual(["true", "true", "false"]);
+		// A pattern is looked for as it was written.
+		wordBtn.listeners.click[0]();
+		regexBtn.listeners.click[0]();
+		expect(all("is read")).toEqual([]);
+		expect(all("is\\s+read")).toEqual(["is\n  read"]);
+		regexBtn.listeners.click[0]();
+		inView(false);
+		expect(all("(cm) is read")).toEqual([]);
+	});
+
+	test("what is chosen over the end of a line is looked for as the reading view shows it, and with no switch that nobody pressed", () => {
+		const view: any = {
+			state: EditorState.create({ doc: "- The staff is\n  read (at noon)\n- The staff is read", extensions: [search({ literal: true }), readOnlyModeFacet.of(true), findsOverLines] }),
+			plugin: () => null,
+			dispatch: (...specs: any[]) => (view.state = view.state.update(...specs).state),
+		};
+		const count = () => matchCount(view.state, getSearchQuery(view.state)).of;
+		view.dispatch({ effects: setSearchQuery.of(wasTyped(new SearchQuery({ search: "the staff", literal: true }))) });
+		expect(getSearchQuery(view.state).regexp).toBe(true);
+		view.dispatch({ selection: { anchor: 6, head: 21 } });
+		openSearchPanel(view);
+		expect(asTyped(getSearchQuery(view.state))).toMatchObject({ search: "staff is read", regexp: false, wholeWord: false });
+		expect(count()).toBe(2);
+		view.dispatch({ selection: { anchor: 22, head: 27 } });
+		closeSearchPanel(view);
+		openSearchPanel(view);
+		expect(asTyped(getSearchQuery(view.state))).toMatchObject({ search: "(at n", regexp: false });
+		expect(count()).toBe(1);
 	});
 
 	test("Ctrl+Enter and Ctrl+Alt+Enter replace all", () => {

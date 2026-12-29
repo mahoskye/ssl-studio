@@ -2,6 +2,7 @@
 // and inline-formatting helpers used across cmLivePlugin.ts, cmLiveTable.ts,
 // cmLiveCallout.ts, cmKeymap.ts, and MarkdownLiveEditor.tsx.
 import { keptDrawnField, roomMade } from "./cmBoxState";
+import { readOnlyModeFacet } from "./cmFlow";
 import { getSearchQuery, searchPanelOpen } from "@codemirror/search";
 import { Annotation, Facet, StateEffect, StateField, type EditorState, type Text, type Transaction } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
@@ -19,6 +20,8 @@ import type { DocFile } from "../../shared/protocol";
 import { docs } from "../project";
 import { canonical, state as appState } from "../state";
 import { documentMarkdown, finishMarkdown, type NameResolver, type TicketRef } from "./markdownHtml";
+
+export { readOnlyModeFacet };
 
 export type HoverTarget =
 	| { kind: "href"; href: string; anchor: HTMLElement }
@@ -66,11 +69,6 @@ export type HistoryFallback = { undo(): boolean; redo(): boolean };
 
 export const historyFallbackFacet = Facet.define<HistoryFallback, HistoryFallback | null>({
 	combine: (values) => values[0] ?? null,
-});
-
-/** True when the unified CM6 view is in Read mode (never reveals raw Markdown syntax). */
-export const readOnlyModeFacet = Facet.define<boolean, boolean>({
-	combine: (values) => values.some(Boolean),
 });
 
 /** Effect dispatched whenever workspace `docs()` or broken-link status changes. */

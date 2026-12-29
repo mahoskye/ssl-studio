@@ -6,6 +6,7 @@ import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve,
 import { existsSync, lstatSync, realpathSync, rmSync, statSync } from "node:fs";
 import { IN_SETTINGS, type BackendApi, type BackendEvents, type GitActionResult, type HistoryStats, type Info, type KeptText, type LinkTo, type LspState, type NameIn, type SnapshotSource, type Workspace, type WorkspaceGitRepo } from "../shared/protocol";
 import { linkFile, linkWritten, ownLinkEdits, withLinkFiles } from "../shared/docLinks";
+import { pictureHabit } from "../shared/importedDocs";
 import { htmlToMarkdown, openTags } from "../shared/htmlToMarkdown";
 import { isWorkspaceFilePath, sameWorkspaceId } from "../shared/workspaceFile";
 import { byPath } from "../shared/gitStatus";
@@ -91,6 +92,34 @@ import { TerminalManager } from "./terminal";
 const IMPORT_MAX_BYTES = 20 * 1024 * 1024;
 const ALLOWED_IMPORT_EXTS = new Set([".docx", ".html", ".htm", ".md", ".markdown"]);
 const IMPORT_TYPES = [...ALLOWED_IMPORT_EXTS].map((ending) => ending.slice(1)).join(",");
+/** How many of a project's pages are looked at for how it keeps its pictures, those beside the new one first, and how large one may be. */
+const [MOST_PAGES, LARGEST_PAGE] = [400, 512 * 1024];
+
+type PicturePlace = { dir: string; link: (picture: string, page: string) => string };
+/** Where the pictures of a document go that is brought into `destDir`, and how its text shows one (ADR 0124). `named`: the folder that the settings have for them. */
+async function picturePlace(ws: WorkspaceCollection, destDir: string, named?: string): Promise<PicturePlace> {
+	// A folder of the project that is open as one of its own as well is of the project all the same.
+	const inProject = isInside(ws.root, destDir);
+	const home = inProject ? ws.primary : ws.ownerOf(destDir);
+	const slashes = (path: string) => path.split(sep).join("/");
+	const isBeside = (path: string) => Number(relative(destDir, dirname(path)) === "");
+	const docs = (inProject && (await readProject(home.path)).docs) || "docs";
+	// In a ticket the app writes links by name itself: how the project links is seen in its other pages.
+	const tickets = join(home.path, docs, "tickets");
+	const isPage = (path: string) => /\.(?:md|markdown)$/i.test(path) && (isInside(tickets, destDir) || !isInside(tickets, path));
+	const pages: { path: string; text: string }[] = [];
+	const found = [...home.files.files()].filter(isPage).sort((a, b) => isBeside(b) - isBeside(a));
+	for (const path of found.slice(0, MOST_PAGES)) {
+		const file = Bun.file(path);
+		if (file.size <= LARGEST_PAGE) pages.push({ path: slashes(path), text: await file.text().catch(() => "") });
+	}
+	const habit = await pictureHabit(pages, slashes(destDir), slashes(home.path), () => new Promise((done) => setImmediate(done)));
+	const dir = named || (habit.byName ? join(home.path, docs, "attachments") : resolve(habit.folder));
+	return {
+		dir: ws.assertWritable(dir),
+		link: (picture, page) => (habit.byName ? `![[${basename(picture)}]]` : `![](${linkWritten(slashes(relative(dirname(page), picture)))})`),
+	};
+}
 const WIN32_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:[. ]|$)/i;
 const WIN32_ILLEGAL_SEGMENT_RE = /[:*?"<>|]/;
 
@@ -2520,23 +2549,6 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			}
 
 			const destDir = ws.assertWritable(request.destDir);
-			const inPrimary = (() => {
-				try {
-					ws.primary.files.inside(destDir);
-					return true;
-				} catch {
-					return false;
-				}
-			})();
-			const destOwnerRoot = ws.ownerOf(destDir).path;
-			const resolveAttachDir = async (): Promise<string> => {
-				if (request.attachmentsDir) return ws.assertWritable(request.attachmentsDir);
-				if (inPrimary) {
-					const docsDir = (await readProject(ws.root)).docs || "docs";
-					return ws.assertWritable(join(ws.root, docsDir, "attachments"));
-				}
-				return ws.assertWritable(join(destOwnerRoot, "docs", "attachments"));
-			};
 			const kind: "docx" | "html" | "md" = ext === ".docx" ? "docx" : ext === ".html" || ext === ".htm" ? "html" : "md";
 			const rawStem = sanitizeImportStem(basename(src, extname(src)), "imported", 120);
 			const imgPrefix = sanitizeImportStem(rawStem, "imported", 64);
@@ -2566,9 +2578,9 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const rawText = kind === "docx" ? "" : decode(new Uint8Array(await Bun.file(src).arrayBuffer())).text;
 			if (disposed || workspace !== ws || ws.closed) return null;
 
-			let attachDir: string | null = null;
+			let pictures: PicturePlace | null = null;
 			if (docx && docx.images.length > 0) {
-				attachDir = await resolveAttachDir();
+				pictures = await picturePlace(ws, destDir, request.attachmentsDir);
 				if (disposed || workspace !== ws || ws.closed) return null;
 			} else if (kind === "html") {
 				let hasHtmlImages = false;
@@ -2579,7 +2591,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 					}
 				}
 				if (hasHtmlImages) {
-					attachDir = await resolveAttachDir();
+					pictures = await picturePlace(ws, destDir, request.attachmentsDir);
 					if (disposed || workspace !== ws || ws.closed) return null;
 				}
 			}
@@ -2608,27 +2620,24 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const runImportBody = async (writeTarget: (text: string) => Promise<unknown>) => {
 				if (docx) {
 					const parsed = docx;
-					let md = parsed.markdown;
-					if (parsed.images.length) {
-						const targetAttachDir = attachDir ?? (await resolveAttachDir());
-						if (disposed || workspace !== ws || ws.closed) return null;
+					let md = linksFromHere(parsed.markdown);
+					if (pictures) {
 						for (const img of parsed.images) {
 							if (disposed || workspace !== ws || ws.closed) return null;
 							const cleanImgBase = img.name.replace(/[\x00-\x1f\x7f]/g, "").replace(/[^A-Za-z0-9._-]+/g, "-");
 							const imgExt = extname(cleanImgBase);
 							const cleanImgStem = sanitizeImportStem(imgExt ? cleanImgBase.slice(0, -imgExt.length) : cleanImgBase, "image", 64);
 							const imgStem = sanitizeImportStem(`${imgPrefix}-${cleanImgStem}`, "image", 140);
-							const imgPath = reserveUniquePath(targetAttachDir, imgStem, imgExt, reservedImgs);
-							const finalName = basename(imgPath);
+							const imgPath = reserveUniquePath(pictures.dir, imgStem, imgExt, reservedImgs);
 							await ws.writeBytes(imgPath, img.bytes);
 							if (disposed || workspace !== ws || ws.closed) return null;
 							savedImages.push(imgPath);
-							md = md.split(`{{DOCX_IMG:${img.name}}}`).join(`![[${finalName}]]`);
+							md = md.split(`{{DOCX_IMG:${img.name}}}`).join(pictures.link(imgPath, destPath));
 						}
 					}
 					if (disposed || workspace !== ws || ws.closed) return null;
 					ws.assertWritable(destPath, "write");
-					await writeTarget(linksFromHere(md.endsWith("\n") ? md : `${md}\n`));
+					await writeTarget(md.endsWith("\n") ? md : `${md}\n`);
 					return { path: destPath, images: savedImages, kind: "docx" as const, ...(parsed.warnings?.length ? { warnings: parsed.warnings } : {}) };
 				}
 
@@ -2642,7 +2651,12 @@ export function createBackend(host: Host, initial?: string | string[]) {
 					};
 					let rewritten = "";
 					let lastIdx = 0;
-					let imgIdx = 0;
+					// The page's own links are turned before its pictures have theirs, which are written from the new page
+					// already: until then a word that the page does not have stands for each. Turned as well, a link led to the
+					// picture of that name beside the original.
+					let standIn = "picture-of-this-page";
+					while (rawText.includes(standIn)) standIn += "-";
+					const pictureLinks: string[] = [];
 					// Each `<img …>` up to its ">", looked for once. As the pattern `<img\b[^>]*>`, every "<img " of a page with
 					// no ">" left was read to the end of the page: 100 KB of them took seven seconds, 400 KB over a minute,
 					// and a save asked for in that time waited (the backend has one thread).
@@ -2653,29 +2667,28 @@ export function createBackend(host: Host, initial?: string | string[]) {
 						rewritten += rawText.slice(lastIdx, idx);
 						const srcMatch = DATA_SRC_RE.exec(tag);
 						if (srcMatch) {
-							const targetAttachDir = attachDir ?? (attachDir = await resolveAttachDir());
+							pictures ??= await picturePlace(ws, destDir, request.attachmentsDir);
 							if (disposed || workspace !== ws || ws.closed) return null;
 							const subtype = (srcMatch[2] ?? srcMatch[4] ?? srcMatch[6] ?? "png").toLowerCase();
 							const b64 = (srcMatch[3] ?? srcMatch[5] ?? srcMatch[7] ?? "").replace(/\s+/g, "");
 							const imgExt = EXT_MAP[subtype] ?? ".png";
-							const imgPath = reserveUniquePath(targetAttachDir, sanitizeImportStem(`${imgPrefix}-image-${++imgIdx}`, "image", 140), imgExt, reservedImgs);
+							const imgPath = reserveUniquePath(pictures.dir, sanitizeImportStem(`${imgPrefix}-image-${pictureLinks.length + 1}`, "image", 140), imgExt, reservedImgs);
 							const imgBytes = decodeBase64Capped(b64, IMPORT_MAX_BYTES, basename(imgPath));
 							await ws.writeBytes(imgPath, imgBytes);
 							if (disposed || workspace !== ws || ws.closed) return null;
 							savedImages.push(imgPath);
-							const relImg = linkWritten(relative(dirname(destPath), imgPath).split(sep).join("/"));
-							const updatedTag = `${tag.slice(0, srcMatch.index)}${srcMatch[1]}"${relImg}"${tag.slice(srcMatch.index + srcMatch[0].length)}`;
-							rewritten += updatedTag;
+							rewritten += `${tag.slice(0, srcMatch.index)}${srcMatch[1]}"${standIn}.${pictureLinks.length}."${tag.slice(srcMatch.index + srcMatch[0].length)}`;
+							pictureLinks.push(linkWritten(relative(dirname(destPath), imgPath).split(sep).join("/")));
 						} else {
 							rewritten += tag;
 						}
 						lastIdx = idx + tag.length;
 					}
 					rewritten += rawText.slice(lastIdx);
-					const md = htmlToMarkdown(rewritten);
+					const md = linksFromHere(htmlToMarkdown(rewritten)).replace(new RegExp(`${standIn}\\.(\\d+)\\.`, "g"), (_, nth: string) => pictureLinks[Number(nth)]!);
 					if (disposed || workspace !== ws || ws.closed) return null;
 					ws.assertWritable(destPath, "write");
-					await writeTarget(linksFromHere(md.endsWith("\n") ? md : `${md}\n`));
+					await writeTarget(md.endsWith("\n") ? md : `${md}\n`);
 					return { path: destPath, images: savedImages, kind: "html" as const };
 				}
 				if (disposed || workspace !== ws || ws.closed) return null;
@@ -2734,23 +2747,6 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const ws = need();
 			const bytes = decodeBase64Capped(request.base64, IMPORT_MAX_BYTES, request.fileName || "document.docx");
 			const destDir = ws.assertWritable(request.destDir);
-			const inPrimary = (() => {
-				try {
-					ws.primary.files.inside(destDir);
-					return true;
-				} catch {
-					return false;
-				}
-			})();
-			const destOwnerRoot = ws.ownerOf(destDir).path;
-			const resolveAttachDir = async (): Promise<string> => {
-				if (request.attachmentsDir) return ws.assertWritable(request.attachmentsDir);
-				if (inPrimary) {
-					const docsDir = (await readProject(ws.root)).docs || "docs";
-					return ws.assertWritable(join(ws.root, docsDir, "attachments"));
-				}
-				return ws.assertWritable(join(destOwnerRoot, "docs", "attachments"));
-			};
 			const ext = extname(request.fileName);
 			const rawStem = sanitizeImportStem(basename(request.fileName, ext), "imported", 120);
 			const imgPrefix = sanitizeImportStem(rawStem, "imported", 64);
@@ -2770,7 +2766,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 
 			// Read before anything is asked or touched, as in `importDocFile`: what is not a Word document fails here.
 			const parsed = parseDocxToMarkdown(bytes, request.fileName || "document.docx") as ReturnType<typeof parseDocxToMarkdown> & { warnings?: string[] };
-			const attachDir = parsed.images.length > 0 ? await resolveAttachDir() : null;
+			const pictures = parsed.images.length > 0 ? await picturePlace(ws, destDir, request.attachmentsDir) : null;
 			if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");
 
 			let destPath = baseDestPath;
@@ -2789,21 +2785,18 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const reservedImgs = new Set<string>();
 			const runDocxBody = async (writeTarget: (text: string) => Promise<unknown>) => {
 				let md = parsed.markdown;
-				if (parsed.images.length) {
-					const targetAttachDir = attachDir ?? (await resolveAttachDir());
-					if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");
+				if (pictures) {
 					for (const img of parsed.images) {
 						if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");
 						const cleanImgBase = img.name.replace(/[\x00-\x1f\x7f]/g, "").replace(/[^A-Za-z0-9._-]+/g, "-");
 						const imgExt = extname(cleanImgBase);
 						const cleanImgStem = sanitizeImportStem(imgExt ? cleanImgBase.slice(0, -imgExt.length) : cleanImgBase, "image", 64);
 						const imgStem = sanitizeImportStem(`${imgPrefix}-${cleanImgStem}`, "image", 140);
-						const imgPath = reserveUniquePath(targetAttachDir, imgStem, imgExt, reservedImgs);
-						const finalName = basename(imgPath);
+						const imgPath = reserveUniquePath(pictures.dir, imgStem, imgExt, reservedImgs);
 						await ws.writeBytes(imgPath, img.bytes);
 						if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");
 						savedImages.push(imgPath);
-						md = md.split(`{{DOCX_IMG:${img.name}}}`).join(`![[${finalName}]]`);
+						md = md.split(`{{DOCX_IMG:${img.name}}}`).join(pictures.link(imgPath, destPath));
 					}
 				}
 				if (disposed || workspace !== ws || ws.closed) throw new Error("workspace closed");

@@ -77,7 +77,10 @@ the JSON its API returns
   its description, a comment. Choose one to see the difference, then take it
   or keep yours. What you wrote in the ticket stays either way. The next
   export lists only what it says anew
-  ([ADR 0086](adr/0086-an-import-remembers-what-the-export-said.md)).
+  ([ADR 0086](adr/0086-an-import-remembers-what-the-export-said.md)), and
+  below the list how many tickets were changed only here. A ticket that you
+  laid out in another way gets a new description under a new "What is asked",
+  beside your own words.
 - **Comments come in** under "Comments in the ticket system", each with its
   time, and once however often you import. A comment without a day comes in
   as it stands

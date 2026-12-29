@@ -50,7 +50,7 @@ import {
 	titledOnce,
 } from "../shared/docExport";
 import { languageFor } from "../shared/languages";
-import { changedSince, mergedTicket, signOf, signsOf, withComments, type TicketMerge, type TicketSigns } from "../shared/ticketMerge";
+import { changedHere, changedSince, mergedTicket, signOf, signsAfter, withComments, type TicketMerge, type TicketSigns } from "../shared/ticketMerge";
 import { calledOutside, callsToNothing, changesDatabase, releaseContents, type CalledOutside, type ReleaseCall, type ReleaseContents, type TicketSource } from "../shared/releaseContents";
 import { CODE_FILE } from "../shared/callPath";
 import { allReleases, isForRelease, releasesOf, sharedRelease } from "../shared/releases";
@@ -79,7 +79,7 @@ import {
 	schemaMarkdownToSql,
 	sqlTablesToMarkdown,
 } from "../shared/sqlSchema";
-import { criteriaOf, importLeftOver, importSummary, ticketsFromJson, ticketsFromTable, type Imported, type ImportedTicket } from "../shared/ticketImport";
+import { criteriaOf, importLeftOver, importSummary, ticketsFromJson, ticketsFromTable, type Imported, type ImportedTicket, type TicketPart } from "../shared/ticketImport";
 import { parseTemplateFile } from "../shared/templater";
 import { manifestSummary, mergeManifest } from "../shared/manifest";
 import { buildDocNameIndex, docByName, lookupInIndex, namedLink, namesToFollow, withNames } from "../shared/namedLinks";
@@ -136,6 +136,7 @@ import { tasks, taskTally, toggleTask } from "../shared/tasks";
 import type { LinkMend } from "../shared/docChecks";
 import { exportedFence } from "../shared/markdownFences";
 import { bareNameTarget, isPictureName, linkFile, linkWritten, ownLinkEdits, rewriteHeadingReferences, withLinkFiles, type LinkEdit } from "../shared/docLinks";
+import { foldersOfPages, picturesSaid } from "../shared/importedDocs";
 import { byName } from "../shared/nameOrder";
 import { parsePlan, printPlan, isPlanPath } from "./plan/model";
 import { createFileWithText, docs, isMarkdown, statusesUsed } from "./project";
@@ -750,16 +751,16 @@ export async function importTickets(given?: string) {
 	const destPath = (ticket: ImportedTicket) =>
 		existingByKey.get(ticket.key.toLowerCase()) ??
 		(useFolders ? joinPath(areaFolder("tickets"), ticket.key, `${ticket.key}.md`) : joinPath(areaFolder("tickets"), `${ticket.key}.md`));
-	const counts = { made: 0, updated: 0, same: 0, kept: 0, skipped: read.skipped, pulls: read.pulls };
+	const counts = { made: 0, updated: 0, same: 0, own: 0, kept: 0, skipped: read.skipped, pulls: read.pulls };
 	/** The tickets taken that are finished with something open, each in a few words. */
 	const leftOpen: string[] = [];
 	let failed = 0;
 	const last = lastTakenIn();
 	/** Those whose signs are kept: what was taken, or answered with "Keep mine", is not asked about again until it changes there. */
-	const settled: { ticket: ImportedTicket; before?: string }[] = [];
+	const settled: TakenIn[] = [];
 	const unset = new Set<string>();
 	const unclosed = new Set<string>();
-	/** Those that are here and differ, in the order of the export. */
+	/** Those that are here and differ: the ones whose text does first, and else in the order of the export. */
 	const differ: TicketDifference[] = [];
 	for (const ticket of read.tickets) {
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
@@ -789,18 +790,21 @@ export async function importTickets(given?: string) {
 				await put(dest, withComments(fresh, ticket.comments ?? []), false);
 				if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 				counts.made++;
-				settled.push({ ticket });
+				// What an earlier export said of a ticket that is made anew has not come in with it.
+				settled.push({ ticket, unsaid: read.unsaid });
 				continue;
 			}
 			// A ticket that is again as it was before the last export was taken (another branch, a change discarded) has none of it.
-			const known = last[ticket.key.toLowerCase()];
-			const merge = mergedTicket(was, changedSince(ticket, known?.before === signOf(was) ? undefined : known));
+			const kept = last[ticket.key.toLowerCase()];
+			const known = kept?.before === signOf(was) ? undefined : kept;
+			const merge = mergedTicket(was, changedSince(ticket, known), Boolean(known));
+			const here = changedHere(was, ticket, known);
 			// What could not be compared is not known to be here, and is said again the next time.
 			const whole = !merge.unclosed && !merge.unset.length;
 			for (const field of merge.unset) unset.add(`${ticket.key} ${field}`);
 			if (merge.unclosed) unclosed.add(ticket.key);
-			if (merge.text === was) (counts.same++, whole && settled.push({ ticket }));
-			else differ.push({ key: ticket.key, title: ticket.title, path: dest, was, merge, settled: (before) => whole && keepTakenIn([{ ticket, before }]) });
+			if (merge.text === was) (here.length ? counts.own++ : counts.same++, whole && settled.push({ ticket, known, unsaid: read.unsaid }));
+			else differ.push({ key: ticket.key, title: ticket.title, path: dest, was, merge, here, settled: (before) => whole && keepTakenIn([{ ticket, known, unsaid: read.unsaid, before }]) });
 		} catch (e: any) {
 			if (!sameWorkspace(startRoot, startWsKey, startEpoch)) break;
 			failed++;
@@ -819,12 +823,12 @@ export async function importTickets(given?: string) {
 		notify(`Not compared, because the file's front matter is not closed (no closing ---): ${named.slice(0, 6).join(", ")}${named.length > 6 ? ` and ${named.length - 6} more` : ""}. Close it in the text.`, "error");
 	}
 	const told = () => notify(`${importSummary(counts)}${failed ? ` (${failed} failed)` : ""}${leftOpen.length ? ` ${leftOpen.join(" ")}` : ""}${importLeftOver(read, names || !(counts.made || counts.updated))}`, "info", counts.made > 1 ? { label: "Show them", run: () => void import("./commands").then((all) => all.runCommand("docs")) } : undefined);
-	if (differ.length) return settleDifferences(differ, counts, told, leftOpen);
-	if (counts.made || counts.same || !failed) told();
+	if (differ.length) return settleDifferences(differ.sort((a, b) => Number(a.merge.fieldsOnly) - Number(b.merge.fieldsOnly)), counts, told, leftOpen);
+	if (counts.made || counts.same || counts.own || !failed) told();
 	if (counts.made === 1 && read.tickets.length === 1) await openFile(destPath(read.tickets[0]!));
 }
 
-type TicketDifference = { key: string; title: string; path: string; was: string; merge: TicketMerge; /** It was taken or refused: what the export says now is known. */ settled: (before?: string) => void };
+type TicketDifference = { key: string; title: string; path: string; was: string; merge: TicketMerge; /** What was changed on this side meanwhile, each in a few words. */ here: string[]; /** It was taken or refused: what the export says now is known. */ settled: (before?: string) => void };
 
 const takenInKey = () => `ssl-studio.tickets-taken-in:${workspaceKey(state.workspace)}`;
 /** What each ticket said in the export it was last taken in from, on this computer: its signs, by its key. */
@@ -836,14 +840,14 @@ function lastTakenIn(): Record<string, TicketSigns> {
 		return {};
 	}
 }
-/** `before`: the text of the ticket that an export was taken into. */
-function keepTakenIn(tickets: readonly { ticket: ImportedTicket; before?: string }[]) {
+/** `known`: what was known of the ticket as it stood here; nothing of one that is new, or is again as it was before. `before`: the text of the ticket that an export was taken into. */
+type TakenIn = { ticket: ImportedTicket; known?: TicketSigns; unsaid?: readonly TicketPart[]; before?: string };
+function keepTakenIn(tickets: readonly TakenIn[]) {
 	if (!tickets.length) return;
 	const kept = lastTakenIn();
-	for (const { ticket, before } of tickets) {
-		const key = ticket.key.toLowerCase();
-		const sign = before === undefined ? kept[key]?.before : signOf(before);
-		kept[key] = { ...signsOf(ticket), ...(sign ? { before: sign } : {}) };
+	for (const { ticket, known, unsaid, before } of tickets) {
+		const sign = before === undefined ? known?.before : signOf(before);
+		kept[ticket.key.toLowerCase()] = { ...signsAfter(known, ticket, unsaid), ...(sign ? { before: sign } : {}) };
 	}
 	remember(takenInKey(), JSON.stringify(kept));
 }
@@ -853,7 +857,7 @@ function keepTakenIn(tickets: readonly { ticket: ImportedTicket; before?: string
  * review, to be taken or left; then the list is there again without it. Leaving the list keeps the rest as it is, and the
  * next import names them again; what was taken, or kept on purpose, it names only where the export has changed since.
  */
-async function settleDifferences(open: TicketDifference[], counts: { updated: number; kept: number }, told: () => void, leftOpen: string[] = []): Promise<void> {
+async function settleDifferences(open: TicketDifference[], counts: { updated: number; kept: number; own: number }, told: () => void, leftOpen: string[] = []): Promise<void> {
 	const startRoot = root();
 	const startWsKey = workspaceKey(state.workspace);
 	const startEpoch = workspaceResetEpoch();
@@ -871,13 +875,14 @@ async function settleDifferences(open: TicketDifference[], counts: { updated: nu
 				title: open.length === 1 ? "One ticket here differs from the export" : `${open.length} tickets here differ from the export`,
 				placeholder: "Choose one to see its difference. Esc leaves the rest as they are.",
 				items: [
-					...open.map((one) => ({ label: `${one.key}: ${one.title}`, value: one, icon: "split-horizontal" as const, description: `${one.merge.changes.join("; ")}${one.merge.leftOpen ? `; then ${one.merge.leftOpen}` : ""}`, keywords: `${one.key} ${one.title}` })),
+					...open.map((one) => ({ label: `${one.key}: ${one.title}`, value: one, icon: "split-horizontal" as const, description: `${one.merge.changes.join("; ")}${one.here.length ? `; here meanwhile: ${one.here.join(", ")}` : ""}${one.merge.leftOpen ? `; then ${one.merge.leftOpen}` : ""}`, keywords: `${one.key} ${one.title}` })),
 					// What these change is written whole in the list.
 					...(plain.length > 1
 						? [{ label: `Take the ${plain.length} where only fields differ`, value: "plain" as const, icon: "check" as const, description: plain.map((one) => one.key).join(", "), divide: true }]
 						: []),
 					...(open.length > 1 ? [{ label: `Keep mine for all ${open.length}`, value: "mine" as const, icon: "close" as const, description: "Not asked about again until the export says something new of them", divide: plain.length < 2 }] : []),
 				],
+				note: counts.own ? `${counts.own === 1 ? "1 other was" : `${counts.own} others were`} changed only here. The export says nothing new of ${counts.own === 1 ? "it" : "them"}.` : undefined,
 			})
 		: null;
 	if (!still()) return;
@@ -909,7 +914,7 @@ async function settleDifferences(open: TicketDifference[], counts: { updated: nu
 		original: picked.was,
 		proposed: picked.merge.text,
 		language: "markdown",
-		note: `Differs: ${picked.merge.changes.join("; ")}.`,
+		note: `Differs: ${picked.merge.changes.join("; ")}.${picked.here.length ? ` Changed here meanwhile: ${picked.here.join(", ")}.` : ""}`,
 		sides: { left: "Here", right: "With the export" },
 		acceptLabel: "Take",
 		rejectLabel: "Keep mine",
@@ -7712,6 +7717,27 @@ async function promptImportConflict(existingPath: string): Promise<"copy" | "ove
 
 export { isImportable };
 
+/** The folder for pictures that the settings name, in the folder of the workspace that a document goes to. Where they name none, the backend goes by the documents there. */
+export function picturesFolderNamed(destDir: string): string | undefined {
+	const named = state.settings.attachmentsFolder?.trim();
+	return named ? resolvePath(folderForPath(destDir)?.path ?? root(), named.replace(/\\/g, "/").replace(/^\/+/, "")) : undefined;
+}
+
+const importedIntoKey = () => `imported-into:${workspaceKey(state.workspace)}`;
+/**
+ * The folders a document can be brought into: those that hold the project's Markdown, the one used last and the fullest
+ * first, and then the ones this app makes, where they are there. `but` is offered already.
+ */
+async function importFolders(but: string | null): Promise<QuickPickOption<string>[]> {
+	const files = ((await backend.files().catch(() => null)) ?? []).filter((path) => isInside(root(), path)).map(fromRoot);
+	const found = foldersOfPages(files, { last: recall(importedIntoKey()), tickets: fromRoot(areaFolder("tickets")) });
+	const own = [docsFolder(), areaFolder("specs"), joinPath(areaFolder("knowledge"), "reference"), joinPath(schemaFolder(), "database")].map(fromRoot).filter((folder) => !found.some((each) => each.folder === folder));
+	const there = await Promise.all(own.map(async (folder) => files.some((path) => path.startsWith(`${folder}/`)) || (await backend.browse(wholePath(folder)).catch(() => null))?.there === true));
+	return [...found, ...own.filter((_, at) => there[at]).map((folder) => ({ folder, pages: 0 }))]
+		.map(({ folder, pages }) => ({ label: folder || baseName(root()), value: folder ? wholePath(folder) : root(), icon: "folder" as const, description: pages ? `${pages} ${pages === 1 ? "page" : "pages"}` : "No page yet" }))
+		.filter(({ value }) => !isPathReadOnly(value) && (!but || canonical(value) !== canonical(but)));
+}
+
 /**
  * Imports a legacy `.docx`, `.html`, or `.md` document into the workspace as Markdown,
  * with ADR 0009 conflict prompting, open-editor buffer sync, extracted Word images,
@@ -7753,29 +7779,32 @@ export async function importLegacyDoc(
 		if (!(await save(sourcePath)) || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 	}
 	const besideIt = isInsideWorkspace(sourcePath) ? dirName(sourcePath) : null;
-	let group = targetGroup;
+	const group = targetGroup;
 	let chosenDir: string | null = null;
 	if (!group) {
-		const picked = await quickPick<"docs" | "specs" | "knowledge" | "schema" | "beside" | "other">({
-			title: `Where does the Markdown of ${baseName(sourcePath)} go?`,
-			placeholder: "Choose its folder…",
-			searchable: false,
-			items: [
-				...(besideIt && !isPathReadOnly(besideIt) ? [{ label: `Beside ${baseName(sourcePath)}`, value: "beside" as const, icon: "folder" as const, detail: `${relativeTo(startRoot, besideIt).split("\\").join("/") || "."}/`, description: "The original stays where it is" }] : []),
-				{ label: "Docs", value: "docs", icon: "folder", detail: `${areaSaid("docs")}/`, description: "General project documentation" },
-				{ label: "Specs", value: "specs", icon: "file", detail: `${areaSaid("docs")}/specs/`, description: "Functional & technical specifications" },
-				{ label: "Knowledge (Reference)", value: "knowledge", icon: "note", detail: `${areaSaid("docs")}/knowledge/reference/`, description: "SOPs, runbooks, & architecture notes" },
-				{ label: "Schema (Database)", value: "schema", icon: "database", detail: `${areaSaid("schema")}/database/`, description: "Database & data contract docs" },
-				{ label: "Another folder…", value: "other", icon: "folder" as const, detail: "", description: "Look one up in the project" },
-			],
-		});
+		const OTHER = "\0other";
+		const title = `Where does the Markdown of ${baseName(sourcePath)} go?`;
+		const beside = besideIt && !isPathReadOnly(besideIt) ? besideIt : null;
+		const folders = await importFolders(beside);
+		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
+		const picked = beside || folders.length
+			? await quickPick<string>({
+					title,
+					placeholder: "Which folder? Type to filter…",
+					items: [
+						...(beside ? [{ label: `Beside ${baseName(sourcePath)}`, value: beside, icon: "folder" as const, detail: `${relativeTo(startRoot, beside).split("\\").join("/") || "."}/`, description: "The original stays where it is" }] : []),
+						...folders,
+						{ label: "Another folder…", value: OTHER, icon: "folder" as const, divide: true },
+					],
+				})
+			: OTHER;
 		if (!picked || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
-		if (picked === "beside") chosenDir = besideIt;
-		else if (picked === "other") {
-			const folder = await browsePath({ title: `Where does the Markdown of ${baseName(sourcePath)} go?`, mode: "folder", dir: besideIt ?? startRoot, verb: "Import into", within: foldersToBrowse() });
+		if (picked !== OTHER) chosenDir = picked;
+		else {
+			const folder = await browsePath({ title, mode: "folder", dir: besideIt ?? startRoot, verb: "Import into", within: foldersToBrowse() });
 			if (!folder || !sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 			chosenDir = folder.path;
-		} else group = picked;
+		}
 	}
 
 	const destDir =
@@ -7793,12 +7822,7 @@ export async function importLegacyDoc(
 		return;
 	}
 
-	// A document finds its pictures in its own folder of the workspace, not in another one.
-	const owner = folderForPath(destDir)?.path ?? startRoot;
-	const configuredAttach = state.settings.attachmentsFolder?.trim();
-	const attachmentsDir = configuredAttach
-		? resolvePath(owner, configuredAttach.replace(/\\/g, "/").replace(/^\/+/, ""))
-		: joinPath(canonical(owner) === canonical(startRoot) ? docsFolder() : joinPath(owner, "docs"), "attachments");
+	const attachmentsDir = picturesFolderNamed(destDir);
 
 	try {
 		let res = await backend.importDocFile({ sourcePath, destDir, attachmentsDir, onConflict: "prompt" });
@@ -7816,8 +7840,8 @@ export async function importLegacyDoc(
 		await syncImportedBuffer(res.path);
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return;
 		setState((s) => { s.treeVersion += 1; });
-		const imgNote = res.images.length ? ` (${res.images.length} ${res.images.length === 1 ? "image" : "images"} extracted)` : "";
-		notify(`Imported ${relativeTo(startRoot, res.path)} from ${res.kind.toUpperCase()}${imgNote}.`);
+		if (chosenDir && isInside(startRoot, destDir)) remember(importedIntoKey(), fromRoot(destDir));
+		notify(`Imported ${fromRoot(res.path)} from ${res.kind.toUpperCase()}${picturesSaid(res.images, fromRoot)}.`);
 		if (res.warnings?.length) {
 			notify(`${baseName(res.path)}: ${res.warnings.join(" ")}`);
 		}
@@ -7852,15 +7876,8 @@ export async function importDocxDrop(options: {
 		notify("Cannot import into a read-only workspace folder.", "error");
 		return null;
 	}
-	const configuredAttach = state.settings.attachmentsFolder?.trim();
-	const defaultAttach = configuredAttach
-		? resolvePath(startRoot, configuredAttach.replace(/\\/g, "/").replace(/^\/+/, ""))
-		: joinPath(docsFolder(), "attachments");
-	const fallbackAttach = joinPath(options.destDir, "attachments");
-	// Defer attachmentsDir read-only enforcement to the backend so image-free `.docx` drops still succeed
-	// even when `attachments/` is read-only; image-bearing drops reject cleanly before writing disk.
-	const attachmentsDir =
-		options.attachmentsDir ?? (isPathReadOnly(defaultAttach) && !isPathReadOnly(fallbackAttach) ? fallbackAttach : defaultAttach);
+	// That it can be written to is asked by the backend, and only of a document with pictures.
+	const attachmentsDir = options.attachmentsDir ?? picturesFolderNamed(options.destDir);
 
 	try {
 		let res = await backend.importDocxBytes({
@@ -7890,8 +7907,7 @@ export async function importDocxDrop(options: {
 		await syncImportedBuffer(res.path);
 		if (!sameWorkspace(startRoot, startWsKey, startEpoch)) return null;
 		setState((s) => { s.treeVersion += 1; });
-		const imgNote = res.images.length ? ` (${res.images.length} ${res.images.length === 1 ? "image" : "images"} extracted)` : "";
-		notify(`Imported ${relativeTo(startRoot, res.path)}${imgNote}.`);
+		notify(`Imported ${fromRoot(res.path)}${picturesSaid(res.images, fromRoot)}.`);
 		if (res.warnings?.length) {
 			notify(`${baseName(res.path)}: ${res.warnings.join(" ")}`);
 		}

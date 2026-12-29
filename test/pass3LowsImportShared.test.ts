@@ -562,9 +562,9 @@ describe("2. Word import: only pictures the app shows are taken out of a documen
 		try {
 			const bytes = zip([...only(documentXml(body)), ...media()]);
 			const result = await backend.api.importDocxBytes({ fileName: "Hostile.docx", base64: Buffer.from(bytes).toString("base64"), destDir: join(ws, "docs") });
-			expect(readdirSync(join(ws, "docs")).sort()).toEqual(["Hostile.md", "attachments"]);
-			expect(readdirSync(join(ws, "docs", "attachments")).sort()).toEqual(["Hostile-Photo-2.JPG", "Hostile-image1.png"]);
-			expect(readFileSync(result.path, "utf8")).toBe("Before ![[Hostile-image1.png]]![[Hostile-Photo-2.JPG]] after\n");
+			expect(readdirSync(join(ws, "docs")).sort()).toEqual(["Hostile.md", "images"]);
+			expect(readdirSync(join(ws, "docs", "images")).sort()).toEqual(["Hostile-Photo-2.JPG", "Hostile-image1.png"]);
+			expect(readFileSync(result.path, "utf8")).toBe("Before ![](images/Hostile-image1.png)![](images/Hostile-Photo-2.JPG) after\n");
 			expect(result.warnings).toEqual(["Left out 4 embedded file(s) that are not pictures SSL Studio shows: image1.html, x.svg, chart.emf, plain."]);
 		} finally {
 			backend.dispose();

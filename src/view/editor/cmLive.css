@@ -980,6 +980,16 @@
 	text-indent: calc(-0.5 * var(--md-list-lead, 0ch));
 }
 
+/* The end of a line that is not seen in the reading view: a blank between two words, and none where the drawn line ends. */
+.cm-md-soft-break {
+	white-space: normal;
+}
+
+/* What is chosen over it is drawn by CodeMirror a line of the file at a time, and the blank between the two is left out. */
+.cm-md-soft-break-chosen .cm-md-soft-break {
+	background: color-mix(in srgb, var(--editor-accent, var(--accent)) 24%, transparent);
+}
+
 /* The marker as it is written, in the room of the drawn one. */
 .cm-md-list-lead-raw,
 .cm-md-list-mark-raw {

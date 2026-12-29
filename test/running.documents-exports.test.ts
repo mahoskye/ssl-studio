@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { inflateRawSync } from "node:zlib";
-import { inApp } from "./runningApp";
+import { inApp, type RunningApp } from "./runningApp";
 import { WELLS } from "./runningProject";
 
 const lf = (...lines: string[]) => lines.map((line) => `${line}\n`).join("");
@@ -25,18 +25,18 @@ function unpacked(file: string): Map<string, Buffer> {
 	}
 	return found;
 }
-/** The day it is here, as the app writes it. A test may begin on one and end on the next. */
-const day = () => new Date().toLocaleDateString("sv");
+/** The day it is where the app runs: Bun's tests have the one in Greenwich. A test may begin on one and end on the next. */
+const day = (app: RunningApp) => app.measure<string>("new Date().toLocaleDateString('sv')");
 const paragraphs = (xml: string) => [...xml.matchAll(/<w:p[ >].*?<\/w:p>/gs)].map(([one]) => [...one.matchAll(/<w:t[^>]*>([^<]*)<|<w:br\/>/g)].map((each) => each[1] ?? "\n").join("")).filter((each) => each.trim());
 
 test("a document is exported to Word whole, with its formula and its picture, and comes back as a copy beside the first", inApp(setUp, async (app) => {
-	const days = [day()];
+	const days = [await day(app)];
 	await app.open("round.md");
 	await app.command("Export as Word");
 	await app.sees('combobox "File name" (expanded, = "round.docx"');
 	await app.keys("enter");
 	await app.until("it is written", async () => (await app.front()).notices.join() === "Saved Word document to docs/exports/round.docx.");
-	days.push(day());
+	days.push(await day(app));
 	const word = unpacked(app.path("docs/exports/round.docx"));
 	const said = paragraphs(word.get("word/document.xml")!.toString());
 	const exported = said[1]!;
@@ -47,17 +47,19 @@ test("a document is exported to Word whole, with its formula and its picture, an
 	await app.sees("Import a document");
 	await app.type("docs/exports/round.docx");
 	await app.keys("enter");
-	await app.click("General project documentation");
+	await app.click(await app.in("[role=dialog]", "docs 1 page"));
 	await app.sees("docs/round.md already exists.");
-	expect(existsSync(app.path("docs/attachments"))).toBe(false);
+	expect(app.there("docs/round-image1.png")).toBe(false);
 	await app.click("Save as copy");
 	await app.sees(/tab "round-2\.md".*\(selected\)/);
-	await app.until("it says so", async () => (await app.front()).notices.includes("Imported docs/round-2.md from DOCX (1 image extracted)."));
+	await app.until("it says so", async () => (await app.front()).notices.includes("Imported docs/round-2.md from DOCX, with 1 picture in docs."));
 	// What stands between, the code, comes back as a table of one cell (R28).
 	const back = app.disk("docs/round-2.md");
-	expect(back).toStartWith(lf("# The round", "", exported, "", "| Status | draft |", "| --- | --- |", "", "Before **it** and the list.", "", "`q = v A`", "", "- one", "  1. deep", "", "| Well | Depth |", "| --- | --- |", "| W-01 | 12.5 |", "| W-02 |  |", "", "![[round-image1.png]]", ""));
+	expect(back).toStartWith(lf("# The round", "", exported, "", "| Status | draft |", "| --- | --- |", "", "Before **it** and the list.", "", "`q = v A`", "", "- one", "  1. deep", "", "| Well | Depth |", "| --- | --- |", "| W-01 | 12.5 |", "| W-02 |  |", "", "![](round-image1.png)", ""));
 	expect(back).toEndWith("\n\nAfter.\n");
-	expect(readFileSync(app.path("docs/attachments/round-image1.png")).equals(MILL)).toBe(true);
+	// The page beside it has its picture there.
+	expect(readFileSync(app.path("docs/round-image1.png")).equals(MILL)).toBe(true);
+	expect(existsSync(app.path("docs/attachments"))).toBe(false);
 	await app.until("the picture is drawn", async () => app.measure<boolean>("[...document.querySelectorAll('.cm-content img')].some((each) => each.naturalWidth === 40)"));
 	expect(app.disk("docs/round.md")).toBe(ROUND);
 }));

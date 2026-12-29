@@ -228,7 +228,7 @@ export const making = { model: createFakeModel as (text: string, lang: string, u
 export const dialogs = {
 	ask: (() => null) as (prompt: string, initial?: string) => Promise<string | null> | string | null,
 	choose: (() => null) as (prompt: string, options?: string[]) => Promise<string | null> | string | null,
-	quickPick: (() => null) as (options: { title?: string; items: { label: string; value: any; detail?: string }[] }) => any,
+	quickPick: (() => null) as (options: { title?: string; items: { label: string; value: any; detail?: string; description?: string }[] }) => any,
 };
 /**
  * Puts the stand-ins for Monaco and the dialogs in place. Bun binds a replaced module anew for every test file that

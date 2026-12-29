@@ -351,7 +351,7 @@ let reconcileExplorerWorkspace: (typeof import("../src/view/panels/Explorer"))["
 let renameFile: (typeof import("../src/view/panels/Explorer"))["renameFile"];
 let resetExplorerWorkspaceState: (typeof import("../src/view/panels/Explorer"))["resetExplorerWorkspaceState"];
 let resizeOpenEditorsHeight: (typeof import("../src/view/panels/Explorer"))["resizeOpenEditorsHeight"];
-let resolveDropAttachmentsDir: (typeof import("../src/view/panels/Explorer"))["resolveDropAttachmentsDir"];
+let picturesFolderNamed: (typeof import("../src/view/projectDocs"))["picturesFolderNamed"];
 let retargetScopedFolder: (typeof import("../src/view/panels/Explorer"))["retargetScopedFolder"];
 let sanitizeDropName: (typeof import("../src/view/panels/Explorer"))["sanitizeDropName"];
 let setWorkspaceSectionOpen: (typeof import("../src/view/panels/Explorer"))["setWorkspaceSectionOpen"];
@@ -497,7 +497,7 @@ beforeAll(async () => {
 	renameFile = expMod.renameFile;
 	resetExplorerWorkspaceState = expMod.resetExplorerWorkspaceState;
 	resizeOpenEditorsHeight = expMod.resizeOpenEditorsHeight;
-	resolveDropAttachmentsDir = expMod.resolveDropAttachmentsDir;
+	picturesFolderNamed = (await import("../src/view/projectDocs")).picturesFolderNamed;
 	retargetScopedFolder = expMod.retargetScopedFolder;
 	sanitizeDropName = expMod.sanitizeDropName;
 	setWorkspaceSectionOpen = expMod.setWorkspaceSectionOpen;
@@ -1039,11 +1039,19 @@ describe("B6, B8, B9 & Path/Drop Helpers [REQ-05][REQ-07][REQ-08][REQ-09][KNOB-0
 		const win1252Html = new Uint8Array([...Buffer.from("<p>Caf"), 0xe9, ...Buffer.from("</p>")]);
 		expect(htmlToMarkdown(decodeDroppedText(win1252Html))).toContain("Café");
 
-		// KNOB-06 behavioral: resolveDropAttachmentsDir honors custom setting, project.docs, and default docs/attachments
-		expect(resolveDropAttachmentsDir("/w/app", "assets/uploads", "docs")).toBe("/w/app/assets/uploads");
-		expect(resolveDropAttachmentsDir("/w/app", "/media\\img", "docs")).toBe("/w/app/media/img");
-		expect(resolveDropAttachmentsDir("/w/app", "", "handbook")).toBe("/w/app/handbook/attachments");
-		expect(resolveDropAttachmentsDir("/w/app", undefined, undefined)).toBe("/w/app/docs/attachments");
+		// KNOB-06 behavioral: the folder that the settings name is one of the folder of the workspace that is dropped into; with none, the backend goes by the pages there.
+		setState((s) => {
+			s.workspace = { root: "/w/app", name: "app", folders: [{ path: "/w/app", name: "app", primary: true }, { path: "/w/rivers", name: "rivers" }] } as any;
+		});
+		const named = (folder: string | undefined, into: string) => {
+			setState((s) => void ((s.settings as any).attachmentsFolder = folder));
+			flush();
+			return picturesFolderNamed(into);
+		};
+		expect(named("assets/uploads", "/w/app/docs")).toBe("/w/app/assets/uploads");
+		expect(named("/media\\img", "/w/rivers/docs")).toBe("/w/rivers/media/img");
+		expect(named("", "/w/app/docs")).toBeUndefined();
+		expect(named(undefined, "/w/app/docs")).toBeUndefined();
 	});
 });
 
@@ -2558,12 +2566,12 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-5..C3-10)", () => {
 
 		const origAsk = explorerPrompts.ask;
 		try {
-			// 1. Dropping .docx into Secondary root uses Secondary's docs/attachments (NOT Primary's custom project.docs)
+			// 1. Dropping .docx into Secondary root uses the attachments folder of Secondary, where the settings name one
 			rpcHandlers.list = () => [];
 			rpcHandlers.sizes = () => ({});
 			rpcHandlers.importDocxBytes = (req: any) => {
 				docxCalls.push(req);
-				return { path: `${req.destDir}/${req.fileName.replace(/\.docx$/i, ".md")}`, images: [] };
+				return { path: `${req.destDir}/${req.fileName.replace(/\.docx$/i, ".md")}`, images: [`${req.destDir}/images/Spec-image1.png`], warnings: ["Left out 1 text box."] };
 			};
 			rpcHandlers.write = (p: string) => {
 				written.push(p);
@@ -2584,7 +2592,7 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-5..C3-10)", () => {
 					],
 				};
 				s.project = { path: "/w/primary/.ssl-studio/project.toml", docs: "custom-docs", specs: "specs", plans: "plans", tickets: "tickets", schema: "schema" } as any;
-				s.settings = structuredClone(DEFAULT_SETTINGS);
+				s.settings = { ...structuredClone(DEFAULT_SETTINGS), attachmentsFolder: "media" };
 				s.groups = [{ tabs: [], active: null }];
 				s.activeGroup = 0;
 				s.messages = [];
@@ -2594,7 +2602,8 @@ describe("Cycle 3 Adversarial QA View Ratchets (C3-5..C3-10)", () => {
 			const docxFile = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], "Spec.docx");
 			await importExternalFiles([docxFile], "/w/secondary/notes");
 			expect(docxCalls).toHaveLength(1);
-			expect(docxCalls[0].attachmentsDir).toBe("/w/secondary/docs/attachments");
+			expect(docxCalls[0].attachmentsDir).toBe("/w/secondary/media");
+			expect(state.messages.map((each) => each.text)).toEqual(["Imported notes/Spec.md, with 1 picture in notes/images.", "Spec.md: Left out 1 text box."]);
 			expect(historyEvents).toContain("/w/secondary/notes/Spec.md");
 
 			// 2. Dropping text file when target folder is removed mid-backend.list MUST abort before backend.write!
