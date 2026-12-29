@@ -394,6 +394,7 @@ export function DebugConsole() {
 													<button
 														type="button"
 														class="debug-mini-btn"
+														data-steps=""
 														disabled={gridPage() <= 0}
 														aria-label="Previous result page"
 														onClick={() => setGridPage((p) => Math.max(0, p - 1))}
@@ -406,6 +407,7 @@ export function DebugConsole() {
 													<button
 														type="button"
 														class="debug-mini-btn"
+														data-steps=""
 														disabled={gridPage() >= totalPages() - 1}
 														aria-label="Next result page"
 														onClick={() => setGridPage((p) => Math.min(totalPages() - 1, p + 1))}

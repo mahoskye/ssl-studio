@@ -216,7 +216,8 @@ test("Reset All Defaults gives the shortcuts back after a question, and leaves t
 	expect(JSON.parse(says(own(app)))).toEqual(OWN_KEYS);
 	await app.click("Reset All Defaults");
 	await app.sees("Reset all customized Global, Code Editor, and Markdown shortcuts back to defaults?");
-	await app.keys("enter");
+	// The question opens on "Cancel": it throws something away.
+	await app.click("Reset shortcuts");
 	await written(app, own(app), '{\n  "fontSize": 15\n}\n');
 	await keyed(app, "mod+/");
 	await app.saved("src/Wells/Depths.ssl", COMMENTED);

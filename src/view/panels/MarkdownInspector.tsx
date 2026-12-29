@@ -2838,6 +2838,7 @@ export function MarkdownInspector() {
 											<button
 												type="button"
 												class="md-usage-filter-clear"
+												data-clears-filter=""
 												title="Clear filter"
 												aria-label="Clear filter"
 												onClick={() => setUsageFilter("")}

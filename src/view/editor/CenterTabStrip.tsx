@@ -2,7 +2,7 @@
 // Diff Review, Projects switcher) so open document tabs stay one click away
 // inside the same framed Folio Bento island (ADR 0027).
 import { shownPath } from "../../shared/osWords";
-import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onFlush, onSettled, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { submenuOrInline, type RowMenuEntry } from "../../shared/contextMenu";
 import { createMiddleCloseTracker } from "../../shared/middleClickGuard";
@@ -10,9 +10,10 @@ import { joinPath } from "../../shared/paths";
 import { othersOf, rightOf } from "../../shared/tabOrder";
 import { FileMark } from "../FileMark";
 import { Icon, type IconName } from "../Icon";
+import { afterPress } from "../keyboardHome";
 import { shellKeysLabel } from "../keys";
 import { chooseFromMenu } from "../panels/RowMenu";
-import { canonical, closeTab, displayName, isInsideWorkspace, isPathReadOnly, isUntitled, keepTab, newUntitled, notify, setState, state, togglePin, workspaceResetEpoch } from "../state";
+import { canonical, closeTab, displayName, focusEditor, isInsideWorkspace, isPathReadOnly, isUntitled, keepTab, newUntitled, notify, setState, state, togglePin, workspaceResetEpoch } from "../state";
 import { closeComparison, closeReplaceableReview, review } from "./Review";
 import { tabLabels, tabSaid } from "./tabs";
 
@@ -181,6 +182,8 @@ export function CenterTabStrip(props: {
 			const g = s.groups[s.activeGroup];
 			if (g) g.active = path;
 		});
+		// On into the file, as with any tab. The mouse is still down on this row, which is gone by then.
+		onFlush(() => afterPress(focusEditor));
 	};
 
 	const openTabMenu = async (path: string, at: { x: number; y: number }) => {
@@ -237,6 +240,7 @@ export function CenterTabStrip(props: {
 				<Show when={canScrollLeft() || canScrollRight()}>
 					<button
 						class="tabs-scroll-btn"
+						data-steps=""
 						disabled={!canScrollLeft()}
 						title="Scroll tabs left"
 						aria-label="Scroll tabs left"
@@ -433,6 +437,7 @@ export function CenterTabStrip(props: {
 				<Show when={canScrollLeft() || canScrollRight()}>
 					<button
 						class="tabs-scroll-btn"
+						data-steps=""
 						disabled={!canScrollRight()}
 						title="Scroll tabs right"
 						aria-label="Scroll tabs right"

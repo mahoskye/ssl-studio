@@ -180,6 +180,8 @@ Append-only log of changes from the initial design.
 | `2026-12-28` | First line of a file | Took a comment | A card keeps its comments there too, and stays under the header of the file (`REQ-06`). |
 | `2026-12-28` | Head of a class | Was stepped past | No procedure and no region goes above `:CLASS`, by key or by mouse (`REQ-06`). |
 | `2026-12-28` | Arrow of a card | Took the keyboard | After a click on it the keys go on in the cards, as after one on the card (`REQ-08`). |
+| `2026-12-28` | New or moved card | Keyboard on a button | The cards have the keyboard, and `Ctrl+Z` takes back what was done (`REQ-08`). |
+| `2026-12-28` | Shapes put away | Keyboard on a shape | The button that brings the shapes back has the keyboard (`REQ-20`). |
 
 ## 6. Verification & Traceability
 

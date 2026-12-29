@@ -342,6 +342,11 @@ Append-only log of changes from the initial design.
 | `2026-12-28` | Second press at once | Staged nothing | After a part is staged, the button is back when the next change is known (`REQ-27`). |
 | `2026-12-29` | Merge, at once | Did not ask which | It waits until git has said which repositories there are, and asks (`REQ-34`). |
 | `2026-12-29` | Git on Windows | Slow to start | Each git opened a console of its own: half as long again. It has none now. |
+| `2026-12-28` | Staged by a key | Went to the group | The next changed file has the keyboard, and one press too many opens nothing (`REQ-04`). |
+| `2026-12-28` | Ctrl+Enter to commit | Lost after a command | It commits also right after a command from the palette (`REQ-05`). |
+| `2026-12-28` | Message, a command | First blank was lost | Back in the message, a blank and a new line are typed at once (`REQ-05`). |
+| `2026-12-28` | Branch chosen | List opened again | A second Enter does not open the list of branches once more (`REQ-08`). |
+| `2026-12-28` | Change staged | Button had the keys | The text of the comparison has the keyboard, at the next change (`REQ-27`). |
 
 ## 6. Verification & Traceability
 

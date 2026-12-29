@@ -396,6 +396,14 @@ and crash recovery.
 | `2026-12-28` | Lines that lead on | Gone when typed | They stay under what fits and take the words along to the next list or box (`REQ-09`, ADR 0126). |
 | `2026-12-28` | Ctrl+Cmd on a Mac | Refused, untrue | The code editor's shortcuts take both; for the window's it says why not (`REQ-13`). |
 | `2026-12-28` | Editor's Ctrl+Cmd | Not in Settings | These keys are listed, and one is taken from its command only after a question (`REQ-13`). |
+| `2026-12-28` | What had it is gone | Keyboard on nothing | One rule brings the keyboard back at once, to where one was (`CTR-08`, ADR 0121). |
+| `2026-12-28` | Enter a second time | Pressed another one | For a second it does nothing on what one was led to, but for a row or cell to open (`CTR-08`). |
+| `2026-12-28` | Side put away | Always to the editor | It goes to where it was before that side or the panel below had it (`REQ-03`). |
+| `2026-12-28` | Question cancelled | Keyboard elsewhere | The row that it was asked from has the keyboard again (`REQ-08`). |
+| `2026-12-28` | Call graph closed | Keyboard in a list | The file that is in front again has it, and not where one was before that (`REQ-13`). |
+| `2026-12-28` | Path in the browser | Added a whole folder | A second Enter on a folder of the path only stays in the box (`REQ-13`). |
+| `2026-12-28` | Empty list, filtered | Keyboard on nothing | After “Clear filter” in the list, too, the box that filters has it (`REQ-15`). |
+| `2026-12-28` | One notice cleared | Left the open list | The next one in the list of notifications has the keyboard (`REQ-16`). |
 
 ---
 

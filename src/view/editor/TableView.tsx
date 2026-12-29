@@ -87,6 +87,7 @@ import {
 } from "../../shared/registryCheck";
 import { baseName, dirName, isInside, joinPath, relativeTo, resolvePath } from "../../shared/paths";
 import { keyOf, keysIn, ticketColumn } from "../../shared/registryTickets";
+import { rowsAfter } from "../../shared/rowsAfter";
 import { findSchemaDocForIdentifier } from "../../shared/schemaIndex";
 import { SEARCH_LIMIT, type SearchOptions } from "../../shared/searchPattern";
 import { extractSqlObjects } from "../../shared/sqlSchema";
@@ -205,6 +206,7 @@ import { placesByTab, whileShown } from "./places";
 import type { FilePlace } from "./sessionTabs";
 import { registerTableColumnJump, registerTableFind, unregisterTableColumnJump, unregisterTableFind } from "./liveBridge";
 import { rowsAsked, rowsShown } from "./tableRows";
+import { isOfSomebodyElse, stepsOf } from "./writeAnew";
 import "./findBar.css";
 import "./tableViewExtra.css";
 
@@ -571,9 +573,6 @@ type CommitMove = "none" | "stay" | "next" | "prev" | "down" | "range";
 export type OffsetTextEdit = { start: number; end: number; text: string };
 
 type EditedText = { model: monaco.editor.ITextModel; edits: readonly OffsetTextEdit[] };
-/** What there is to undo and to redo in a text, the next one last. The editor has no public name for it. */
-type WithSteps = { _undoRedoService: { getElements(uri: monaco.Uri): { past: object[]; future: object[] } } };
-const stepsOf = (model: monaco.editor.ITextModel) => (model as unknown as WithSteps)._undoRedoService.getElements(model.uri);
 /** The steps of a move of cells from one file into another, one in each, by either of them. A step stays the same one when its file is closed and opened again, or renamed. */
 const moves = new WeakMap<object, readonly { step: object; path: string }[]>();
 let movesFollowed = false;
@@ -646,6 +645,8 @@ type CutCells = {
 	hasHeader: boolean;
 	rows: readonly number[];
 	cols: readonly number[];
+	/** How many of the first columns name a row there. */
+	names: number;
 	/** What went to the clipboard with them. */
 	copied: string;
 };
@@ -657,10 +658,21 @@ function letGoOfCut() {
 	unwatchCut = () => {};
 	setCutCells(null);
 }
+/** Somebody else wrote the file: the cut cells are marked where they are now, or no longer where one of them is gone or says something else. */
+function cutGoesAlong() {
+	const cut = cutCells()!;
+	const { model, rows, cols, hasHeader, table: was, names } = cut;
+	const table = parseCsv(model.getValue(), { delimiter: was.delimiter, hasHeader });
+	const { nowAt } = rowsAfter(was.rows, table.rows, names);
+	const said = ({ header, rows: of }: Table, row: number | null) => JSON.stringify(row === null ? null : cols.map((col) => [header[col]?.text, of[row]?.[col]?.text]));
+	const now = rows.map(nowAt);
+	if (now.some((row, i) => said(table, row) !== said(was, rows[i]!))) return letGoOfCut();
+	setCutCells({ ...cut, table, rows: now as number[] });
+}
 function markAsCut(cut: CutCells) {
 	letGoOfCut();
 	// The rows and columns are those of the text as it is now, and what is copied elsewhere in the app takes the clipboard.
-	const changed = cut.model.onDidChangeContent(letGoOfCut);
+	const changed = cut.model.onDidChangeContent((change) => (isOfSomebodyElse(cut.model, change) ? cutGoesAlong() : letGoOfCut()));
 	const copies = ["copy", "cut"] as const;
 	for (const copy of copies) document.addEventListener(copy, letGoOfCut, true);
 	unwatchCut = () => {
@@ -669,6 +681,9 @@ function markAsCut(cut: CutCells) {
 	};
 	setCutCells(cut);
 }
+/** Rows that were copied last with the names of their columns over them, as a sheet has them. In a table that stands here the names are there already: only the rows are pasted. */
+let underNames: { text: string; rows: string[][] } | null = null;
+const copiedUnderNames = (headers: string[], rows: string[][]) => (underNames = { text: tableToTsv(headers, rows), rows }).text;
 /** A system may give a copied text back with line ends of its own, and one more after the last line. */
 const asCopied = (text: string) => text.replace(/\r\n?/g, "\n").replace(/\n$/, "");
 
@@ -881,10 +896,10 @@ function menuPoint(e: MouseEvent, fallbackEl: Element | null): { x: number; y: n
 	return { x: rect.left + 8, y: rect.bottom };
 }
 
-/** Where one was in a table, and which of its rows and columns one had made it show. Its cell and its scroll are of the text it had. */
 /** Where a selection of several cells began: it goes from there to the active cell. With `all` it is the whole table as it is shown, whatever cell is the active one. */
 type CellAnchor = { row: number; column: number; all?: boolean };
 
+/** Where one was in a table, and which of its rows and columns one had made it show. Its cell and its scroll are of the text it had. */
 type TablePlace = {
 	columns: string;
 	ui: ColumnUiSnapshot;
@@ -898,6 +913,11 @@ type TablePlace = {
 	anchor: CellAnchor | null;
 	top: number;
 	left: number;
+	/** What it said then, by which its rows are found again. */
+	text: string;
+	was: Cell[][];
+	names: number;
+	shown: number[];
 };
 const tablePlaces = placesByTab<TablePlace>();
 
@@ -985,11 +1005,12 @@ export function TableView(props: { path: string; group?: number }) {
 	};
 	/** Whether the text is still the one the open cell editor was opened on. */
 	const editGuard = cellEditGuard();
-	const listener = model?.onDidChangeContent(() => {
+	const listener = model?.onDidChangeContent((change) => {
 		const prevAlt = lastAltVersion;
 		const curAlt = model.getAlternativeVersionId();
 		lastAltVersion = curAlt;
-		const prevCount = table().rows.length;
+		const before = table().rows;
+		const others = isOfSomebodyElse(model, change) ? { names: keyColumns(), shown: shownRows() } : null;
 		const next = model.getValue();
 		setText(next);
 		// The text changed under an open cell editor, and not by that editor's own commit: the file was reloaded from
@@ -1017,8 +1038,10 @@ export function TableView(props: { path: string; group?: number }) {
 		}
 		const columnsMoved = columnsAcross.get(colSnapshotTransitionKey(prevAlt, curAlt));
 		if (columnsMoved) moveCheckedColumn(columnsMoved);
-		const count = parseCurrentCsv(next).rows.length;
-		if (count !== prevCount) clearRowHeights();
+		const after = parseCurrentCsv(next).rows;
+		const count = after.length;
+		if (count !== before.length) clearRowHeights();
+		if (others) return goAlong(rowsAfter(before, after, others.names), others.shown);
 		const cur = current();
 		if (cur !== null && cur >= count) setCurrent(count > 0 ? count - 1 : null);
 	});
@@ -1122,6 +1145,68 @@ export function TableView(props: { path: string; group?: number }) {
 		const col = prev && !hiddenCols().has(prev.column) ? prev.column : (visibleColumns()[0] ?? 0);
 		setActiveCell({ ghost: false, row, column: col });
 	};
+	/** Rows that a menu or a question is about, while it is open. */
+	const askedAbout = new Set<{ row: number | null }>();
+	/** Waits for an answer about a row, and says where the row is by then: null where it is gone. */
+	const about = async <T,>(row: number | null, answer: () => Promise<T>) => {
+		const asked = { row };
+		askedAbout.add(asked);
+		try {
+			return { answer: await answer(), row: asked.row };
+		} finally {
+			askedAbout.delete(asked);
+		}
+	};
+	const changedMeanwhile = () => notify(`${baseName(props.path)} was changed on the disk while the menu was open. Nothing was done.`);
+	/** What is chosen in a menu about a row, and that row. Null where nothing is to be done, which is said when the file is why. */
+	const chooseAbout = async (row: number | null, menu: () => Promise<string | null>) => {
+		const [startWsKey, startEpoch, names] = [workspaceKey(), workspaceResetEpoch(), headerNames().join("\n")];
+		const { answer: picked, row: now } = await about(row, menu);
+		if (!picked || isModelGone() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch) return null;
+		if ((row === null || now !== null) && headerNames().join("\n") === names) return { picked, row: now };
+		changedMeanwhile();
+		return null;
+	};
+	/** The cell that something over the table gives the keyboard back to, and that has another row by now. */
+	let wasThere: { row: number; column: number } | null = null;
+	/** A cell has the keyboard, and is the chosen one, but for one that only stands where the chosen one stood before. */
+	const cellHasKeyboard = (row: number, column: number) => {
+		const [was, cell] = [wasThere, activeCell()];
+		wasThere = null;
+		if (was?.row === row && was.column === column && cell && !cell.ghost) focusCell(cell.row, cell.column, { keepAnchor: true });
+		else setActiveCell({ ghost: false, row, column });
+	};
+	/** Somebody else wrote the file: what is chosen goes along with its row. Where that is gone its neighbour is chosen, and no tick is left. */
+	const goAlong = ({ nowAt, insteadOf }: ReturnType<typeof rowsAfter>, shown: readonly number[]) => {
+		const along = (row: number | null) => (row === null ? null : nowAt(row));
+		if (selectedRows().size) setSelectedRows(new Set([...selectedRows()].map(nowAt).filter((row) => row !== null)));
+		setLastClickedRow(along(lastClickedRow()));
+		setPinnedRow(along(pinnedRow()));
+		for (const asked of askedAbout) asked.row = along(asked.row);
+		const scope = findSelectionScope();
+		if (scope) setFindSelectionScope({ ...scope, rows: new Set([...scope.rows].map(nowAt).filter((row) => row !== null)) });
+		const [cell, anchor] = [activeCell(), cellAnchor()];
+		if (!cell || cell.ghost) return;
+		const kept = nowAt(cell.row);
+		const row = kept ?? insteadOf(cell.row, shown);
+		if (row === null) return setCurrent(null);
+		// Several cells stay chosen where nothing came or went among them.
+		const from = along(anchor?.row ?? null);
+		if (anchor && !anchor.all) setCellAnchor(kept !== null && from !== null && from - row === anchor.row - cell.row ? { ...anchor, row: from } : null);
+		if (row === cell.row) return;
+		// The keyboard goes there too, once the rows are drawn, and with it what is in sight, unless one looks elsewhere in the table.
+		const at = document.activeElement;
+		if (at && body?.contains(at)) {
+			const [mine, sight] = [at.getBoundingClientRect(), scrollEl!.getBoundingClientRect()];
+			if (mine.bottom > sight.top && mine.top < sight.bottom) queueMicrotask(() => !disposed && focusCell(row, cell.column, { keepAnchor: true }));
+			else {
+				focusHeld = true;
+				rootEl?.focus({ preventScroll: true });
+			}
+		} else wasThere ??= { row: cell.row, column: cell.column };
+		setActiveCell({ ...cell, row });
+	};
+	const shownRows = () => displayRows().map(({ index }) => index);
 	const isCellSelected = (row: number, col: number) => {
 		const ac = activeCell();
 		return Boolean(ac && !ac.ghost && ac.row === row && ac.column === col);
@@ -1395,6 +1480,10 @@ export function TableView(props: { path: string; group?: number }) {
 			anchor: cellAnchor(),
 			top: scrollEl?.scrollTop ?? 0,
 			left: scrollEl?.scrollLeft ?? 0,
+			text: text(),
+			was: table().rows,
+			names: keyColumns(),
+			shown: shownRows(),
 		});
 	};
 	/** The line and the column of the chosen cell in the file: what a start of the app, and a view of another kind, know of a table's place. */
@@ -1474,12 +1563,11 @@ export function TableView(props: { path: string; group?: number }) {
 		setOnlyIssues(place.only.issues);
 		setOnlyTicket(place.only.ticket);
 		setCollapsedGroups(new Set(place.collapsed));
-		const count = table().rows.length;
-		setSelectedRows(new Set([...place.rows].filter((row) => row < count)));
-		if (place.cell && (place.cell.ghost || place.cell.row < count)) {
-			setActiveCell(place.cell);
-			setCellAnchor(place.anchor && place.anchor.row < count ? place.anchor : null);
-		}
+		setSelectedRows(new Set(place.rows));
+		setActiveCell(place.cell);
+		setCellAnchor(place.anchor);
+		flush();
+		if (text() !== place.text) goAlong(rowsAfter(place.was, table().rows, place.names), place.shown);
 		flush();
 		scrollEl?.scrollTo({ top: place.top, left: place.left });
 		setScrollTop(place.top);
@@ -3174,6 +3262,7 @@ export function TableView(props: { path: string; group?: number }) {
 	};
 
 	const focusCell = (row: number, column: number, opts?: { keepAnchor?: boolean; align?: "nearest" | "center" }) => {
+		wasThere = null;
 		if (!opts?.keepAnchor) setCellAnchor(null);
 		const visIdx = visEntryIdxForRow(row);
 		if (visIdx >= 0) {
@@ -3661,12 +3750,12 @@ export function TableView(props: { path: string; group?: number }) {
 		const copying = copyText(text);
 		// One empty cell leaves nothing in the clipboard that could be pasted.
 		if (!text || isModelGone() || !model) return;
-		const cut = { model, path: props.path, table: table(), hasHeader: hasHeader(), rows, cols, copied: text };
+		const cut = { model, path: props.path, table: table(), hasHeader: hasHeader(), names: keyColumns(), rows, cols, copied: text };
 		markAsCut(cut);
 		// As an edit does: opened by one click, the file would be let go of with the next click, on the one to paste into.
 		keepTab(props.path);
 		void copying.then((copied) => {
-			if (!copied && cutCells() === cut) letGoOfCut();
+			if (!copied && cutCells()?.copied === text) letGoOfCut();
 		});
 	};
 	const cutCell = (row: number, col: number) => cutOut({ rows: [row], cols: [col], text: formatSingleCellForClipboard(table().rows[row]?.[col]?.text ?? "") });
@@ -3727,6 +3816,7 @@ export function TableView(props: { path: string; group?: number }) {
 
 	/** Starts pointer drag-selection across cells (clears browser text selection only once drag crosses into another cell). */
 	const onCellMouseDown = (e: MouseEvent, row: number, col: number) => {
+		wasThere = null;
 		if (e.button !== 0) {
 			// Within what is marked the marking stays, and so does its cell: with the keyboard the press would take it along.
 			if (isCellInRange(row, col)) {
@@ -4684,7 +4774,7 @@ export function TableView(props: { path: string; group?: number }) {
 		const out =
 			fmt === "tsv"
 				? hasHeader()
-					? tableToTsv(headers, bodyRows)
+					? copiedUnderNames(headers, bodyRows)
 					: cellsToClipboardText(bodyRows)
 				: fmt === "csv"
 					? (hasHeader() ? [csvRow(headers, table().delimiter), ...bodyRows.map((r) => csvRow(r, table().delimiter))] : bodyRows.map((r) => csvRow(r, table().delimiter))).join("\n")
@@ -4779,7 +4869,7 @@ export function TableView(props: { path: string; group?: number }) {
 		const cols = visibleColumns();
 		const headers = cols.map((c) => headerName(c));
 		const bodyRows = ordered.map((r) => cols.map((c) => r.cells[c]?.text ?? ""));
-		return { rows: ordered.map((r) => r.index), cols, text: hasHeader() ? tableToTsv(headers, bodyRows) : cellsToClipboardText(bodyRows) };
+		return { rows: ordered.map((r) => r.index), cols, text: hasHeader() ? copiedUnderNames(headers, bodyRows) : cellsToClipboardText(bodyRows) };
 	};
 	const copySelectedAsTsv = async () => {
 		const { rows: copied, text: out } = selectedAsTsv();
@@ -5025,7 +5115,7 @@ export function TableView(props: { path: string; group?: number }) {
 		const startWsKey = workspaceKey();
 		const startEpoch = workspaceResetEpoch();
 		const cut = cutPasted(raw);
-		const copied = cut ? cut.rows.map((row) => cut.cols.map((col) => cut.table.rows[row]?.[col]?.text ?? "")) : parseClipboardGrid(raw);
+		const copied = cut ? cut.rows.map((row) => cut.cols.map((col) => cut.table.rows[row]?.[col]?.text ?? "")) : underNames && asCopied(underNames.text) === asCopied(raw) ? underNames.rows : parseClipboardGrid(raw);
 		if (!copied.length) return;
 		const cols = visibleColumns();
 		// With more than one cell selected the paste starts at the selection's top-left cell, as in Excel and Sheets.
@@ -5039,7 +5129,7 @@ export function TableView(props: { path: string; group?: number }) {
 		const startVisCol = start.visCol;
 		if (startVisCol < 0) return;
 		/** The row the paste starts at, by its place in the file; null on the blank last row. */
-		const startRow = ac.ghost ? null : (shown[start.visRow]?.index ?? ac.row);
+		let startRow = ac.ghost ? null : (shown[start.visRow]?.index ?? ac.row);
 
 		// Single-cell paste on an existing row uses `changeCell` directly (minimal edit).
 		if (!cut && startRow !== null && grid.length === 1 && grid[0]!.length === 1) {
@@ -5059,7 +5149,10 @@ export function TableView(props: { path: string; group?: number }) {
 			]
 				.filter(Boolean)
 				.join(" and ");
-			const ok = await choose(`Filters are active. Pasting ${grid.length} rows will ${summary}.`, ["Paste here"]);
+			const { answer: ok, row } = await about(startRow, () => choose(`Filters are active. Pasting ${grid.length} rows will ${summary}.`, ["Paste here"]));
+			// Its row is gone meanwhile, and no other one was meant.
+			if (startRow !== null && row === null) return;
+			startRow = row;
 			if (ok !== "Paste here" || isModelGone() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch || !guardWritable()) return;
 		}
 
@@ -6604,10 +6697,13 @@ export function TableView(props: { path: string; group?: number }) {
 			{ label: "Delete row", value: "delete", danger: true, disabled: ro },
 		];
 
-		const startWsKey = workspaceKey();
-		const startEpoch = workspaceResetEpoch();
-		const picked = await chooseFromMenu(`Actions for ${col}, row ${row + 1}`, items, at);
-		if (!picked || isModelGone() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch) return;
+		const chosen = await chooseAbout(row, () => chooseFromMenu(`Actions for ${col}, row ${row + 1}`, items, at));
+		if (!chosen) return;
+		const { picked } = chosen;
+		row = chosen.row!;
+		const range = inMultiRange ? cellRange() : null;
+		// Something came or went among the marked cells, and they are marked no more.
+		if (inMultiRange && !range) return changedMeanwhile();
 		if (picked === "open-schema" && schemaDoc) {
 			void openFile(schemaDoc.path);
 		} else if (picked === "open-file" && fileLink) {
@@ -6620,22 +6716,22 @@ export function TableView(props: { path: string; group?: number }) {
 			if (!guardWritable()) return;
 			if (!inMultiRange) setCellAnchor(null);
 			setEditing({ ghost: false, row, column });
-		} else if (picked === "cut-range" && curRange) {
-			if (guardWritable()) cutOut(rangeAsTsv(curRange));
+		} else if (picked === "cut-range" && range) {
+			if (guardWritable()) cutOut(rangeAsTsv(range));
 		} else if (picked === "cut-cell") {
 			if (guardWritable()) cutCell(row, column);
-		} else if (picked === "copy-range" && curRange) {
-			await copyCellRangeAsTsv(curRange);
-		} else if (picked === "copy-range-md" && curRange) {
-			await copyCellRangeAsMarkdown(curRange);
+		} else if (picked === "copy-range" && range) {
+			await copyCellRangeAsTsv(range);
+		} else if (picked === "copy-range-md" && range) {
+			await copyCellRangeAsMarkdown(range);
 		} else if (picked === "copy-row-md") {
 			await copyRowAsMarkdown(row);
 		} else if (picked === "fill-down") {
 			fillDownSelection();
 		} else if (picked === "fill-right") {
 			fillRightSelection();
-		} else if (picked === "clear-range" && curRange) {
-			clearCellRange(curRange);
+		} else if (picked === "clear-range" && range) {
+			clearCellRange(range);
 		} else if (picked === "copy-cell") {
 			await copyText(formatSingleCellForClipboard(cells[column]?.text ?? ""));
 		} else if (picked === "copy-row") {
@@ -6760,10 +6856,8 @@ export function TableView(props: { path: string; group?: number }) {
 				: []),
 		];
 
-		const startWsKey = workspaceKey();
-		const startEpoch = workspaceResetEpoch();
-		const picked = await chooseFromMenu(`Actions for column ${col}`, items, at);
-		if (!picked || isModelGone() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch) return;
+		const picked = (await chooseAbout(null, () => chooseFromMenu(`Actions for column ${col}`, items, at)))?.picked;
+		if (!picked) return;
 		if (picked === "sort-asc") setOrder((prev) => setColumnSortDirection(prev, column, false, false));
 		else if (picked === "sort-desc") setOrder((prev) => setColumnSortDirection(prev, column, true, false));
 		else if (picked === "sort-add-asc") setOrder((prev) => setColumnSortDirection(prev, column, false, true));
@@ -6832,10 +6926,8 @@ export function TableView(props: { path: string; group?: number }) {
 			"separator",
 			{ label: hasRule ? `Configure “${shortLabel(col)}” badges…` : `Format “${shortLabel(col)}” as badges…`, value: "badges" },
 		];
-		const startWsKey = workspaceKey();
-		const startEpoch = workspaceResetEpoch();
-		const picked = await chooseFromMenu(`Actions for new row (${col})`, items, at);
-		if (!picked || isModelGone() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch) return;
+		const picked = (await chooseAbout(null, () => chooseFromMenu(`Actions for new row (${col})`, items, at)))?.picked;
+		if (!picked) return;
 		if (picked === "edit-ghost") {
 			if (!guardWritable()) return;
 			setEditing({ ghost: true, column });
@@ -6857,7 +6949,7 @@ export function TableView(props: { path: string; group?: number }) {
 		closeFilterMenu(false);
 		const rect = anchor.getBoundingClientRect();
 		const at = { x: rect.left, y: rect.bottom + 4 };
-		const selIdx = current();
+		let selIdx = current();
 		const hasSelectedRow = selIdx !== null && Boolean(table().rows[selIdx]);
 		const selName = currentName();
 		const totalRows = table().rows.length;
@@ -6948,10 +7040,10 @@ export function TableView(props: { path: string; group?: number }) {
 			...submenuOrInline("Column layout", layoutResetEntries),
 		];
 
-		const startWsKey = workspaceKey();
-		const startEpoch = workspaceResetEpoch();
-		const picked = await chooseFromMenu("Table actions", items, at);
-		if (!picked || isModelGone() || workspaceKey() !== startWsKey || workspaceResetEpoch() !== startEpoch) return;
+		const chosen = await chooseAbout(selIdx, () => chooseFromMenu("Table actions", items, at));
+		if (!chosen) return;
+		const { picked } = chosen;
+		selIdx = chosen.row;
 		if (picked === "find") {
 			openFind(false);
 		} else if (picked === "filter-rows") {
@@ -7240,7 +7332,7 @@ export function TableView(props: { path: string; group?: number }) {
 					}}
 				</For>
 				<Show when={activeFilterCols().length > 1 || (activeFilterCols().length > 0 && Boolean(filter().trim())) || ((onlyDupes() || onlyIssues()) && (activeFilterCols().length > 0 || Boolean(filter().trim()) || onlyMissing() || onlyTicket() !== null))}>
-					<button type="button" class="link table-clear-all" onClick={clearAllFilters}>
+					<button type="button" class="link table-clear-all" data-clears-filter="" onClick={clearAllFilters}>
 						Clear filters
 					</button>
 				</Show>
@@ -8106,7 +8198,7 @@ export function TableView(props: { path: string; group?: number }) {
 														}}
 														title={cellTitle()}
 														onMouseDown={(e) => onCellMouseDown(e, index(), col())}
-														onFocus={() => setActiveCell({ ghost: false, row: index(), column: col() })}
+														onFocus={() => cellHasKeyboard(index(), col())}
 														onClick={(e) => {
 															if ((e.ctrlKey || e.metaKey) && !open() && openCellLink(col(), value())) {
 																e.preventDefault();
@@ -8623,7 +8715,7 @@ export function TableView(props: { path: string; group?: number }) {
 				<Show when={table().rows.length > 0 && rows().length === 0}>
 					<p class="hint">
 						No rows match the active filters.{" "}
-						<button type="button" class="link" onClick={clearAllFilters}>
+						<button type="button" class="link" data-clears-filter="" onClick={clearAllFilters}>
 							Clear filters
 						</button>
 					</p>
@@ -9006,7 +9098,7 @@ export function TableView(props: { path: string; group?: number }) {
 									</button>
 									<span class="spacer" />
 									<Show when={isColFiltered(col())}>
-										<button type="button" class="link table-filter-clear" onClick={() => setColumnFilter(col(), undefined)}>
+										<button type="button" class="link table-filter-clear" data-clears-filter="" onClick={() => setColumnFilter(col(), undefined)}>
 											Clear filter
 										</button>
 									</Show>

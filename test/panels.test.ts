@@ -107,13 +107,19 @@ test("the Tab stop is the row that had it, else the selected row, else the first
 });
 
 test("focus follows a redrawn row by its key, else takes the row now in its place", () => {
-	expect(restoreIndex(["a", "b", "c"], "c", 0)).toBe(2);
+	expect(restoreIndex(["a", "b", "c"], "c", ["c", "a"])).toBe(2);
 	// The row is gone: the one that moved up into its place.
-	expect(restoreIndex(["a", "c"], "b", 1)).toBe(1);
+	expect(restoreIndex(["a", "c"], "b", ["a", "b", "c"])).toBe(1);
 	// It was the last: the new last.
-	expect(restoreIndex(["a", "b"], "c", 2)).toBe(1);
-	expect(restoreIndex(["a", "b"], "", 0)).toBe(0);
-	expect(restoreIndex([], "a", 0)).toBe(-1);
+	expect(restoreIndex(["a", "b"], "c", ["a", "b", "c"])).toBe(1);
+	expect(restoreIndex(["a", "b"], "", [])).toBe(0);
+	expect(restoreIndex([], "a", ["a"])).toBe(-1);
+	// Others came above, as in the list of what is staged: it is not the number in the list that counts.
+	expect(restoreIndex(["staged b", "a", "c", "d"], "b", ["a", "b", "c", "d"])).toBe(2);
+	expect(restoreIndex(["staged a", "b", "c"], "a", ["a", "b", "c"])).toBe(1);
+	expect(restoreIndex(["staged d", "a", "b"], "d", ["a", "b", "d"])).toBe(2);
+	// None of them is left: the same number, as far as the list goes.
+	expect([restoreIndex(["x", "y", "z"], "b", ["a", "b"]), restoreIndex(["x"], "c", ["a", "b", "c"])]).toEqual([1, 0]);
 });
 
 test("a ring steps both ways and takes a stranger in at its ends", () => {

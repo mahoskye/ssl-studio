@@ -561,6 +561,11 @@ export class RunningApp {
 			await this.browser.settle(1500);
 		}
 	}
+	/** One key right after the other, with no wait for what each of them does. */
+	async quickly(...combos: string[]) {
+		await Promise.all(combos.map((combo) => this.browser.combo(combo.replace(/\bmod\b/g, this.mac ? "meta" : "ctrl"))));
+		await this.browser.settle(1500);
+	}
 	/** Typed a key at a time. What comes while somebody types, as completion does, comes at a person's pace: 40 ms and more. */
 	async type(text: string, pace = 3) {
 		await this.browser.type(text, pace);

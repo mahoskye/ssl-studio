@@ -237,6 +237,11 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-28` | Stages in a loop | The later one on top | They are drawn in the order of `groups` (ADR 0123, `REQ-03`). |
 | `2026-12-28` | Charts moved by hand | As they were | They stay so, and only `Auto-layout` brings that order into them (ADR 0123, `REQ-05`). |
 | `2026-12-28` | Horizontal chart | Some not drawn | One that the layout engine fails on is laid out again, a little wider (`REQ-03`). |
+| `2026-12-28` | Plan on one line | Only the first step | The arrow keys choose a step by its place in the text, not by its line (`REQ-07`). |
+| `2026-12-28` | Undo, then an arrow | Went to the start | Keys wait until the chart is drawn anew, and go on from the chosen step (`REQ-07`). |
+| `2026-12-28` | Words of a new step | First letters lost | Its box has the keyboard at once, before the chart is drawn anew (`REQ-04`). |
+| `2026-12-28` | Selected start | Name was not seen | Its name and the cross stand beside the chart as for any other step (`REQ-15`). |
+| `2026-12-28` | Words of a shape | Kept the keyboard | Enter leads to the chart, where one `Ctrl+Z` takes the words back (`REQ-15`). |
 
 ## 6. Verification & Traceability
 

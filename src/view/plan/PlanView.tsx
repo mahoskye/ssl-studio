@@ -43,7 +43,6 @@ import {
 	buildTestsAgentDraft,
 	copySteps,
 	hasCopiedSteps,
-	lineToKeep,
 	marqueeMoved,
 	marqueeNodeIds,
 	pasteSteps,
@@ -129,7 +128,7 @@ import {
 	meetsAgain,
 	nodeAtLine,
 	nodeDocsOf,
-	nodeLines,
+	nodePlace,
 	parsePlan,
 	PROCEDURE_DRAG,
 	toEnd,
@@ -846,11 +845,12 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	let layoutRun = 0;
 	onCleanup(() => ++layoutRun);
 	/** The arrow keys that were pressed before the chart was laid out for the first time: they are taken once it is. */
-	const early: [number, number][] = [];
+	const early: KeyboardEvent[] = [];
 	createEffect(
 		() => layoutInput(),
 		({ key, plan: p, suggestions, dir }) => {
 			if (!key || !p) {
+				early.length = 0;
 				++layoutRun;
 				return;
 			}
@@ -865,9 +865,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 						if (fitAgain()) fitted = true;
 					} else if (seen !== null && suggestions.length !== seen) fit();
 					seen = suggestions.length;
-					for (const [dx, dy] of early.splice(0)) (step(dx, dy), flush());
+					// The keyboard goes into a box, and back, once a key is done.
+					for (const key of early.splice(0)) (pressAgain(key), await Promise.resolve());
 				} catch (e: any) {
 					if (run !== layoutRun) return;
+					early.length = 0;
 					notify(`Could not lay out the chart: ${e?.message ?? e}`, "error");
 				}
 			})();
@@ -1002,7 +1004,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	const selected = createMemo(() => {
 		const p = plan();
 		if (!p || state.groups[state.activeGroup]?.active !== props.path) return null;
-		return nodeAtLine(text(), p, state.cursor.line);
+		return nodeAtLine(text(), p, state.cursor.line, state.cursor.column);
 	});
 	// Prune multi-selection whenever nodes are removed (e.g. Undo or split Source edit).
 	const validNodeIds = createMemo(() => new Set((plan()?.nodes ?? []).map((n) => n.id)));
@@ -1033,21 +1035,22 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			if (lost && id && untrack(() => state.activeGroup) === props.group) select(null);
 		},
 	);
-	const moveCursor = (line: number) => {
+	/** To a place of the text, or to its beginning, where nothing is chosen. */
+	const moveCursor = (to: { line: number; column: number } | null) => {
+		const { line, column } = to ?? { line: 1, column: 1 };
 		choices++;
-		editors[props.group]?.setSelection(new monaco.Range(line, 1, line, 1));
+		editors[props.group]?.setSelection(new monaco.Range(line, column, line, column));
 		setState((s) => {
 			s.activeGroup = props.group;
-			s.cursor = { line, column: 1 };
+			s.cursor = { line, column };
 		});
 	};
+	/** Where the cursor stands for a step of the plan. */
+	const placeOf = (id: string | null | undefined) => (plan() ? nodePlace(text(), plan()!, id) : null);
 	const select = (id: string | null | undefined, keepMulti = false, latest?: { text: string; plan: Plan }) => {
 		setEdge(null);
 		if (!keepMulti) setSelectedIds(id ? new Set([id]) : new Set<string>());
-		const p = latest?.plan ?? plan();
-		const raw = latest?.text ?? text();
-		const line = id && p ? nodeLines(raw, p).get(id) : undefined;
-		moveCursor(line ?? 1);
+		moveCursor(latest ? nodePlace(latest.text, latest.plan, id) : placeOf(id));
 	};
 	const activeSelectedIds = (): Set<string> => {
 		const multi = selectedIds();
@@ -1059,9 +1062,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		setEdge(null);
 		const { ids: next, lead } = toggleSelection(activeSelectedIds(), id);
 		setSelectedIds(next);
-		const p = plan();
-		const line = lead && p ? nodeLines(text(), p).get(lead) : undefined;
-		moveCursor(line ?? 1);
+		moveCursor(placeOf(lead));
 	};
 	const nodeRects = (): NodeRect[] =>
 		(layout()?.boxes ?? [])
@@ -1278,11 +1279,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		if (state.activeGroup !== props.group) return;
 		const place = takeReveal(props.path);
 		if (!place) return;
-		const id = untrack(() => (plan() ? nodeAtLine(text(), plan()!, place.line) : null));
+		const id = untrack(() => (plan() ? nodeAtLine(text(), plan()!, place.line, place.column) : null));
 		asLeft = false;
-		moveCursor(place.line);
+		moveCursor({ line: place.line, column: place.column ?? 1 });
 		setSelectedIds(id ? new Set([id]) : new Set<string>());
-		setEdge(id ? null : edgeAtLine(untrack(text), place.line));
+		setEdge(id ? null : edgeAtLine(untrack(text), place.line, place.column));
 		if (id && untrack(isTextMode)) peekNode(id, { pan: true });
 		if (!place.preserveFocus) refocus();
 	};
@@ -1935,7 +1936,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		const ids = (p?.nodes ?? []).filter((n) => !n.pending).map((n) => n.id);
 		if (!p || !ids.length) return;
 		setEdge(null);
-		if (!selected()) moveCursor(nodeLines(text(), p).get(ids[0]!) ?? 1);
+		if (!selected()) moveCursor(placeOf(ids[0]));
 		setSelectedIds(new Set(ids));
 	};
 	const pasteSelection = () => {
@@ -1952,10 +1953,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		editBegins();
 		if (!applyText(props.path, printed)) return;
 		setSelectedIds(new Set(res.pastedIds));
-		if (res.pastedIds[0]) {
-			const line = nodeLines(printed, res.plan).get(res.pastedIds[0]);
-			moveCursor(line ?? 1);
-		}
+		if (res.pastedIds[0]) moveCursor(nodePlace(printed, res.plan, res.pastedIds[0]));
 		editEnds(res.pastedIds[0] ?? null, res.pastedIds, null);
 		refocus();
 	};
@@ -2001,10 +1999,10 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 		// of several lines: after an auto-layout or a nudge of several nodes it sat on another node's line, so
 		// another node was selected and a selection of several fell back to that one. The cursor goes back to the
 		// node it was on, by id, and a selection of several stands.
-		const line = lineToKeep(printed, next, lead);
+		const place = nodePlace(printed, next, lead);
 		editEnds(lead, multi.size > 1 ? multi : lead ? [lead] : [], way);
-		if (line === null) return true;
-		moveCursor(line);
+		if (!place) return true;
+		moveCursor(place);
 		if (multi.size > 1) setSelectedIds(multi);
 		return true;
 	};
@@ -2303,10 +2301,26 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	const editBegins = (lead = selected()) => chosenSteps.before(doc()?.model, { lead, ids: [...activeSelectedIds()], edge: edge() });
 	const editEnds = (lead: string | null, ids: Iterable<string>, way: { from: string; to: string } | null) => chosenSteps.after(doc()?.model, { lead, ids: [...ids], edge: way });
 
+	/** An arrow key has to know where the chosen step is drawn, and one that was just made or brought back is not drawn yet. */
+	const isDrawnYet = () => {
+		const boxes = layout()?.boxes;
+		return boxes !== undefined && (!plan()?.nodes.some((n) => n.id === selected()) || boxes.some((b) => b.id === selected()));
+	};
+	/** Whether a key is for the chart, and not for the window around it. */
+	const isOfChart = (e: KeyboardEvent) => (e.ctrlKey || e.metaKey ? !e.altKey && "cxavzy".includes(e.key.toLowerCase()) : !e.altKey && (e.key.length === 1 || /^(Arrow.+|Enter|F2|Delete|Backspace|Escape)$/.test(e.key)));
+	/** A key that had to wait does what it would have done, in the chart or in the box that a key before it opened. */
+	const pressAgain = (e: KeyboardEvent) => {
+		const on = document.activeElement;
+		if (on && !canvas?.contains(on)) return;
+		if (!editing()) onKey(e);
+		else if (on instanceof HTMLInputElement && on.dispatchEvent(new KeyboardEvent("keydown", e)) && e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
+			on.setRangeText(e.key, on.selectionStart ?? 0, on.selectionEnd ?? 0, "end");
+			on.dispatchEvent(new InputEvent("input", { bubbles: true, data: e.key, inputType: "insertText" }));
+		}
+		flush();
+	};
 	const step = (dx: number, dy: number) => {
-		const l = layout();
-		if (!l) return void early.push([dx, dy]);
-		const nodes = l.boxes.filter((b) => b.node);
+		const nodes = layout()?.boxes.filter((b) => b.node) ?? [];
 		const here = nodes.find((b) => b.id === selected());
 		if (!here) return select(nodes[0]?.id);
 		const best = nearest(nodes, here, dx, dy);
@@ -2316,6 +2330,11 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 	const onKey = (e: KeyboardEvent) => {
 		if (e.isComposing || e.keyCode === 229) return;
 		if (editing() || e.target !== canvas) return;
+		if (early.length ? isOfChart(e) : e.key.startsWith("Arrow") && isOfChart(e) && !isDrawnYet()) {
+			e.preventDefault();
+			early.push(e);
+			return;
+		}
 		const mod = e.ctrlKey || e.metaKey;
 		const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
 		if (mod && !e.shiftKey && !e.altKey && key === "f") {
@@ -3550,10 +3569,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 			});
 			setEdge(null);
 			setSelectedIds(new Set(hits));
-			const p = plan();
-			const first = hits[0];
-			const line = first && p ? nodeLines(text(), p).get(first) : undefined;
-			moveCursor(line ?? 1);
+			moveCursor(placeOf(hits[0]));
 			refocus();
 		};
 		cancelActiveDrag = onCancel;
@@ -4818,6 +4834,7 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 							{(target) => {
 								const initial = untrack(editValue);
 								const box = createMemo(() => editBox());
+								const hasBox = createMemo(() => Boolean(box()));
 								let inputEl: HTMLInputElement | undefined;
 								let settled = false;
 								// A step is found again by its number, so an edit of the agent's elsewhere in the chart leaves the box open.
@@ -4837,16 +4854,16 @@ export function PlanView(props: { path: string; group: number; mode?: "text" | "
 									(there) => void (there || queueMicrotask(() => settled || take(inputEl?.value ?? initial, false))),
 								);
 								const letter = "typed" in target ? target.typed : undefined;
-								// It has the keyboard before the chart is drawn with the new step in it: what is typed at once is not lost.
+								// It has the keyboard before the chart is drawn anew with its step: what is typed at once is in it.
+								const takeKeyboard = () => {
+									if (!inputEl?.isConnected || document.activeElement === inputEl) return;
+									inputEl.focus({ preventScroll: !untrack(hasBox) });
+									if (letter === undefined) inputEl.select();
+									else inputEl.setSelectionRange(letter.length, letter.length);
+								};
 								createEffect(
-									() => target,
-									() =>
-										queueMicrotask(() => {
-											if (!inputEl?.isConnected) return;
-											inputEl.focus({ preventScroll: true });
-											if (letter === undefined) inputEl.select();
-											else inputEl.setSelectionRange(letter.length, letter.length);
-										}),
+									() => hasBox(),
+									() => void queueMicrotask(takeKeyboard),
 								);
 								return (
 									<input

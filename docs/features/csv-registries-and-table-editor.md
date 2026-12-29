@@ -190,6 +190,13 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | 2026-12-28 | Empty cells, sorted | Last in both directions, as in Excel (`REQ-09`). |
 | 2026-12-28 | Come back to | Its marked cells are marked and have the keyboard, by name and by `Ctrl+Tab` too (`REQ-09`). |
 | 2026-12-28 | Right button | Within marked cells it leaves them marked, on whichever of them it is pressed (`REQ-07`). |
+| 2026-12-28 | Changed on the disk | The chosen cell goes along with its row, told by the key columns or the whole row (`REQ-06`). |
+| 2026-12-28 | Undo of that change | The chosen cell goes along with its row there too, and with redo (`REQ-06`). |
+| 2026-12-28 | Chosen row is gone | Its neighbour, as the rows are shown, is chosen in its place (`REQ-06`). |
+| 2026-12-28 | Behind another tab | The chosen cell is on its row again when the file was changed meanwhile (`REQ-09`). |
+| 2026-12-28 | Menu of a row | It acts on that row, wherever it is by then, and on none once it is gone (`REQ-08`). |
+| 2026-12-28 | Copied rows | In a table they are pasted without the column names, which a sheet still gets (`REQ-07`). |
+| 2026-12-28 | Cut, then changed | What is cut goes along with its rows when somebody else writes the file (`REQ-07`). |
 
 ---
 

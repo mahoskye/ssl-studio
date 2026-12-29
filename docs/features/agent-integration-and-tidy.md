@@ -267,6 +267,10 @@ Append-only chronological log of changes from the initial brownfield spec.
 | `2026-12-28` | Closed ticket | Went along | Its chip goes for the next open one, unless it was chosen when closed (`REQ-06`, `REQ-07`). |
 | `2026-12-28` | Picture in a link | Broke the link | At any depth in a link it is only its words (`REQ-10`). |
 | `2026-12-28` | Name of a picture | Shown as encoded | It reads as a person wrote it. One given as data is “Picture” (`REQ-10`). |
+| `2026-12-28` | Name of the model | Keyboard on nothing | The list of models that takes its place has the keyboard (`REQ-03`). |
+| `2026-12-28` | Question, a command | First blank was lost | Back in the question the blank is typed; a second Enter does not send it (`REQ-04`). |
+| `2026-12-28` | File left out | Keyboard on nothing | The question has the keyboard, and the next words are typed there (`REQ-07`). |
+| `2026-12-28` | One change kept | Kept the next too | The next file has the keyboard, and one press too many keeps nothing (`REQ-21`). |
 
 ## 6. Verification & Traceability
 

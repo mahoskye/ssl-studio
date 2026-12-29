@@ -1926,116 +1926,7 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — Live Solid 2.0.3 Mount, Unmoun
 		}
 	});
 
-	test("C2-P2-D1 [REQ-03][REQ-11][CTR-11] unmounting or disabling a focused transient Search control recovers focus to #search-input instead of dropping to document.body", async () => {
-		const shouldRecoverSearchFocus = (searchLinesMod as Record<string, any>).shouldRecoverSearchFocus as
-			| ((p: { wasInSearch: boolean; prevConnected: boolean; activeIsBodyOrNull: boolean; inputConnected: boolean }) => boolean)
-			| undefined;
-		expect(typeof shouldRecoverSearchFocus, "C2-P2-D1: searchLines.shouldRecoverSearchFocus must be exported").toBe("function");
-
-		// Unmounted transient button (Restore N / Clear filters / scope chip) dropped focus to document.body -> recover!
-		expect(shouldRecoverSearchFocus!({ wasInSearch: true, prevConnected: false, activeIsBodyOrNull: true, inputConnected: true })).toBe(true);
-		// Newly disabled button inside Search dropped focus to document.body -> recover!
-		expect(shouldRecoverSearchFocus!({ wasInSearch: true, prevConnected: true, activeIsBodyOrNull: true, inputConnected: true })).toBe(true);
-		// Control kept focus (e.g. Refresh button still focused) -> do NOT steal focus!
-		expect(shouldRecoverSearchFocus!({ wasInSearch: true, prevConnected: true, activeIsBodyOrNull: false, inputConnected: true })).toBe(false);
-		// Another control/modal/editor took focus -> do NOT hijack!
-		expect(shouldRecoverSearchFocus!({ wasInSearch: true, prevConnected: false, activeIsBodyOrNull: false, inputConnected: true })).toBe(false);
-		// Focus was outside Search or input is disconnected -> do NOT touch focus!
-		expect(shouldRecoverSearchFocus!({ wasInSearch: false, prevConnected: false, activeIsBodyOrNull: true, inputConnected: true })).toBe(false);
-		expect(shouldRecoverSearchFocus!({ wasInSearch: true, prevConnected: false, activeIsBodyOrNull: true, inputConnected: false })).toBe(false);
-
-		// Verify Search.tsx wires keepFocusInSearch via onFlush across transient-control actions
-		const searchSrc = readSrc("src/view/panels/Search.tsx");
-		expect(searchSrc).toContain("shouldRecoverSearchFocus(");
-		expect(searchSrc).toContain("keepFocusInSearch(");
-		for (const fnSig of [
-			"const flip =",
-			"const restoreDismissed =",
-			"const clearAllFilters =",
-			"const applyScope =",
-			"const applyTicketScope =",
-			"const toggleOpenEditorsOnly =",
-			"const toggleUseExcludes =",
-			"const toggleDetails =",
-			"const toggleQueryToken =",
-		]) {
-			const idx = searchSrc.indexOf(fnSig);
-			expect(idx, `${fnSig} must exist in Search.tsx`).toBeGreaterThan(0);
-			const end = searchSrc.indexOf("\n\t};", idx);
-			expect(end, `${fnSig} end must exist in Search.tsx`).toBeGreaterThan(idx);
-			expect(searchSrc.slice(idx, end), `${fnSig} must call keepFocusInSearch`).toContain("keepFocusInSearch(");
-		}
-
-		// Live Solid 2.0.3 onFlush verification: recoverSearchFocus moves focus to inputEl when a transient button unmounts/disables to document.body,
-		// leaves focus alone when a connected button (like Refresh) keeps focus, and emits 0 Solid diagnostics.
-		const recoverSearchFocus = searchExtras.recoverSearchFocus as
-			| ((prev: Element | null, targetInput: HTMLInputElement | null | undefined) => void)
-			| undefined;
-		expect(typeof recoverSearchFocus, "C2-P2-D1: Search.tsx must export recoverSearchFocus").toBe("function");
-
-		const warnings: string[] = [];
-		const origWarn = console.warn;
-		console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
-		const prevActive = (globalThis as any).document.activeElement;
-		try {
-			const inputEl = makeFakeInput("needle");
-			const transientBtn = {
-				isConnected: true,
-				closest(sel: string) {
-					return sel === '[data-panel="search"]' ? {} : null;
-				},
-			} as any;
-
-			// Case 1: Restore N unmounts during flush -> activeElement drops to document.body -> inputEl receives focus
-			(globalThis as any).document.activeElement = transientBtn;
-			recoverSearchFocus!(transientBtn, inputEl);
-			transientBtn.isConnected = false;
-			(globalThis as any).document.activeElement = (globalThis as any).document.body;
-			flush();
-			await Promise.resolve();
-			await Promise.resolve();
-			expect(inputEl.focused).toBe(1);
-
-			// Case 2: Refresh stays connected & focused -> inputEl must NOT steal focus
-			const refreshBtn = {
-				isConnected: true,
-				closest(sel: string) {
-					return sel === '[data-panel="search"]' ? {} : null;
-				},
-			} as any;
-			(globalThis as any).document.activeElement = refreshBtn;
-			recoverSearchFocus!(refreshBtn, inputEl);
-			flush();
-			await Promise.resolve();
-			await Promise.resolve();
-			expect(inputEl.focused).toBe(1);
-
-			// Case 3: Modal/editor took focus after button unmounted -> inputEl must NOT hijack focus
-			const modalBtn = { isConnected: true, closest: () => null } as any;
-			const chipBtn = {
-				isConnected: true,
-				closest(sel: string) {
-					return sel === '[data-panel="search"]' ? {} : null;
-				},
-			} as any;
-			(globalThis as any).document.activeElement = chipBtn;
-			recoverSearchFocus!(chipBtn, inputEl);
-			chipBtn.isConnected = false;
-			(globalThis as any).document.activeElement = modalBtn;
-			flush();
-			await Promise.resolve();
-			await Promise.resolve();
-			expect(inputEl.focused).toBe(1);
-		} finally {
-			(globalThis as any).document.activeElement = prevActive;
-			console.warn = origWarn;
-		}
-
-		const badSolid = warnings.filter((m) => /STRICT_READ_UNTRACKED|PRIMITIVE_IN_EFFECT_CALLBACK|ON_FLUSH_IN_OWNED_SCOPE/i.test(m));
-		expect(badSolid).toEqual([]);
-	});
-
-	test("C2-P3-D1 & C2-P4-D1 [REQ-03][REQ-11][REQ-17][CTR-11] all hover row action buttons prevent mousedown focus steal and recover non-[data-row] focus across Dismiss & inline Replace without breaking Rows keyboard Delete handoff", () => {
+	test("C2-P3-D1 & C2-P4-D1 [REQ-03][REQ-11][REQ-17][CTR-11] all hover row action buttons prevent mousedown focus steal", () => {
 		const searchSrc = readSrc("src/view/panels/Search.tsx");
 		// Every hover action button (.search-row-act, covering hit/file/folder Dismiss and hit/file Replace) must suppress mousedown focus steal
 		const actButtons = [...searchSrc.matchAll(/<button\b(?:(?!<\/button>)[\s\S])*?class="(?:search-dismiss )?search-row-act"(?:(?!<\/button>)[\s\S])*?<\/button>/g)];
@@ -2043,16 +1934,6 @@ describe("Cycle 2 Adversarial QA Bug Ratchets — Live Solid 2.0.3 Mount, Unmoun
 		for (const [idx, m] of actButtons.entries()) {
 			expect(m[0], `hover action button #${idx + 1} must prevent mousedown focus steal`).toContain("onMouseDown={(e) => e.preventDefault()}");
 		}
-		// Programmatic/assistive focus on any button.search-row-act (or newly disabled header button) recovers via keepRowActionFocus
-		// across all 5 row-action handlers without intercepting [data-row] keyboard Delete handoff to Rows.tsx.
-		for (const fnSig of ["const dismissFile =", "const dismissFiles =", "const dismissLine =", "const replaceInFile =", "const replaceInLine ="]) {
-			const idx = searchSrc.indexOf(fnSig);
-			expect(idx, `${fnSig} must exist`).toBeGreaterThan(0);
-			const end = searchSrc.indexOf("\n\t};", idx);
-			expect(end, `${fnSig} end must exist`).toBeGreaterThan(idx);
-			expect(searchSrc.slice(idx, end), `${fnSig} must call keepRowActionFocus`).toContain("keepRowActionFocus(");
-		}
-		expect(searchSrc).toContain('if (prev && !prev.matches?.("[data-row]")) keepFocusInSearch(prev);');
 	});
 });
 

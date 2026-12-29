@@ -168,7 +168,7 @@ describe("Phase 2 Red->Green Ratchets (View: B1-B6, B8, Q1-Q4, 27-Theme Contrast
 			"const pasteGridAt = async (",
 		];
 		for (const sig of asyncMutators) {
-			const body = extractFnBody(tvSrc, sig, 2700);
+			const body = extractFnBody(tvSrc, sig, 2900);
 			expect(body, `${sig} must guard disposed/model.isDisposed() after await`).toMatch(/disposed\s*\|\|\s*!model\s*\|\|\s*model\.isDisposed\(\)|isModelGone\(\)/);
 		}
 	});
@@ -520,7 +520,7 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		let altVersionId = 1;
 		let disposed = false;
 		const eol = initialText.includes("\r\n") ? "\r\n" : "\n";
-		const listeners = new Set<() => void>();
+		const listeners = new Set<(change: { isUndoing: boolean; isRedoing: boolean }) => void>();
 		const offsetAt = (lineNumber: number, column: number) => {
 			const lines = val.split(/\r\n|\n|\r/);
 			let off = 0;
@@ -549,7 +549,7 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 				val = next;
 				versionId++;
 				altVersionId++;
-				for (const fn of listeners) fn();
+				for (const fn of listeners) fn({ isUndoing: false, isRedoing: false });
 			},
 			getEOL: () => eol,
 			getEndOfLineSequence: () => (eol === "\r\n" ? 1 : 0),
@@ -584,10 +584,10 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 				val = next;
 				versionId++;
 				altVersionId++;
-				for (const fn of listeners) fn();
+				for (const fn of listeners) fn({ isUndoing: false, isRedoing: false });
 				return null;
 			},
-			onDidChangeContent(fn: () => void) {
+			onDidChangeContent(fn: (change: { isUndoing: boolean; isRedoing: boolean }) => void) {
 				listeners.add(fn);
 				return { dispose: () => listeners.delete(fn) };
 			},
@@ -1562,16 +1562,15 @@ describe("Cycle 2 Adversarial Behavioral & Solid 2.0.3 Mounted Ratchets (D1-D11)
 		const tvSrc = readSrc("src/view/editor/TableView.tsx");
 		// All menu/QuickPick async handlers check isModelGone() after await
 		for (const anchor of [
-			'await chooseFromMenu(`Actions for ${col}, row ${row + 1}`',
-			'await chooseFromMenu(`Actions for column ${col}`',
-			'await chooseFromMenu(`Actions for new row (${col})`',
-			'await chooseFromMenu("Table actions"',
+			"await about(row, menu)",
 			'await chooseFromMenu("Hidden columns"',
 			'title: "Group rows by column"',
 		]) {
 			const block = extractFnBody(tvSrc, anchor, 320);
 			expect(block, `Missing isModelGone() guard after ${anchor}`).toContain("isModelGone()");
 		}
+		// The menus of a cell, a column, the new row and the table are asked there.
+		for (const menu of ["`Actions for ${col}, row ${row + 1}`", "`Actions for column ${col}`", "`Actions for new row (${col})`", '"Table actions"']) expect(tvSrc).toMatch(new RegExp(`await chooseAbout\\(\\w+, \\(\\) => chooseFromMenu\\(${RegExp.escape(menu)}`));
 		// Cell & ghost edit menu items guard writable before entering edit mode
 		expect(extractFnBody(tvSrc, '} else if (picked === "edit") {', 220)).toContain("guardWritable()");
 		expect(extractFnBody(tvSrc, 'if (picked === "edit-ghost") {', 220)).toContain("guardWritable()");

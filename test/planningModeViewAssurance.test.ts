@@ -1791,7 +1791,7 @@ describe("Planning Mode — Bridge, Runtime Automation, Hygiene & Source Contrac
 		expect(planViewSrc).toContain("++layoutRun");
 		expect(planViewSrc).toContain("cancelActiveDrag");
 		expect(planViewSrc).toContain("SUGGESTED_ONLY");
-		expect(planViewSrc).toContain("lineToKeep(");
+		expect(planViewSrc).toContain("nodePlace(printed, next, lead)");
 		expect(planViewSrc).toContain("marqueeMoved(");
 		expect(planViewSrc).toContain("props.group");
 		expect(planViewSrc).toContain("nodeFor");
@@ -2671,9 +2671,9 @@ describe("Cycle 2 Real Solid 2.0.3 Mounts & Adversarial Ratchets (D1-D14)", () =
 			ctx.dispose();
 		}
 
-		// 2. PlanCodeDrilldown Target scripts handles Escape revert+blur; DraftAnswerInput handles Escape + holdsPendingEdit; inline edit guards IME
+		// 2. PlanCodeDrilldown Target scripts takes the text back on Escape and leads to the chart; DraftAnswerInput handles Escape + holdsPendingEdit; inline edit guards IME
 		const drilldownSrc = readSrc("src/view/plan/PlanCodeDrilldown.tsx");
-		expect(drilldownSrc).toMatch(/if \(e\.key === "Escape"\)[\s\S]{0,180}scripts\.revert\(\)[\s\S]{0,80}el\.blur\(\)/);
+		expect(drilldownSrc).toMatch(/if \(e\.key === "Escape"\)[\s\S]{0,180}scripts\.revert\(\)[\s\S]{0,80}focusEditor\(\)/);
 
 		const assistantSrc = readSrc("src/view/plan/PlanAssistant.tsx");
 		const draftFn = between(assistantSrc, "export function createDraftAnswer(", "export function StuckUnitAnswerInput(");

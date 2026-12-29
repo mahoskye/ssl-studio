@@ -1,5 +1,5 @@
 // The list of what the agent changed (ADR 0088), which stands over the question box until each is kept or undone.
-import { createEffect, createMemo, flush, For, Show, snapshot } from "solid-js";
+import { createEffect, createMemo, For, Show, snapshot } from "solid-js";
 import { baseName, dirName, relativeTo } from "../../shared/paths";
 import { Icon } from "../Icon";
 import { activeDoc, activePath, folderForPath, primaryFolder, relativeInWorkspace, workspaceKey } from "../state";
@@ -8,23 +8,12 @@ import { isGone } from "./outOfSight";
 import { agent } from "./store";
 
 /** The files the agent changed, until they are kept or undone: as VS Code has them, over the question box. */
-export function ChangedFiles(props: { leave: () => void }) {
+export function ChangedFiles() {
 	// What the agent made and somebody has taken away since is nothing to keep or to undo.
 	const list = () => changes.list.filter((change) => !isGone(change.path));
 	const shown = () => list().map((change) => change.path);
 	const total = () => list().reduce((sum, c) => ({ added: sum.added + c.added, removed: sum.removed + c.removed }), { added: 0, removed: 0 });
 	const isBusy = () => agent.busy && !agent.elsewhere;
-	// The button that was pressed goes with its file: the keyboard goes on to the next one, or to the question. Several
-	// files go one after another, and each is saved: that is looked at once the last of them is done.
-	let section: HTMLElement | undefined;
-	const press = (act: () => Promise<unknown>) => () =>
-		void act().then(() => {
-			flush();
-			if (document.activeElement && document.activeElement !== document.body) return;
-			const next = list().length ? section?.querySelector<HTMLElement>("button.primary") : null;
-			if (next) next.focus();
-			else props.leave();
-		});
 	createEffect(() => workspaceKey(), () => restoreChanges());
 	// A file that is opened again has its marks again.
 	createEffect(
@@ -42,14 +31,14 @@ export function ChangedFiles(props: { leave: () => void }) {
 	};
 	return (
 		<Show when={list().length}>
-			<section ref={section} class="agent-changes" aria-label="Files the agent changed">
+			<section class="agent-changes" aria-label="Files the agent changed">
 				<Show when={list().length > 1}>
 					<div class="agent-change">
 						<strong>{list().length} files changed</strong>
 						<Counts of={total()} />
 						<NewProblems of={list()} />
-						<button type="button" class="primary" disabled={isBusy()} title="Keep every change" onClick={press(() => keep(shown()))}>Keep</button>
-						<button type="button" disabled={isBusy()} title="Put every file back as it was" onClick={press(() => undo(shown()))}>Undo</button>
+						<button type="button" class="primary" disabled={isBusy()} title="Keep every change" onClick={() => void keep(shown())}>Keep</button>
+						<button type="button" disabled={isBusy()} title="Put every file back as it was" onClick={() => void undo(shown())}>Undo</button>
 					</div>
 				</Show>
 				<ul>
@@ -62,8 +51,8 @@ export function ChangedFiles(props: { leave: () => void }) {
 								<Show when={change.before === null}><span class="agent-change-new">new</span></Show>
 								<Counts of={change} />
 								<NewProblems of={[change]} />
-								<button type="button" class={{ primary: list().length === 1 }} disabled={isBusy()} aria-label={`Keep the change in ${relativeInWorkspace(change.path)}`} onClick={press(() => keep([change.path]))}>Keep</button>
-								<button type="button" disabled={isBusy()} aria-label={`Undo the change in ${relativeInWorkspace(change.path)}`} onClick={press(() => undo([change.path]))}>Undo</button>
+								<button type="button" class={{ primary: list().length === 1 }} disabled={isBusy()} aria-label={`Keep the change in ${relativeInWorkspace(change.path)}`} onClick={() => void keep([change.path])}>Keep</button>
+								<button type="button" disabled={isBusy()} aria-label={`Undo the change in ${relativeInWorkspace(change.path)}`} onClick={() => void undo([change.path])}>Undo</button>
 							</li>
 						)}
 					</For>

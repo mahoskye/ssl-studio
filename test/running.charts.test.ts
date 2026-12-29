@@ -187,3 +187,70 @@ test("the chart and the text of a plan stand at the same step, and a text that c
 	await app.seesNo("unsaved changes");
 	expect(app.disk(PLAN)).toBe(LEVELS);
 }));
+
+test("in a plan written on one line the arrows go from step to step, and a change leaves the step chosen and the line one", inApp({ files: { [PLAN]: JSON.stringify(JSON.parse(LEVELS)) } }, async (app) => {
+	await app.chart(PLAN);
+	await app.keys("down");
+	await chosen(app, "Start, start");
+	await app.keys("down");
+	await chosen(app, "Read the gauge, step");
+	await app.keys("down", "down");
+	await chosen(app, "Mark it, step");
+	await app.keys("up", "f2");
+	await app.sees('textbox "The node\'s words" (= "Is it dry?", HAS THE KEYBOARD)');
+	await app.type("Is it frozen?");
+	await app.keys("enter");
+	await chosen(app, "Is it frozen?, decision");
+	await app.click('.graph-canvas [aria-label^="End"]');
+	await chosen(app, "End, end");
+	await app.keys("escape", "down");
+	await chosen(app, "Start, start");
+	await app.keys("mod+s");
+	await app.saved(PLAN, JSON.stringify(JSON.parse(LEVELS)).replace("Is it dry?", "Is it frozen?"));
+}));
+
+test("keys that come before the chart is drawn anew are not lost: an arrow goes on from the step that came back, and words into the box of a new one", inApp({ files: { [PLAN]: LEVELS } }, async (app) => {
+	await app.chart(PLAN);
+	await app.keys("down", "down", "delete");
+	await app.seesNo("Read the gauge", ".graph-canvas");
+	await app.quickly("mod+z", "down");
+	await chosen(app, "Is it dry?, decision");
+	// The keys after an arrow that waits wait with it, also those for the box that one of them opens.
+	await app.keys("up", "delete");
+	await app.seesNo("Read the gauge", ".graph-canvas");
+	await app.quickly("mod+z", "down", "down", "f2", "d", "u", "g", "enter");
+	await chosen(app, "dug, step");
+	await app.quickly("enter", "f", "i", "l", "l");
+	await app.sees('textbox "The node\'s words" (= "fill", HAS THE KEYBOARD)');
+	expect(await app.measure<boolean>(`(() => { const box = document.activeElement.getBoundingClientRect(), step = document.querySelector('.graph-canvas [aria-label^="New step"]').getBoundingClientRect(); return getComputedStyle(document.activeElement).opacity === "1" && box.bottom > step.top && box.top < step.bottom; })()`)).toBe(true);
+	await app.keys("enter", "mod+s");
+	await app.saved(PLAN, but(LEVELS,
+		[`"text": "Mark it",`, `"text": "dug",`],
+		[`"text": "End" }`, `"text": "End" },\n    { "id": "n7", "kind": "step", "text": "fill" }`],
+		[`{ "from": "n4",   "to": "n5" }`, `{ "from": "n7", "to": "n5" }`],
+		[`{ "from": "n5", "to": "n6" }`, `{ "from": "n5", "to": "n6" },\n    { "from": "n4", "to": "n7" }`]));
+}));
+
+test("a search result in a plan on one line chooses its step in the chart, or its arrow", inApp({ files: { [PLAN]: JSON.stringify(JSON.parse(LEVELS)) } }, async (app) => {
+	await app.chart(PLAN);
+	for (const [words, is] of [["In red", "Mark it, step"], ['"label":"no"', 'Way out of "Is it dry?" to "Write its line", labelled no'], ["Write its", "Write its line, step"]] as const) {
+		await app.keys("mod+shift+f", "mod+a");
+		await app.type(words);
+		await app.sees("1 result in 1 file");
+		await app.sees(words, "[aria-label='Search results']");
+		await app.click(await app.in("[aria-label='Search results']", "1 "));
+		await chosen(app, is);
+	}
+}));
+
+test("beside the chart the start that is chosen is named, with a cross that goes back to what is said of the plan", inApp({ files: { [PLAN]: LEVELS } }, async (app) => {
+	await app.chart(PLAN);
+	await app.keys("down");
+	await app.sees("Selected start");
+	await app.click("Close selected start");
+	await app.seesNo("Selected start");
+	await app.click('.graph-canvas [aria-label^="End"]');
+	await app.sees("Selected end");
+	await app.click("Close selected end");
+	await app.seesNo("Selected end");
+}));

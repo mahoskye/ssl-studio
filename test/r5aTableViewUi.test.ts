@@ -627,7 +627,7 @@ describe("Source invariants across TableView.tsx, CsvFormatDialog.tsx, and table
 		expect(tvSrc).toContain("if (defVal === null) return;");
 		expect(tvSrc).toContain("const changed = applyCellUpdates(updates);");
 		expect(tvSrc).toContain("const curIdx = targetRow ?? current();");
-		expect(tvSrc).toMatch(/fmt === "tsv"\s*\?\s*hasHeader\(\)\s*\?\s*tableToTsv\(headers, bodyRows\)/);
+		expect(tvSrc).toMatch(/fmt === "tsv"\s*\?\s*hasHeader\(\)\s*\?\s*copiedUnderNames\(headers, bodyRows\)/);
 	});
 
 	test("Repair 11: CsvFormatDialog keeps search visible while non-empty & clears on <= 6; CSS fill-handle z-index sits below frozen cols", () => {

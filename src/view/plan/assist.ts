@@ -1566,16 +1566,6 @@ export function toggleSelection(current: ReadonlySet<string>, id: string): { ids
 	return { ids, lead: ids.has(id) ? id : ([...ids][0] ?? null) };
 }
 
-/**
- * The line to put the text cursor back on after an edit made from the chart, so that the selection stays where
- * it was. The chart's selection is the node on the cursor's line, and the cursor does not hold its line through an
- * edit of several lines (an auto-layout, a nudge of several nodes): the editor leaves it at one end of what was
- * replaced, on another node's line. Null when nothing was selected, or the node is no longer in the plan.
- */
-export function lineToKeep(text: string, plan: Plan, lead: string | null | undefined): number | null {
-	return lead ? (nodeLines(text, plan).get(lead) ?? null) : null;
-}
-
 /** Applies one delta `(dx, dy)` to every node in `ids`, producing a single clean Plan update. */
 export function batchOffsetPlanNodes(
 	plan: Plan,

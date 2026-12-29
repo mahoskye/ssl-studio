@@ -29,7 +29,6 @@ import { noteCursor } from "../navigation";
 import { docs, isMarkdown } from "../project";
 import { canonical, dismiss, documents, folderForPath, holdsPendingEdit, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openFile, readOnlyFolderForPath, relativeInWorkspace, resolveLiveSettingsForPath, setState, saidNow, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
-import { keyboardIsLostIn } from "../keyboardHome";
 import { typedBox } from "../typedBox";
 import { keyboardIsFree, registerBlocksView, unregisterBlocksView, type BlocksBridgeHandle } from "./blocksBridge";
 import {
@@ -1457,7 +1456,8 @@ export function BlocksView(props: { path: string; group: number }) {
 		if (!tpl) return;
 		const model = doc()?.model;
 		if (!canChange(model)) return;
-		insertProcedure(model, snippetAsText(tpl.body()));
+		// On to the cards, where the new one is chosen: on the button, Home and Down opened its menu again.
+		if (insertProcedure(model, snippetAsText(tpl.body()))) scroller?.focus({ preventScroll: true });
 	};
 	const addNewRegion = async () => {
 		const model = doc()?.model;
@@ -1481,7 +1481,7 @@ export function BlocksView(props: { path: string; group: number }) {
 			return notify(`“${folder?.name ?? "This folder"}” is marked read-only. Unlock the folder to edit blocks.`);
 		}
 		const { line, text } = newProcedureAt(null, null, model.getLinesContent(), `/* region ${name};\n\n/* endregion;\n`);
-		insertRawAt(line, text);
+		if (insertRawAt(line, text)) scroller?.focus({ preventScroll: true });
 	};
 	const scrollToLocalProcedure = (procName: string, fromLine?: number) => {
 		const target = findProcedureByName(tree.root, procName);
@@ -2130,13 +2130,6 @@ export function BlocksView(props: { path: string; group: number }) {
 		(key) => {
 			if (key) queueMicrotask(() => scroller?.querySelector(".selected")?.scrollIntoView({ block: "nearest" }));
 		},
-	);
-	// A button of a card is drawn anew with the card, and the keyboard was on it: after "Move down" or "Wrap in a
-	// region…" it was on nothing, and Ctrl+Z took nothing back.
-	createEffect(
-		() => read(),
-		() => queueMicrotask(() => scroller?.isConnected && keyboardIsLostIn(scroller) && scroller.focus({ preventScroll: true })),
-		{ defer: true },
 	);
 	// Leaving an edit gives the keys back to the view and clears the edit start version anchor.
 	createEffect(
@@ -3822,6 +3815,7 @@ export function BlocksView(props: { path: string; group: number }) {
 					class="blocks-scroll"
 					ref={(el) => (scroller = el)}
 					tabindex={0}
+					data-keyboard-home=""
 					role="group"
 					aria-label="Script and procedure workbench. Arrow keys move between cards."
 					onDragOver={updateCardDrop}
@@ -3881,7 +3875,7 @@ export function BlocksView(props: { path: string; group: number }) {
 					<Show when={normFilter() && scriptStats().procedures > 0 && scriptStats().matchedProcedures === 0}>
 						<div class="wb-empty-filter">
 							<p>No procedures or regions match “{filterText().trim()}”.</p>
-							<button type="button" class="blocks-bar-btn" onClick={() => setFilterText("")}>
+							<button type="button" class="blocks-bar-btn" data-clears-filter="" onClick={() => setFilterText("")}>
 								Clear filter
 							</button>
 						</div>
