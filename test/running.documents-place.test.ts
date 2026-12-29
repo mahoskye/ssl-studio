@@ -240,42 +240,56 @@ test("a cursor that was in sight stays in sight where high pictures are drawn ab
 const rain = (...days: string[]) => ["# The rain", "", ...days.flatMap((day) => [day, ""]), ...Array.from({ length: 90 }, (_, n) => [`Station no. ${n + 1}.`, ""]).flat()].join("\n");
 const DAY = Array.from({ length: 420 }, (_, n) => (n % 5 ? "rain" : `hour${n}`)).join(" ");
 
-test("where another program takes a long line out above the page, or puts it back, the next view begins at what is at the top by then", inApp({ files: { "docs/rain.md": rain(DAY) } }, async (app) => {
-	/** The first station in sight, on the page or in the source. */
-	const first = () =>
-		app.measure<number>(`(() => {
-			const page = document.querySelector(".cm-md-host") ?? document.querySelector(".monaco-editor");
-			const edge = page.getBoundingClientRect().top + 6;
-			return Math.min(...[...page.querySelectorAll(".cm-line, .view-line")].filter((line) => line.getBoundingClientRect().bottom > edge).map((line) => Number(/no\\.\\s(\\d+)/.exec(line.textContent)?.[1] ?? Infinity)));
-		})()`);
-	const goesTo = async (view: string, station: number) => {
-		let now = 0;
-		await app.click(view);
-		await app.until(() => `${view} begins at station ${station}: ${now}`, async () => (await app.measure<boolean>(`!!document.querySelector(".cm-md-host") === ${view === "Live"}`)) && Math.abs((now = await first()) - station) < 2, 5000);
-		// From a key on nothing holds the page.
-		await app.keys("escape");
-	};
-	/** Another station is at the top then, as nothing scrolls. */
-	const written = async (text: string) => {
-		const before = await first();
-		writeFileSync(app.path("docs/rain.md"), text);
-		await app.until("another station is at the top", async () => Math.abs((await first()) - before) > 4);
-		return first();
-	};
+/** The first station in sight, on the page or in the source. */
+const firstStation = (app: RunningApp) =>
+	app.measure<number>(`(() => {
+		const page = document.querySelector(".cm-md-host") ?? document.querySelector(".monaco-editor");
+		const edge = page.getBoundingClientRect().top + 6;
+		return Math.min(...[...page.querySelectorAll(".cm-line, .view-line")].filter((line) => line.getBoundingClientRect().bottom > edge).map((line) => Number(/no\\.\\s(\\d+)/.exec(line.textContent)?.[1] ?? Infinity)));
+	})()`);
+/** Opens the stations, and goes down until so many are above the page: how many rows a long line takes is the font's. */
+const amongStations = async (app: RunningApp, above: number) => {
 	await app.open("rain.md");
-	await app.sees("hour0 rain");
-	// Until the long line is above the page: how many rows it takes is the font's.
-	await app.until("a few stations are above the page too", async () => {
-		if ((await first()) > 5) return true;
+	await app.sees("Station no. 1.");
+	await app.until(`${above} stations are above the page`, async () => {
+		if ((await firstStation(app)) > above) return true;
 		await app.wheel(300, ".cm-md-host");
 		return false;
 	});
 	await still(app);
-	const station = await first();
-	await goesTo("Source", station);
-	await goesTo("Live", station);
+	return firstStation(app);
+};
+const beginsAt = async (app: RunningApp, view: string, station: number) => {
+	let now = 0;
+	await app.click(view);
+	await app.until(() => `${view} begins at station ${station}: ${now}`, async () => (await app.measure<boolean>(`!!document.querySelector(".cm-md-host") === ${view === "Live"}`)) && (now = await firstStation(app)) === station);
+};
+/** Another program writes the file. Another station is at the top then, as nothing scrolls. */
+const writtenOver = async (app: RunningApp, text: string) => {
+	const before = await firstStation(app);
+	writeFileSync(app.path("docs/rain.md"), text);
+	await app.until("another station is at the top", async () => Math.abs((await firstStation(app)) - before) > 4);
+	return firstStation(app);
+};
+
+test("where another program takes a long line out above the page, the source begins at what is at the top of the page by then", inApp({ files: { "docs/rain.md": rain(DAY) } }, async (app) => {
+	const station = await amongStations(app, 5);
+	await beginsAt(app, "Source", station);
+	// From a key on nothing holds the page.
+	await app.keys("escape");
+	await beginsAt(app, "Live", station);
+	await app.keys("escape");
 	await still(app);
-	await goesTo("Source", await written(rain()));
-	await goesTo("Live", await written(rain(DAY)));
+	await beginsAt(app, "Source", await writtenOver(app, rain()));
+	expect(app.disk("docs/rain.md")).toBe(rain());
+}));
+
+test("where another program puts a long line in above what the source shows, Live begins at what is at its top by then", inApp({ files: { "docs/rain.md": rain() } }, async (app) => {
+	// So many that the long line does not reach into the page: with a part of it at the top any place in it looks like the right one.
+	await beginsAt(app, "Source", await amongStations(app, 30));
+	await app.keys("escape");
+	const station = await writtenOver(app, rain(DAY));
+	expect(station).toBeGreaterThan(5);
+	await beginsAt(app, "Live", station);
 	expect(app.disk("docs/rain.md")).toBe(rain(DAY));
 }));

@@ -45,7 +45,7 @@ test("back from the source a long document has its text all over the page, where
 const ROUND = lf("# The round", "", "Before.", "", "## Noon", "", "At twelve.", "", "## Night", "", "Late.", "", "### Frost", "", "Cold.", "", ...Array.from({ length: 9 }, (_, n) => `## Gauge ${n}\n\nRead by eye.\n`), "## Home", "", "Done.");
 
 test("the heading that was gone to stays the current one until somebody scrolls or puts the cursor elsewhere", inApp({ files: { "docs/round.md": ROUND } }, async (app) => {
-	const current = async (heading: string) => app.until(`"${heading}" is the current heading`, async () => (await app.look(OUTLINE)).split("\n").filter((row) => /Current section/.test(row)).map((row) => /"(.*) Current section"/.exec(row)?.[1]).join() === heading, 3000);
+	const current = async (heading: string) => app.until(`"${heading}" is the current heading`, async () => (await app.look(OUTLINE)).split("\n").filter((row) => /Current section/.test(row)).map((row) => /"(.*) Current section"/.exec(row)?.[1]).join() === heading);
 	/** The page glides, and what stands at its top changes on the way: the heading once it has come to rest. */
 	const still = async (heading: string) => {
 		await app.until("the page is still", () => app.measure<boolean>("new Promise((said) => { const page = document.querySelector('.cm-md-host'), at = page?.scrollTop; setTimeout(() => said(!!page && page.scrollTop === at), 120); })"));
@@ -91,7 +91,8 @@ test("the heading that was gone to stays the current one until somebody scrolls 
 		await app.click(view);
 		await still("Gauge 8");
 	}
-	await app.keys("ctrl+home");
+	// By itself: with Ctrl a browser on a Mac goes nowhere.
+	await app.keys("home");
 	await still("The round");
 	await app.click("Live");
 	await app.type("!");
@@ -185,7 +186,7 @@ test("the marks within the words of a link are not shown, in Live and in Read, u
 	})()`);
 	const shows = async (view: string, wanted: string[]) => {
 		let now: string[] = [];
-		await app.until(() => `${view}: ${JSON.stringify(now)}`, async () => Bun.deepEquals((now = await line()), wanted), 3000);
+		await app.until(() => `${view}: ${JSON.stringify(now)}`, async () => Bun.deepEquals((now = await line()), wanted));
 	};
 	const clean = ["Read the old, last and [first] list of 2025 and then go.", "old|then", "last", "list"];
 	await app.open("lists.md");
@@ -219,6 +220,9 @@ test("the marks within the words of a link are not shown, in Live and in Read, u
 	// The title of a callout, which is a box in Live.
 	const TITLE = ".cm-md-callout-title";
 	await app.until("the title is drawn", () => app.measure<boolean>(`(() => { const title = document.querySelector("${TITLE}"); return title.innerText === "See the new one" && title.querySelector("a strong")?.textContent === "new" && getComputedStyle(title.querySelector("a")).color === getComputedStyle(document.querySelector(".cm-line .cm-md-link")).color; })()`));
+	// The mouse rests on the picture still, and what that leads to is shown over it by now, or in a moment: right over the title.
+	await app.hover({ x: 700, y: 700 });
+	await app.until("nothing is shown over the page", () => app.measure<boolean>("!document.querySelector('.md-hover-card')"));
 	await app.hover(`${TITLE} a`);
 	await app.until("what the link leads to is shown over it", () => app.measure<boolean>("!!document.querySelector('.md-hover-card')?.textContent.includes('At noon')"));
 	await leads(`${TITLE} a`);
@@ -230,7 +234,7 @@ const ROUND_LINKS = lf("# River round", "", "[one](old/wells.md), [two](old/snow
 test("the keyboard goes on to the next link of the list when one is mended, and to the callout when its kind is changed", inApp({ files: { "docs/round.md": ROUND_LINKS, "docs/wells.md": lf("# Wells"), "docs/snow.md": lf("# Snow"), "docs/rain.md": lf("# Rain"), "docs/day.md": lf("# Day", "", "The river round is long."), "docs/week.md": lf("# Week", "", "After the river round.") } }, async (app) => {
 	const comesTo = async (what: string) => {
 		let now = "";
-		await app.until(() => `the keyboard at ${what}, and not at ${now}`, async () => (now = await app.keyboard()) === what, 3000);
+		await app.until(() => `the keyboard at ${what}, and not at ${now}`, async () => (now = await app.keyboard()) === what);
 	};
 	const press = (title: string) => app.click(`[title='${title}']`);
 	await app.open("round.md");

@@ -7,6 +7,14 @@ const crlf = (...lines: string[]) => lines.map((line) => `${line}\r\n`).join("")
 const lf = (...lines: string[]) => lines.map((line) => `${line}\n`).join("");
 /** What completion offers in a document. It stands in the editor, of which `look` tells the lines only. */
 const OFFERED = ".cm-tooltip-autocomplete";
+/**
+ * Until the list offers this and takes a key. For 75 ms after it came the editor gives Enter to the text, for whoever types on has
+ * not seen it yet. On a busy machine it comes only after the last letter.
+ */
+const offers = async (app: RunningApp, choice: string | RegExp) => {
+	await app.sees(choice, OFFERED);
+	await app.measure("new Promise((taken) => setTimeout(taken, 80))");
+};
 /** The middle of the thing with that number among those that fit, once it is drawn. */
 const nth = async (app: RunningApp, selector: string, n: number) => {
 	const drawn = `document.querySelectorAll(${JSON.stringify(selector)})[${n}]`;
@@ -70,14 +78,14 @@ test("a link is written by the name that is offered, leads to its heading, and B
 	await app.open("notes.md");
 	await app.toEnd();
 	await app.type("\nSee [[Round");
-	await app.sees(/"Round no\.2\.md docs\/Round no\.2\.md" \(selected\)/, OFFERED);
+	await offers(app, /"Round no\.2\.md docs\/Round no\.2\.md" \(selected\)/);
 	await app.keys("enter");
 	await app.type(", [[Round no.2#Ev");
-	await app.sees(/"Evening H2" \(selected\)/, OFFERED);
+	await offers(app, /"Evening H2" \(selected\)/);
 	await app.keys("enter");
 	// Of two files of one name the folder says which.
 	await app.type(" and [[gauges");
-	await app.sees("docs/south/gauges.md", OFFERED);
+	await offers(app, "docs/south/gauges.md");
 	await app.keys("down", "enter");
 	await app.type(".");
 	// An address that is pasted on a word that is chosen makes a link of the word.

@@ -5,11 +5,12 @@
 //
 // Each says its address in one line. Both are there for one process of tests, which holds the other end of their input:
 // that end closes when the process is gone, by whatever it was stopped, and then they end and clear away what they made.
-// Where these two are killed as well, as `killall -9 bun` does, nobody is left to do that: Chrome goes on running and is to be
-// ended by hand. Its folder and the project's are cleared a day later, when a page is built (test/runningApp.ts).
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+// Where these two are killed as well, nobody is left to do that, and the next run clears their folders away (test/runningApp.ts).
+// Windows does so with everything that a killed program has started, Chrome too. Elsewhere it takes a `killall -9 bun`, and
+// then Chrome goes on running and is to be ended by hand.
+import { existsSync, mkdtempSync, readFileSync, readlinkSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { findChrome, WITH_A_MOUSE } from "../tools/workday/browser";
 
 const [what, ...given] = process.argv.slice(2);
@@ -92,7 +93,7 @@ function installed(): string {
 
 async function browser() {
 	const chrome = installed();
-	const profile = mkdtempSync(join(tmpdir(), "ssl-studio-browser-"));
+	const profile = mkdtempSync(join(tmpdir(), `ssl-studio-browser-${process.pid}-`));
 	const said = join(profile, "said.txt");
 	const program = Bun.spawn(
 		[
@@ -101,8 +102,30 @@ async function browser() {
 			"--disable-extensions", "--disable-background-networking", "--disable-component-update", "--disable-default-apps", "--disable-sync", "--disable-breakpad", "--mute-audio", "--password-store=basic", "--use-mock-keychain", "--process-per-site",
 			"about:blank",
 		],
-		{ stdin: "ignore", stdout: "ignore", stderr: Bun.file(said) },
+		// A group of its own, by which all that it starts can be ended. Windows would let a detached one outlive a run that is killed.
+		{ stdin: "ignore", stdout: "ignore", stderr: Bun.file(said), detached: process.platform !== "win32" },
 	);
+	/**
+	 * Clears away what it wrote, once it has ended. The programs that it started can go on for a moment, and one of them writes what
+	 * it kept into the folder, which is back then. An installed Chrome also has a folder beside it, for its lock.
+	 */
+	const clearUp = async () => {
+		const goOn = () => {
+			try {
+				return process.kill(-program.pid, "SIGKILL");
+			} catch {
+				return false;
+			}
+		};
+		// Windows clears no folder away that a program still has open.
+		if (process.platform !== "win32") for (const from = Date.now(); goOn() && Date.now() - from < 10_000; ) await Bun.sleep(5);
+		try {
+			await clear(dirname(readlinkSync(join(profile, "SingletonSocket"))));
+		} catch {
+			// It has none.
+		}
+		await clear(profile);
+	};
 	let there = false;
 	let stopped = false;
 	const end = async () => {
@@ -112,7 +135,7 @@ async function browser() {
 		const sure = setTimeout(() => program.kill("SIGKILL"), 2000);
 		await program.exited;
 		clearTimeout(sure);
-		await clear(profile);
+		await clearUp();
 		process.exit(0);
 	};
 	void listen(() => {}, end);
@@ -132,7 +155,7 @@ async function browser() {
 	// It ended by itself: why is in what it wrote. That has the page's console in it too, which can be long and says nothing of this.
 	const own = readFileSync(said, "utf8").split(/^(?=\[\d+[:/])/m).filter((entry) => !/^\[[^\]]*:CONSOLE\b/.test(entry)).join("");
 	console.error(`${there ? "" : "The browser did not start. "}It ended with ${program.signalCode ?? `code ${program.exitCode}`}. ${own.trim().slice(-600)}`.trim());
-	await clear(profile);
+	await clearUp();
 	process.exit(1);
 }
 

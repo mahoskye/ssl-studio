@@ -276,7 +276,7 @@ async function host(folder: string) {
 			await browser.paste(text);
 			return after("paste", { chars: text.length, into: (await browser.page<any>("front")).keyboard });
 		},
-		click: (what, how = {}) => act(["click", what, ...(how.button === "right" ? ["--right"] : []), ...(how.modifiers === 2 ? ["--ctrl"] : [])]),
+		click: (what, how = {}) => act(["click", what, ...(how.button === "right" ? ["--right"] : []), ...(how.beside ? ["--ctrl"] : [])]),
 		wheel: (by, over) => act(["scroll", String(by), over]),
 		look: (within) => browser.page<string>("look", within),
 		front: async () => {

@@ -15,7 +15,8 @@ export type Driver = {
 	keys(...combos: string[]): Promise<unknown>;
 	type(text: string): Promise<unknown>;
 	paste(text: string): Promise<unknown>;
-	click(what: string, how?: { button?: "left" | "right"; modifiers?: number }): Promise<unknown>;
+	/** `beside` holds what chooses a row beside those chosen: Ctrl, or Command on a Mac, where Ctrl opens the menu. */
+	click(what: string, how?: { button?: "left" | "right"; beside?: boolean }): Promise<unknown>;
 	/** Over a place, `x,y`. */
 	wheel(by: number, over: string): Promise<unknown>;
 	look(within?: string): Promise<string>;
@@ -24,7 +25,7 @@ export type Driver = {
 };
 
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
-const CTRL = { modifiers: 2 };
+const BESIDE = { beside: true };
 const RIGHT = { button: "right" as const };
 
 /** Until something is so. What was waited for is said when it does not come. */
@@ -208,7 +209,7 @@ export async function stage(d: Driver, paths: string[], back = false): Promise<s
 			row = await rowOf(place.rel);
 		}
 		if (!row) throw new Error(`${paths[i]} is not among the ${group.toLowerCase()} of ${place.folder}. Nothing was staged.`);
-		await d.click(row.n, i ? CTRL : {});
+		await d.click(row.n, i ? BESIDE : {});
 		last = place.rel;
 	}
 	const row = (await rowOf(last))!;

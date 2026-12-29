@@ -204,7 +204,7 @@ export function showPanel(id: PanelId, quiet = false) {
 			s.rightView = id;
 			s.settings.layout.left = true;
 		});
-		if (!quiet) setTimeout(() => focusPanel(id), 0);
+		if (!quiet) handOver(id);
 		return;
 	}
 	setNarrowHosted(null);
@@ -213,8 +213,21 @@ export function showPanel(id: PanelId, quiet = false) {
 		s[viewKey(side)] = id;
 		s.settings.layout[side] = true;
 	});
-	// Once the panel is drawn. Asking for a panel that is already showing still takes the keyboard to it.
-	if (!quiet) setTimeout(() => focusPanel(id), 0);
+	// Asking for a panel that is already showing still takes the keyboard to it.
+	if (!quiet) handOver(id);
+}
+
+/**
+ * Takes the keyboard to a panel once it is drawn. Its box can have the keyboard before that, as that of Search has, and
+ * somebody has typed in it by then: with its words chosen now, they would go with the next key.
+ */
+function handOver(id: PanelId) {
+	const box = () => document.querySelector<HTMLInputElement>(`[data-panel="${id}"] [data-autofocus]`);
+	const before = box()?.value;
+	setTimeout(() => {
+		const now = box();
+		if (!now || now !== document.activeElement || now.value === before) focusPanel(id);
+	}, 0);
 }
 
 /**

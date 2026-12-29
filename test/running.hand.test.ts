@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { linesOfWork, WORK, type Driver } from "../tools/workday/hand";
-import { inApp, type RunningApp } from "./runningApp";
+import { CTRL, inApp, type RunningApp } from "./runningApp";
 import { WELLS } from "./runningProject";
 
 const place = (what: string) => (/^\d+,\d+$/.test(what) ? { x: Number(what.split(",")[0]), y: Number(what.split(",")[1]) } : what);
@@ -13,7 +13,7 @@ const handOf = (app: RunningApp, folders: Record<string, string>): Driver => ({
 	keys: (...combos) => app.keys(...combos),
 	type: (text) => app.type(text),
 	paste: (text) => app.paste(text),
-	click: (what, how) => app.click(place(what), how),
+	click: (what, { button, beside } = {}) => app.click(place(what), { button, ...(beside ? CTRL : {}) }),
 	wheel: (by, over) => app.wheel(by, place(over)),
 	look: (within) => app.look(within),
 	front: () => app.front(),

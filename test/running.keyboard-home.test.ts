@@ -79,6 +79,20 @@ test("after a notice, the list of notices or the panel below is put away, what i
 	await saveAs(app, "src/Reports/Weekly.ssl", REPORT.replace("\taAdd(aLines", "abcde\taAdd(aLines"));
 }));
 
+/**
+ * From here on a button that is greyed out lets go of the keyboard at once, as in Chrome 151. The standard of HTML has that done with
+ * the next picture, and in a browser that does so what is drawn beside the button finds the keyboard taken: there the script could
+ * not take it, and this test would ask for nothing.
+ */
+const letsGoAtOnce = (app: RunningApp) =>
+	app.measure(`void (() => {
+		const { setAttribute } = Element.prototype;
+		Element.prototype.setAttribute = function (name, value) {
+			setAttribute.call(this, name, value);
+			if (name === "disabled" && document.activeElement === this) this.blur();
+		};
+	})()`);
+
 test("in History the steps go on under the keys: at each end the other button has the keyboard, and in between it stays", inApp({ files: WELLS }, async (app) => {
 	await app.open("Weekly.ssl");
 	await app.sees("PROCEDURE Weekly");
@@ -111,7 +125,9 @@ test("in History the steps go on under the keys: at each end the other button ha
 	await app.sees("Restore this snapshot");
 	// With its text: a comparison that is closed before that has nothing to give the keyboard away for.
 	await app.until("the comparison is drawn", () => app.measure<boolean>("document.querySelectorAll('.monaco-diff-editor .view-line').length > 2"));
+	await letsGoAtOnce(app);
 	await app.click("[aria-label='Newer revision']");
+	await app.until("the comparison is closed", () => app.measure<boolean>("!document.querySelector('.monaco-diff-editor')"));
 	await at("At Current · 2 revisions", "Older");
 	await app.keys("space");
 	await at("2 / 2", "Older");

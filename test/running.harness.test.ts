@@ -1,13 +1,13 @@
 // The harness of the tests in the running app (test/runningApp.ts, ADR 0119): what it promises to the tests, and that nothing of it is
 // left when a run is stopped.
 import { expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser } from "../tools/workday/browser";
 import { inApp, MAC, type RunningApp } from "./runningApp";
 import { DEPTHS, WELLS } from "./runningProject";
-import { aRun, leftIn, madeIn, outcomes, until } from "./runningRuns";
+import { aRun, leftIn, madeIn, outcomes, ROOT, until } from "./runningRuns";
 
 /** How long programs may take to come or to go. What does not end by itself is there after it too: the time says nothing of it. */
 const AS_LONG_AS_IT_TAKES = 60_000;
@@ -19,36 +19,104 @@ const browserOf = (folder: string) => {
 	return { http: `http://127.0.0.1:${port}/json/version`, socket: `ws://127.0.0.1:${port}${path!.trim()}` };
 };
 
+/**
+ * Until nothing is left of a run that was killed. Elsewhere its helpers live on for that moment and clear up (test/runningHost.ts).
+ * Windows ends them with it, so nothing goes on running there either, and what was written goes when the next run starts.
+ */
+const cleared = async ({ folder, made, next }: { folder: string; made: () => string[]; next: () => Promise<void> }) => {
+	if (process.platform === "win32") await next();
+	// Windows holds the folder of a process that is still there, and so tells of the language server too.
+	await until(() => `the folders of the run are gone. There are:\n${leftIn(folder)}`, () => !made().length, AS_LONG_AS_IT_TAKES);
+};
+
 test("a run that is killed takes its app, the language server and its browser along, and what they wrote", async () => {
 	await aRun(`test("waits", inApp({ files: { "Depths.ssl": "/* Depths;\\n" } }, async (app) => {
 		await app.open("Depths.ssl");
 		says(await app.measure("location.href"));
 		await app.sees("what never comes");
-	}));`, async ({ folder, made, kill, ended }) => {
+	}));`, async ({ folder, made, kill, ended, next }) => {
 		await until("the app is there", () => existsSync(join(folder, "says.txt")), 60_000);
 		const app = readFileSync(join(folder, "says.txt"), "utf8");
 		const browser = browserOf(folder).http;
 		expect([await answers(app), await answers(browser), made().length]).toEqual([true, true, 2]);
 		kill();
 		await ended;
-		// Windows holds the folder of a process that is still there, and so tells of the language server too.
-		await until(() => `the app, the browser and their folders are gone. There are:\n${leftIn(folder)}`, async () => !(await answers(app)) && !(await answers(browser)) && !made().length, AS_LONG_AS_IT_TAKES);
+		await until("the app and the browser are gone", async () => !(await answers(app)) && !(await answers(browser)), AS_LONG_AS_IT_TAKES);
+		await cleared({ folder, made, next });
 	});
 });
 
 test("scripts/test.ts that is killed takes the tests along that it runs, and the browser that it keeps for them", async () => {
 	// A file of several tests: without a word of it they would go on to the last, each in a browser of their own.
-	await aRun({ file: "running.git.test" }, async ({ folder, made, kill, ended }) => {
-		await until("an app and a browser are there", () => made().length === 2, 60_000);
-		const those = made();
+	await aRun({ file: "running.git.test" }, async ({ folder, made, kill, ended, next }) => {
+		await until("an app and a browser are there", () => made().length === 2 && existsSync(join(folder, made().find((name) => name.includes("browser"))!, "DevToolsActivePort")), 60_000);
+		const [those, browser] = [made(), browserOf(folder).http];
 		kill();
 		await ended;
 		// The next test would have a folder within a moment of the first one's end.
-		const others = () => made().filter((name) => !those.includes(name));
-		let gone = 0;
-		await until(() => `their folders are gone. There are:\n${leftIn(folder)}`, () => others().length > 0 || ((gone = made().length ? 0 : gone || Date.now()) > 0 && Date.now() - gone > 1500), AS_LONG_AS_IT_TAKES);
-		expect(others()).toEqual([]);
+		const others: string[] = [];
+		const watch = setInterval(() => others.push(...made().filter((name) => !those.includes(name))), 20);
+		await until("the browser is gone", async () => !(await answers(browser)), AS_LONG_AS_IT_TAKES);
+		await Bun.sleep(1500);
+		clearInterval(watch);
+		expect(others).toEqual([]);
+		await cleared({ folder, made, next });
 	});
+});
+
+test("what a run has left that nobody cleared up after goes when the next one starts, and what belongs to one that goes on stays", async () => {
+	await aRun(`test("one", inApp({}, async () => {}));`, async ({ folder, ended, next }) => {
+		await ended;
+		const over = Bun.spawn([process.execPath, "-e", ""]);
+		await over.exited;
+		const [left, mine] = [[`ssl-studio-browser-${over.pid}-a1B2c3`, `ssl-studio-running-${over.pid}-d4E5f6`], `ssl-studio-running-${process.pid}-g7H8i9`];
+		for (const name of [...left, mine, `ssl-studio-other-${over.pid}-j1K2l3`]) mkdirSync(join(folder, name, "work"), { recursive: true }), writeFileSync(join(folder, name, "work", "a.md"), "# A\n");
+		await next();
+		// The browser of that next one goes a moment after it.
+		const there = () => readdirSync(folder).filter((name) => /^ssl-studio-[a-z]+-\d+-/.test(name)).sort().join();
+		await until(() => `only the two that stay are there, and not ${there()}`, () => there() === `ssl-studio-other-${over.pid}-j1K2l3,${mine}`, AS_LONG_AS_IT_TAKES);
+		rmSync(join(folder, mine), { recursive: true });
+	});
+});
+
+test("a browser that is let go takes all its programs along, and leaves nothing of what they wrote", async () => {
+	const folder = realpathSync(mkdtempSync(join(tmpdir(), "ssl-studio-a-run-")));
+	const helper = Bun.spawn([process.execPath, join(ROOT, "test", "runningHost.ts"), "browser"], { cwd: ROOT, env: { ...process.env, TMPDIR: folder, TEMP: folder, TMP: folder }, stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+	let programs: { type: string; id: number }[] = [];
+	const goOn = () => programs.filter(({ id }) => {
+		try {
+			return process.kill(id, 0);
+		} catch {
+			return false;
+		}
+	});
+	try {
+		const { value } = await helper.stdout.getReader().read();
+		const socket = new WebSocket(new TextDecoder().decode(value).trim());
+		await new Promise((open, no) => {
+			socket.onopen = open;
+			socket.onerror = () => no(new Error("The browser does not answer."));
+		});
+		// The one that keeps the pages' files comes a moment after the first.
+		const files = () => programs.find(({ type }) => type.includes("NetworkService"));
+		await until(() => `the browser has its program for files, and not only ${JSON.stringify(programs)}`, async () => {
+			const said = new Promise<MessageEvent>((done) => (socket.onmessage = done));
+			socket.send(JSON.stringify({ id: 1, method: "SystemInfo.getProcessInfo" }));
+			programs = JSON.parse(String((await said).data)).result.processInfo;
+			return !!files();
+		}, AS_LONG_AS_IT_TAKES);
+		// It is held up, as on a busy machine: it would outlive the first, and write after it.
+		if (process.platform !== "win32") process.kill(files()!.id, "SIGSTOP");
+		helper.stdin.end();
+		await helper.exited;
+		// Windows has cleared the folder only once nobody had it open, and the last of them may end a moment later.
+		if (process.platform === "win32") await until(() => `its programs have ended, and not ${JSON.stringify(goOn())}`, () => !goOn().length, AS_LONG_AS_IT_TAKES);
+		expect([goOn(), readdirSync(folder)]).toEqual([[], []]);
+	} finally {
+		helper.kill();
+		for (const { id } of goOn()) process.kill(id, "SIGKILL");
+		rmSync(folder, { recursive: true, force: true });
+	}
 });
 
 test("a browser that dies fails its test at once and says so, and the next test has another", async () => {
@@ -87,15 +155,35 @@ test("after a test that ran out of time, and where the browser that was lent has
 });
 
 test("a test that hangs says at what, and what stands in the window, before its time is up", async () => {
+	// Its time is up as soon as the app is there, however long that took: what hangs is the first thing it asks for. The page holds
+	// on to it: a promise that nobody holds is cleared away by a browser that needs the room, and that is an answer.
 	await aRun(`test("one", inApp({ files: { "a.md": "# A\\n" } }, async (app) => {
-		await app.open("a.md");
-		await app.measure("new Promise(() => {})");
+		await app.measure("window.never = new Promise(() => {})");
 	}));`, async ({ ended }) => {
 		const { said } = await ended;
-		expect(said).toContain('error: The time of this test is nearly up, and it is still at measure("new Promise(() => {})").');
-		expect([/^\[\d+\] tab "a\.md"/m.test(said), outcomes(said)]).toEqual([true, ["one fail"]]);
-	}, { SSL_STUDIO_LAST_WORD: "20000" });
+		expect(said).toMatch(/^error: The time of this test is nearly up, and it is still at measure\("window\.never = new Promise\(\(\) => \{\}\)"\)\. Its start took \d+ s\.$/m);
+		expect([/^\[\d+\] button "Explorer"/m.test(said), outcomes(said)]).toEqual([true, ["one fail"]]);
+	}, { SSL_STUDIO_LAST_WORD: "1" });
 });
+
+test("a path is found whichever separator the system writes, and a file that somebody holds at this moment is asked for again", inApp({ files: { "src/Rain.ssl": "/* Rain;\n" } }, async (app) => {
+	const says = (path: string) => app.measure(`void Object.assign(document.body.appendChild(document.createElement("button")), { textContent: ${JSON.stringify(`It is there: ${path}`)}, style: "position: fixed; inset: 300px auto auto 300px; z-index: 999" })`);
+	await says("src\\Wells\\Rain.ssl");
+	await app.sees("there: src/Wells/Rain.ssl");
+	await app.sees(/there: src\/Wells\/Rain\.ssl"$/m);
+	// The words themselves are as the system has them, for a test that asks for its separator.
+	expect(await app.look()).toContain("there: src\\Wells\\Rain.ssl");
+	const refused = (code: string) => Object.assign(new Error(`${code}: the file is held`), { code });
+	let asked = 0;
+	const holds = (code: string) => () => {
+		if (asked++) return true;
+		throw refused(code);
+	};
+	await app.until("the file is let go of", holds("EBUSY"));
+	expect(asked).toBe(2);
+	asked = 0;
+	expect(await app.until("a file that is not there", holds("ENOENT")).catch((why: Error) => why.message)).toBe("ENOENT: the file is held");
+}));
 
 test("without a browser on the machine the tests say what to install", async () => {
 	await aRun(`test("one", inApp({}, async () => {}));`, async ({ ended }) => {

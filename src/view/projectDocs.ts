@@ -5354,9 +5354,10 @@ async function rasterizeVectorAndWebpImagesForDocx(markdown: string, baseDocPath
 
 	const { loadImageUrl } = await import("./editor/imageResolve");
 	const out: Record<string, string> = {};
-	const rasterizeUrl = (url: string, isSvg: boolean): Promise<string | null> =>
-		new Promise((resolve) => {
-			const img = new Image();
+	const rasterizeUrl = (url: string, isSvg: boolean): Promise<string> =>
+		new Promise((resolve, reject) => {
+			// Not `new Image()`: while a chart is drawn, here or for this same document, that one takes no address (cmMermaid.ts).
+			const img = document.createElement("img");
 			img.onload = () => {
 				try {
 					const natW = img.naturalWidth || img.width || 800;
@@ -5370,16 +5371,16 @@ async function rasterizeVectorAndWebpImagesForDocx(markdown: string, baseDocPath
 					canvas.width = w;
 					canvas.height = h;
 					const ctx = canvas.getContext("2d");
-					if (!ctx) return resolve(null);
+					if (!ctx) return reject(new Error("there is nothing to draw it on"));
 					ctx.drawImage(img, 0, 0, w, h);
-					const pngUrl = canvas.toDataURL("image/png");
-					const b64 = pngUrl.replace(/^data:image\/png;base64,/i, "");
-					resolve(b64 || null);
-				} catch {
-					resolve(null);
+					const [, b64] = /^data:image\/png;base64,(.+)$/i.exec(canvas.toDataURL("image/png")) ?? [];
+					if (b64) resolve(b64);
+					else reject(new Error("nothing was drawn"));
+				} catch (why) {
+					reject(why);
 				}
 			};
-			img.onerror = () => resolve(null);
+			img.onerror = () => reject(new Error("the file is no picture that can be read"));
 			img.src = url;
 		});
 
@@ -5387,15 +5388,15 @@ async function rasterizeVectorAndWebpImagesForDocx(markdown: string, baseDocPath
 		try {
 			const decoded = linkFile(rawRef);
 			const loaded = await loadImageUrl(decoded, baseDocPath);
-			if (!loaded?.url) continue;
+			if (!loaded?.url) throw new Error("no picture was found there");
 			const isSvg = /\.svg$/i.test(decoded) || loaded.url.startsWith("data:image/svg+xml");
 			const b64 = await rasterizeUrl(loaded.url, isSvg);
-			if (!b64) continue;
 			out[rawRef] = b64;
 			const clean = decoded.replace(/\\/g, "/");
 			if (clean && clean !== rawRef) out[clean] = b64;
-		} catch {
-			// Skip unrasterizable image gracefully.
+		} catch (why) {
+			// The document says where it belongs, and Output why it is not there.
+			log(`${rawRef} is not a picture in the Word document: ${why instanceof Error ? why.message : why}.`, "docs", "warn");
 		}
 	}
 	return out;
