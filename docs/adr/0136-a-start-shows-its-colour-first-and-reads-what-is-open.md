@@ -38,12 +38,14 @@
    says so in its place.
 7. **Style sheets stay in the first page**, in one order (`src/view/styles.ts`).
    One that came with its view would stand after all others and win over them.
-8. Monaco's suggestions in grey are left out of the page. The app has none.
+8. **Monaco stays whole.** Its suggestions in grey were left out at first, a third
+   of a megabyte that the app has no use for. The list of completions leans on
+   them and did not open any more.
 
 ## Consequences
 
-- 7.68 MB are read before the first drawing, 2.4 MB less. `test/firstPage.test.ts`
-  holds it under 8 MB: one plain import of a part that is to come late puts it
+- 8.06 MB are read before the first drawing, 2 MB less. `test/firstPage.test.ts`
+  holds it under 8.4 MB: one plain import of a part that is to come late puts it
   back.
 - `held: true` in a test of the running app keeps the late parts back until
   `letCome()`. That is how to see what a person meets who is faster than they are.

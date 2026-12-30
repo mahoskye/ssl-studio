@@ -2047,7 +2047,7 @@ export const breaks: readonly Break[] = [
 		find: "import { Explorer } from \"./panels/Explorer\";\n",
 		replace: "import { Explorer } from \"./panels/Explorer\";\nimport \"./panels/Terminal\";\nimport \"./editor/MarkdownLiveEditor\";\n",
 		test: "test/firstPage.test.ts",
-		name: "the first page is read in under 8 MB, and the rest lies beside it",
+		name: "the first page is read in under 8.4 MB, and the rest lies beside it",
 	},
 	{
 		task: "write",
@@ -31519,7 +31519,7 @@ export const breaks: readonly Break[] = [
 		file: "src/view/commands.ts",
 		find: "if (command.opens || command.label.endsWith(\"…\")) void keysWaitForOpened(command.run);",
 		replace: "if (command.opens === undefined && !command.label) void keysWaitForOpened(command.run);",
-		test: "test/running.typed-ahead-commands.test.ts",
+		test: "test/running.keyboard-commands.test.ts",
 		name: "what is typed right after a command that opens something is in what it opens, and nothing of it is in the script (1 of 4)",
 	},
 	{

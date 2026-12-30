@@ -54,6 +54,8 @@ test("the names of procedures come after the results and move none of them", inA
 	await placed(app, "Melt");
 	await placed(app, "S-01 · Kind");
 	expect(await app.measure<string[]>("[...window.movedRows]")).toEqual([]);
+	// Names that come in the same frame as the results move nothing, and would yet push down what is below them: no row is higher for its name.
+	expect(await app.measure<number[]>("[...new Set([...document.querySelectorAll('.search-results [role=treeitem].hit')].map((row) => Math.round(row.getBoundingClientRect().height)))]")).toHaveLength(1);
 	// The name stands on the first line that lies in the procedure, and not beside a line that says it.
 	expect((await rows(app)).filter((row) => /(Melt|RainOf)$/.test(row))).toEqual(["2 :DECLARE nRain; Melt"]);
 }));

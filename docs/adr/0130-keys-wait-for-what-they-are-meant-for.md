@@ -51,7 +51,7 @@ keyboard.
 - A key that the page presses again does by itself nothing that a browser does for
   a key. The module writes the letters itself, through the code editor's own
   command in a script, and with the browser's editing commands elsewhere.
-- `test/running.typed-ahead-commands.test.ts` runs the commands one after another. It
+- `test/running.keyboard-commands.test.ts` runs the commands one after another. It
   fails for one that opens something to write in and does not say so, and for one
   that loses what was typed or writes it into the script.
 - What opens late and is no command needs one word, `keysWaitFor`. Work that goes on after its list

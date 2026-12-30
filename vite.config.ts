@@ -22,18 +22,8 @@ const stylesLast: Plugin = {
 	},
 };
 
-/**
- * Monaco brings the suggestions written into the line in grey with all its other features. The app has none, for AI is
- * asked for on purpose, and they are a third of a megabyte that every start would wait for (ADR 0136).
- */
-const noGreySuggestions: Plugin = {
-	name: "no-grey-suggestions",
-	enforce: "pre",
-	load: (id) => (/\/monaco-editor\/.*\/(inlineCompletions\.contribution|suggestInlineCompletions)\.js$/.test(id.replaceAll("\\", "/")) ? "export {};" : null),
-};
-
 export default defineConfig({
-	plugins: [solid(), stylesLast, noGreySuggestions],
+	plugins: [solid(), stylesLast],
 	resolve: { alias: aliases },
 	root: "src/view",
 	base: "./",
