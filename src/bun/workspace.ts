@@ -19,7 +19,7 @@ import {
 } from "node:fs";
 import { cp, open, rm, stat, writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import type { Entry, FileText, FolderMoved, SearchHit, SearchScan } from "../shared/protocol";
 import {
 	excerptForMatch,
@@ -526,10 +526,31 @@ function whichFolder(path: string): string {
 	return at?.isDirectory() ? `${at.dev} ${at.ino}` : "";
 }
 
-/** The links that a path leads through: itself, and the folders above it. One that cannot be looked at counts as one. */
-function linksOn(path: string): string[] {
-	const above = dirname(path);
-	return [...(attempt(() => lstatSync(path).isSymbolicLink()) === false ? [] : [path]), ...(above === path ? [] : linksOn(above))];
+/**
+ * The way that a path leads by, one part after the other: each link that is met on it, by where it stands, and the place
+ * it ends at. The links on the way that a link leads by are met too, for each of them decides where the path ends.
+ */
+function wayOf(path: string): { links: string[]; end: string } {
+	const links: string[] = [];
+	const { root } = parse(path);
+	const partsOf = (rest: string) => rest.split(sep === "\\" ? /[\\/]+/ : /\/+/).filter(Boolean);
+	let end = root;
+	for (let ahead = partsOf(path.slice(root.length)); ahead.length; ) {
+		const [part, ...rest] = ahead;
+		const at = join(end, part!);
+		// As the system does it: the way up is from where the link has led, and not from its name.
+		if (part === ".." || part === "." || !lstatSync(at).isSymbolicLink()) {
+			end = at;
+			ahead = rest;
+			continue;
+		}
+		links.push(at);
+		if (links.length > MAX_SYMLINK_DEPTH) throw new Error(`too many links: ${path}`);
+		const to = readlinkSync(at);
+		if (isAbsolute(to)) end = parse(resolve(end, to)).root;
+		ahead = [...partsOf(isAbsolute(to) ? resolve(end, to).slice(end.length) : to), ...rest];
+	}
+	return { links, end };
 }
 
 /** The system's reason for not telling of a folder. "No space left on device" is how Linux says that no watch is left, and it reads as if the disk were full. */
@@ -563,7 +584,7 @@ function gitFolderShared(at: string): string {
 export class WorkspaceFiles {
 	readonly root: string;
 	private _realRoot: string;
-	/** The links on the way to the folder when it was opened. Where they lead is followed, and no link that stands there since. */
+	/** The links on the way to the folder when it was opened, those that a link leads by among them. They are followed, and no link that stands there since. */
 	private readonly links: string[];
 	private watcher?: FSWatcher;
 	private _unwatched?: string;
@@ -598,7 +619,8 @@ export class WorkspaceFiles {
 	constructor(root: string) {
 		this.root = resolve(root);
 		if (!statSync(this.root).isDirectory()) throw new Error(`not a folder: ${root}`);
-		this.links = linksOn(this.root);
+		// A way that cannot be told is followed by nobody: no link is known then.
+		this.links = attempt(() => wayOf(this.root).links) ?? [];
 		this._realRoot = realpathSync.native(this.root);
 	}
 
@@ -609,12 +631,29 @@ export class WorkspaceFiles {
 
 	/**
 	 * Where the folder is now. A link that the folder was opened by may lead elsewhere since, and that is the folder that was
-	 * asked for. A link that somebody has put in the place of a folder is not followed: that would let it lead out of the project.
+	 * asked for. A link that somebody has put in the place of a folder is not followed, wherever on the way it stands: whoever
+	 * can write in the project would lead the app out of it.
 	 */
 	private leads(): string {
-		const now = attempt(() => (linksOn(this.root).every((link) => this.links.includes(link)) ? realpathSync.native(this.root) : undefined));
+		const now = attempt(() => {
+			const { links, end } = wayOf(this.root);
+			if (!links.every((link) => this.links.includes(link))) return;
+			const real = realpathSync.native(end);
+			// The system has to come to the same place by itself, after the way was looked at.
+			return realpathSync.native(this.root) === real && wayOf(real).links.length === 0 ? real : undefined;
+		});
+		return now === undefined || this.isHere(now) ? this._realRoot : now;
+	}
+
+	private isHere(real: string): boolean {
 		const fold = folding(this.root);
-		return now === undefined || fold(now) === fold(this._realRoot) ? this._realRoot : now;
+		return fold(real) === fold(this._realRoot);
+	}
+
+	/** Whether the folder's own path leads elsewhere than to where everything is held to. What goes by the path alone, as git does, has no business there. */
+	get astray(): boolean {
+		const now = attempt(() => realpathSync.native(this.root));
+		return now !== undefined && !this.isHere(now);
 	}
 
 	/** Whether the folder is another place now than the one everything is held to (`realRoot`). */
