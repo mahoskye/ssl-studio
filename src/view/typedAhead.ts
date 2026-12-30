@@ -9,12 +9,18 @@ const ASKED = "[role=dialog], [role=dialog] *";
 const BOX = `input, textarea:not(.inputarea, .ime-text-area, .xterm-helper-textarea), ${ASKED}`;
 /** So long, in ms, keys wait at the most for something that does not come. */
 const LONGEST = 5000;
+/** What a command that opens something gives the keyboard to: a box of any kind, or the terminal. */
+const OPENED = `${BOX}, .xterm-helper-textarea`;
+/** So long after its work is done a command may still open its box: it is only drawn then. */
+const DRAWN_BY = 500;
+/** Whoever stops typing for so long has seen that it was in vain. Until then the rest of a word is not written somewhere else than its beginning. */
+const PAUSE = 1000;
 const EDITS = /^(?:Backspace|Delete|Home|End|Arrow(?:Left|Right|Up|Down))$/;
 
 /** What keys wait for. `box`: what they are for, where only that will do. */
-type Wait = { box?: string; late?: ReturnType<typeof setTimeout> };
-/** A key, or words that were pasted. */
-type Held = KeyboardEvent | string;
+type Wait = { box?: string; late?: ReturnType<typeof setTimeout>; /** What had the keyboard when it began: that it has it again, once a list is closed, is nothing that was opened. */ from: Element | null };
+/** A key, or all that was pasted. */
+type Held = KeyboardEvent | DataTransfer;
 
 const waits = new Set<Wait>();
 /** Work that keys wait for, or waited for until it opened its first list. The last one begun is the last. */
@@ -22,6 +28,8 @@ const working = new Set<Wait>();
 let held: Held[] = [];
 /** Whether the keys are being pressed again just now. What is typed meanwhile comes after them. */
 let giving = false;
+/** Keys were let go of: since when, and when the last one came. The rest of what is being typed goes with them. */
+let losing: { since: number; last: number } | null = null;
 /** Whether a shortcut went by since: a box that opens now is that one's. */
 let turned = false;
 /** Whether the last key is one that waits: Windows can send what it writes after all, where an accent came before it. */
@@ -30,34 +38,34 @@ let lastWaits = false;
 let again: Event | null = null;
 
 let writeInScript: (at: Element, text: string) => boolean = () => false;
-let sayLate: () => void = () => {};
-/** `write` types into the script that has the keyboard, and says whether there is one. `late` tells the person that the keys were let go of. */
-export function setTypedAhead(write: typeof writeInScript, late: typeof sayLate) {
-	[writeInScript, sayLate] = [write, late];
+let sayLost: (why: "late" | "paste") => void = () => {};
+/** `write` types into the script that has the keyboard, and says whether there is one. `lost` tells the person that the keys, or what was pasted, were let go of. */
+export function setTypedAhead(write: typeof writeInScript, lost: typeof sayLost) {
+	[writeInScript, sayLost] = [write, lost];
 }
 
-/** Forgets the keys, and holds back no more. */
-function letGo() {
+/** Forgets the keys, and holds back no more. What was pasted never goes without a word. */
+function letGo(why?: "late") {
 	for (const wait of waits) clearTimeout(wait.late);
 	waits.clear();
+	const was = held;
 	held = [];
+	const isPasted = was.some((each) => each instanceof DataTransfer);
+	if (was.length && (why || isPasted)) sayLost(why ?? "paste");
+	return was.length > 0;
 }
 
 function begin(wait: Wait) {
 	if (!waits.size && !giving) turned = false;
 	waits.add(wait);
-	wait.late = setTimeout(() => {
-		const lost = held.length > 0;
-		stopWaiting(wait, false);
-		if (lost && !waits.size) sayLate();
-	}, LONGEST);
+	wait.late = setTimeout(() => stopWaiting(wait, false, "late"), LONGEST);
 }
 
-function stopWaiting(wait: Wait, isThere: boolean) {
+function stopWaiting(wait: Wait, isThere: boolean, why?: "late") {
 	clearTimeout(wait.late);
 	if (!waits.delete(wait) || waits.size) return;
 	if (isThere) void give();
-	else held = [];
+	else if (letGo(why)) losing = { since: performance.now(), last: performance.now() };
 }
 
 /**
@@ -66,7 +74,7 @@ function stopWaiting(wait: Wait, isThere: boolean) {
  * is nothing they could be for: they are let go of, and not written into the script that one was in.
  */
 export async function keysWaitFor<T>(work: () => T | Promise<T>, box?: string): Promise<T> {
-	const wait: Wait = { box };
+	const wait: Wait = { box, from: document.activeElement };
 	working.add(wait);
 	begin(wait);
 	let isThere = false;
@@ -84,6 +92,23 @@ export async function keysWaitFor<T>(work: () => T | Promise<T>, box?: string): 
 export function keysWaitOn() {
 	const wait = [...working].findLast(({ box }) => box);
 	if (wait && !waits.has(wait)) begin(wait);
+}
+
+/**
+ * The same for a command that opens a box, a list or the terminal, whichever it is. The box may be drawn only after the work
+ * is done. Work that gives `true` has opened nothing after all, and the keys are for what has the keyboard.
+ */
+export const keysWaitForOpened = (work: () => unknown) =>
+	keysWaitFor(async () => {
+		if ((await work()) === true) return void giveAway();
+		await new Promise((done) => setTimeout(done, DRAWN_BY));
+	}, OPENED);
+
+/** What was opened needs no keys after all: they are for what has the keyboard now. */
+function giveAway() {
+	for (const wait of waits) clearTimeout(wait.late);
+	waits.clear();
+	void give();
 }
 
 /** The same for work that ends by opening a list or a question. */
@@ -115,9 +140,15 @@ function write(text: string) {
 	document.execCommand("insertText", false, text);
 }
 
+/** Pastes it as the key for it does, where the keyboard is: the editor, the table or the document has its own way with it, and with a picture. */
+function paste(data: DataTransfer) {
+	const made = (again = new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true, composed: true }));
+	if (focused().dispatchEvent(made)) document.execCommand("insertText", false, data.getData("text/plain"));
+}
+
 /** Presses it where the keyboard is. A key that the page makes does by itself nothing that a browser does for one: that is done here. */
 function press(key: Held) {
-	if (typeof key === "string") return write(key);
+	if (key instanceof DataTransfer) return paste(key);
 	const { code, ctrlKey, altKey, shiftKey, metaKey, keyCode } = key;
 	const isLetter = [...key.key].length === 1;
 	const send = (type: string, number: number) => {
@@ -165,16 +196,30 @@ function canWait(e: KeyboardEvent): boolean {
 /** An input method is at work on it, or it is an accent that waits for its letter: only the browser can go on with that. */
 const isComposed = (e: KeyboardEvent) => e.isComposing || e.keyCode === 229 || /^(?:Dead|Process|Unidentified)$/.test(e.key);
 
-function onKey(e: KeyboardEvent) {
-	if (e === again) return;
-	lastWaits = false;
-	if (!waits.size && !giving) return;
-	if (isComposed(e) || /^(?:Control|Shift|Alt|AltGraph|Meta|CapsLock)$/.test(e.key)) return;
-	if (e.key === "Escape") return letGo();
-	if (!canWait(e)) return void (turned = true);
+function take(e: KeyboardEvent) {
 	lastWaits = true;
 	e.preventDefault();
 	e.stopImmediatePropagation();
+}
+
+/** The rest of a word or a command line whose beginning was let go of. */
+function goesWithTheRest(e: KeyboardEvent) {
+	if (!losing || isComposed(e) || e.key === "Shift") return;
+	const now = performance.now();
+	if (!canWait(e) || now - losing.last > PAUSE || now - losing.since > LONGEST) return void (losing = null);
+	losing.last = now;
+	take(e);
+}
+
+function onKey(e: KeyboardEvent) {
+	if (e === again) return;
+	lastWaits = false;
+	if (!waits.size && !giving) return goesWithTheRest(e);
+	if (isComposed(e) || /^(?:Control|Shift|Alt|AltGraph|Meta|CapsLock)$/.test(e.key)) return;
+	if (e.key === "Escape") return void letGo();
+	// The key for a paste goes on, and what it pastes is held (`onPaste`).
+	if (!canWait(e)) return void (turned ||= !/^(?:[cvx]|insert)$/i.test(e.key));
+	take(e);
 	// Held down, it goes on for what it was pressed on (ADR 0121).
 	if (!(e.repeat && /^(?:Enter| )$/.test(e.key))) held.push(e);
 }
@@ -186,15 +231,19 @@ function onWritten(e: KeyboardEvent) {
 }
 
 function onPaste(e: ClipboardEvent) {
-	if (!waits.size && !giving) return;
-	const text = e.clipboardData?.getData("text/plain");
+	if (e === again || (!waits.size && !giving) || !e.clipboardData) return;
+	// What the event has is there only while it is handled.
+	const all = new DataTransfer();
+	for (const type of e.clipboardData.types) if (type !== "Files") all.setData(type, e.clipboardData.getData(type));
+	for (const file of e.clipboardData.files) all.items.add(file);
 	e.preventDefault();
 	e.stopImmediatePropagation();
-	if (text) held.push(text);
+	held.push(all);
 }
 
 function onFocus({ target }: FocusEvent) {
 	if (!waits.size || !(target instanceof Element)) return;
+	if ([...waits].some(({ from }) => from === target)) return;
 	const boxes = [...waits].flatMap(({ box }) => box ?? []);
 	if (boxes.some((box) => target.matches(box))) {
 		for (const wait of waits) clearTimeout(wait.late);
@@ -209,6 +258,6 @@ if (typeof window !== "undefined") {
 	window.addEventListener("keydown", onKey, true);
 	window.addEventListener("keypress", onWritten, true);
 	window.addEventListener("paste", onPaste, true);
-	window.addEventListener("pointerdown", letGo, true);
+	window.addEventListener("pointerdown", () => void (letGo(), (losing = null)), true);
 	window.addEventListener("focusin", onFocus, true);
 }

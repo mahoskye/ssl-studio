@@ -169,3 +169,18 @@ test("what is typed for the first list and for the one after it, in one go, choo
 	expect(app.disk("src/Reports/Weekly.ssl")).toBe(REPORT);
 	await app.seesNo("unsaved changes");
 }));
+
+test("a command line that is typed right after the terminal was asked for arrives whole, a new one and the first one alike", inApp({ files: WELLS }, async (app) => {
+	await app.open("Weekly.ssl");
+	await app.sees("PROCEDURE Weekly");
+	for (const [at, command] of ["View: Toggle Terminal", "Terminal: Create New Terminal"].entries()) {
+		await app.open("Weekly.ssl");
+		await askFor(app, "mod+shift+p", command, command);
+		await late(app, "terminalCreate", 700);
+		const file = `${["one", "two"][at]}.txt`;
+		await app.quickly("enter", ..."touch", "space", ...file, "enter");
+		await app.until(`${file} was made`, () => app.there(file));
+	}
+	expect(app.disk("src/Reports/Weekly.ssl")).toBe(REPORT);
+	await app.seesNo("unsaved changes");
+}));
