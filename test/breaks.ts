@@ -31544,6 +31544,17 @@ export const breaks: readonly Break[] = [
 		test: "test/running.typed-ahead.test.ts",
 		name: "a command line that is typed right after the terminal was asked for arrives whole, a new one and the first one alike",
 	},
+	{
+		task: "registry",
+		what: "A long table comes to the front as far down as it was, whatever came above its rows meanwhile",
+		spec: "csv-registries-and-table-editor",
+		id: "REQ-06",
+		file: "src/view/editor/TableView.tsx",
+		find: "\t\tkeepInSight(place.inSight, now?.nowAt ?? ((row) => row));\n",
+		replace: "",
+		test: "test/running.tables-shared.test.ts",
+		name: "a long table that comes to the front again shows the rows it showed, also when somebody else added some above them meanwhile",
+	},
 ];
 
 /** A file's text with the break in it. */
