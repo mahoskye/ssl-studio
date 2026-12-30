@@ -18,7 +18,7 @@ const PAUSE = 1000;
 const EDITS = /^(?:Backspace|Delete|Home|End|Arrow(?:Left|Right|Up|Down))$/;
 
 /** What keys wait for. `box`: what they are for, where only that will do. */
-type Wait = { box?: string; late?: ReturnType<typeof setTimeout>; /** What had the keyboard when it began: that it has it again, once a list is closed, is nothing that was opened. */ from: Element | null };
+type Wait = { box?: string; /** The work is done, and what it opened may still be drawn. */ isDone?: boolean; late?: ReturnType<typeof setTimeout>; /** What had the keyboard when it began: that it has it again, once a list is closed, is nothing that was opened. */ from: Element | null };
 /** A key, or all that was pasted. */
 type Held = KeyboardEvent | DataTransfer;
 
@@ -95,20 +95,38 @@ export function keysWaitOn() {
 }
 
 /**
- * The same for a command that opens a box, a list or the terminal, whichever it is. The box may be drawn only after the work
- * is done. Work that gives `true` has opened nothing after all, and the keys are for what has the keyboard.
+ * The same for a command that goes to a box or the terminal, and may only draw it once the work is done. Where it opens nothing
+ * this time, the keys are for what has the keyboard. Work that gives `false` was to open the terminal and could not: what is
+ * typed for that is written nowhere else.
  */
-export const keysWaitForOpened = (work: () => unknown) =>
-	keysWaitFor(async () => {
-		if ((await work()) === true) return void giveAway();
-		await new Promise((done) => setTimeout(done, DRAWN_BY));
-	}, OPENED);
+export async function keysWaitForOpened(work: () => unknown) {
+	const wait: Wait = { box: OPENED, from: document.activeElement };
+	working.add(wait);
+	begin(wait);
+	try {
+		const done = await work();
+		if (done === false) return stopWaiting(wait, false);
+		wait.isDone = true;
+		// Where a box has the keyboard that had it before, it may be the one that was gone to, or the next one is still drawn.
+		if (done !== true && (document.activeElement === wait.from || !document.activeElement?.matches(OPENED))) await new Promise((drawn) => setTimeout(drawn, DRAWN_BY));
+		stopWaiting(wait, true);
+	} catch (why) {
+		stopWaiting(wait, false);
+		throw why;
+	} finally {
+		working.delete(wait);
+	}
+}
 
-/** What was opened needs no keys after all: they are for what has the keyboard now. */
-function giveAway() {
+/** Before a shortcut, Escape or the mouse goes on: when the work is done and has opened nothing, the keys were for what has the keyboard until now. */
+function giveNow() {
+	if (!waits.size || ![...waits].every(({ isDone }) => isDone)) return;
 	for (const wait of waits) clearTimeout(wait.late);
 	waits.clear();
-	void give();
+	while (held.length && !waits.size) {
+		press(held.shift()!);
+		flush();
+	}
 }
 
 /** The same for work that ends by opening a list or a question. */
@@ -216,9 +234,11 @@ function onKey(e: KeyboardEvent) {
 	lastWaits = false;
 	if (!waits.size && !giving) return goesWithTheRest(e);
 	if (isComposed(e) || /^(?:Control|Shift|Alt|AltGraph|Meta|CapsLock)$/.test(e.key)) return;
-	if (e.key === "Escape") return void letGo();
 	// The key for a paste goes on, and what it pastes is held (`onPaste`).
-	if (!canWait(e)) return void (turned ||= !/^(?:[cvx]|insert)$/i.test(e.key));
+	const isShortcut = !canWait(e) && !/^(?:[cvx]|insert)$/i.test(e.key);
+	if (isShortcut) giveNow();
+	if (e.key === "Escape") return void letGo();
+	if (!canWait(e)) return void (turned ||= isShortcut);
 	take(e);
 	// Held down, it goes on for what it was pressed on (ADR 0121).
 	if (!(e.repeat && /^(?:Enter| )$/.test(e.key))) held.push(e);
@@ -243,7 +263,7 @@ function onPaste(e: ClipboardEvent) {
 
 function onFocus({ target }: FocusEvent) {
 	if (!waits.size || !(target instanceof Element)) return;
-	if ([...waits].some(({ from }) => from === target)) return;
+	if ([...waits].some(({ from, isDone }) => from === target && !isDone)) return;
 	const boxes = [...waits].flatMap(({ box }) => box ?? []);
 	if (boxes.some((box) => target.matches(box))) {
 		for (const wait of waits) clearTimeout(wait.late);
@@ -258,6 +278,6 @@ if (typeof window !== "undefined") {
 	window.addEventListener("keydown", onKey, true);
 	window.addEventListener("keypress", onWritten, true);
 	window.addEventListener("paste", onPaste, true);
-	window.addEventListener("pointerdown", () => void (letGo(), (losing = null)), true);
+	window.addEventListener("pointerdown", () => void (giveNow(), letGo(), (losing = null)), true);
 	window.addEventListener("focusin", onFocus, true);
 }
