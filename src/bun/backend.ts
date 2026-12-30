@@ -22,6 +22,7 @@ import { clearRecent, foldersKeptWith, keepFoldersWith, recent, removeRecent, Se
 import { CustomizationsStore } from "./customizations";
 import { findLsp, findOpencode, sslFunctions, strictFindings } from "./tools";
 import { dirs } from "./paths";
+import { keepWindowColour } from "./window";
 import { browse, leadsTo, newFolderOutside, places, thereAlready, writeOutside } from "./places";
 import { foldersToHold, OpenFolders, openElsewhere, servedElsewhere } from "./openFolders";
 import { Unsaved, UnsavedPathError, unsavedNotKept } from "./unsaved";
@@ -618,6 +619,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		let g = gitByRoot.get(key);
 		if (!g) {
 			g = new Git(folder.path);
+			g.astray = () => folder.files.astray;
 			gitByRoot.set(key, g);
 		}
 		return g;
@@ -2350,6 +2352,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			askedToClose = 0;
 			typing = held === true;
 		},
+		windowColour: (tray) => keepWindowColour(tray),
 		closeWindow: async () => {
 			closing = true;
 			unsaved = 0;

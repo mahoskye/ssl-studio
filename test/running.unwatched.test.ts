@@ -1,8 +1,9 @@
 // A machine whose system has no file watch left, in the running app (test/runningHost.ts makes it so): it is said once, the
 // reason stands in Output, and what another program changed meanwhile is there when the window is come back to.
 import { expect, test } from "bun:test";
-import { mkdirSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { linkFolder } from "./machine";
 import { inApp, type RunningApp } from "./runningApp";
 import { DEPTHS } from "./runningProject";
 
@@ -250,4 +251,37 @@ test("a folder within a project in whose place another program puts another one,
 	await app.keys("enter");
 	// The four that are there, and the tab whose script is gone: it stays open with its text. The script that went is not among them.
 	await app.sees("Renamed “DepthOf” to “DepthBelow” in 5 files, which are not saved yet.");
+}));
+
+test("what was typed and not saved, and the tabs, are there after a restart when another program has turned the link that the project was opened by", inApp({
+	files: BEFORE,
+	before: (folder) => {
+		cpSync(folder, `${folder}-autumn`, { recursive: true });
+		writeFileSync(join(`${folder}-autumn`, "src/Wells/Depths.ssl"), "/* autumn;\n:RETURN 2;\n");
+		renameSync(folder, `${folder}-spring`);
+		linkFolder(`${folder}-spring`, folder);
+	},
+}, async (app) => {
+	await app.open("Reports/Weekly.ssl");
+	await app.open("Wells/Depths.ssl");
+	await app.goTo(1, 1);
+	await app.type("/* mine;");
+	await app.keys("mod+n");
+	await app.type("Read the gauge.");
+	/** How many of the two texts are kept, each to its last letter: with every folder that they are kept for. */
+	const kept = () => [...new Bun.Glob("**/unsaved*/**/[fu]-*.json").scanSync({ cwd: app.base, dot: true })].filter((each) => /\/\* mine;|Read the gauge\./.test(readFileSync(join(app.base, each), "utf8"))).length;
+	await app.until("it is kept", () => kept() === 2);
+	rmSync(app.folder, { force: true });
+	linkFolder(`${app.folder}-autumn`, app.folder);
+	await comesBack(app);
+	await app.until("it is kept with the other folder too", () => kept() === 4);
+	await app.again();
+	await app.sees('tab "Weekly.ssl');
+	await app.sees("Read the gauge.");
+	await app.open("Wells/Depths.ssl");
+	await app.sees("/* mine;");
+	// Nothing was written meanwhile, and a save asks which of the two is meant.
+	await app.keys("mod+s");
+	await app.until("it is asked", async () => (await app.front()).dialogs.length > 0);
+	expect(app.disk("src/Wells/Depths.ssl")).toBe("/* autumn;\n:RETURN 2;\n");
 }));

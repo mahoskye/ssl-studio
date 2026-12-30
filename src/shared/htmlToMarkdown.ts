@@ -1,7 +1,7 @@
 // Pure DOM-free HTML -> Markdown and Excel/TSV -> Markdown table converters.
 // Used by CM6 smart clipboard paste, Azure DevOps ticket import, and HTML/Confluence doc import.
 
-import { addressAndRest } from "./markdownText";
+import { addressAndRest, codeSpan } from "./markdownText";
 
 const ENTITIES: Record<string, string> = {
 	amp: "&",
@@ -488,14 +488,6 @@ function attrWords(tag: string, name: string, open: boolean): string {
 
 function stripTags(html: string): string {
 	return decodeHtmlEntities(untagged(html));
-}
-
-/** Text between backticks enough to hold it: one more than its longest run of them, and room where it begins or ends with one. */
-function codeSpan(text: string): string {
-	if (!text) return "";
-	const fence = "`".repeat(1 + Array.from(text.matchAll(/`+/g)).reduce((most, m) => Math.max(most, m[0].length), 0));
-	const room = /^`|`$/.test(text) ? " " : "";
-	return `${fence}${room}${text}${room}${fence}`;
 }
 
 /** What a page shows of this HTML, written as HTML again: for the places where Markdown is not read (inside a tag of its own). */

@@ -26,10 +26,13 @@ Extends [ADR 0127](0127-a-replaced-folder-starts-the-language-server-anew.md)
 - **A link that a project folder was opened by is followed.** Where it leads is
   asked again when the app looks at its folders: on coming back to the window, and
   when a folder comes to the project or goes. Until then the files are refused.
-- **A link that has come since is not.** Where a folder stood when the project
-  was opened and a link stands now, everything that lies elsewhere stays refused.
-  Otherwise whoever can write in a project could lead the app out of it. The
-  project is opened again to follow such a link.
+- **A link that has come since is not, wherever on the way it stands**: in the
+  place of the folder, of one above it, of the folder a link leads to, or on the
+  way to where a turned link leads now. The whole way is looked at, link by link.
+  Each link on it must have been on it when the folder was opened. Otherwise
+  whoever can write in a project could lead the app out of it. The files stay
+  refused, and git does nothing there. The project is opened again to follow such
+  a link.
 - **Everything goes by the one answer**: the check, the read-only folders, the
   local history, which folder lies in which, and the hold a window has on its
   folders. Git is asked again as soon as the folder is another place.
@@ -45,7 +48,9 @@ Extends [ADR 0127](0127-a-replaced-folder-starts-the-language-server-anew.md)
 
 ## Consequences
 
-- Each of the folders a link leads to by turns has its own local history and its
-  own unsaved text.
+- Each of the folders a link leads to by turns has its own local history.
+- Unsaved text and the open tabs are kept with the folder that is there. When a
+  link is turned, what is unsaved is kept with the new folder as well, and a save
+  asks which of the two texts is meant. The copy with the folder before stays.
 - While the server reads a large folder again, a rename may leave out callers in
   it, as after a checkout of many files.

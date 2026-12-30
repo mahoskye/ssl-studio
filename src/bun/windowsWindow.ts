@@ -6,6 +6,7 @@
 //
 // The program's file carries the icon, and the window does not: its title bar showed the one Windows has for a window
 // without any, and the taskbar whichever it remembered for the file.
+import { windowColour } from "../shared/firstLook";
 
 /** What is asked of Windows, so that the rule can be tested anywhere. A window is a number; 0 is none. */
 export type Windowing = {
@@ -20,7 +21,31 @@ export type Windowing = {
 	dress(icon: string): void;
 	/** Lets another program's window come to the front. Windows allows that only by leave of the program that is there. */
 	letFront(): void;
+	/** Tells the system's browser part which colour an empty page has. It is asked for as a page is made, so before that. */
+	emptyPage(colour: string): void;
+	/** Puts a colour under this program's windows, which are white until something is drawn in them. */
+	under(blueGreenRed: number): void;
 };
+
+/**
+ * Makes a window with the tray's colour in it from its first moment: white, it is a flash in a dark room (ADR 0136).
+ * Whatever fails here, the window is made, and shown as it always was.
+ */
+export function openInColour<W>(on: Pick<Windowing, "emptyPage" | "under"> | null, tray: string | null, make: () => W): W {
+	const colour = windowColour(tray);
+	const safely = (put: () => void) => {
+		try {
+			if (on && colour) put();
+		} catch {
+			// White for a moment, then.
+		}
+	};
+	const hex = (each: number) => each.toString(16).padStart(2, "0");
+	safely(() => on!.emptyPage(`0xff${colour!.map(hex).join("")}`));
+	const window = make();
+	safely(() => on!.under(colour![0] | (colour![1] << 8) | (colour![2] << 16)));
+	return window;
+}
 
 /** Gives the page the keyboard when the window around it has it. True when it did. */
 export function handKeyboardToPage(on: Windowing): boolean {
@@ -49,9 +74,15 @@ export async function windowsWindowing(platform: NodeJS.Platform = process.platf
 		LoadImageW: { args: ["u64", "ptr", "u32", "i32", "i32", "u32"], returns: "u64" },
 		GetSystemMetrics: { args: ["i32"], returns: "i32" },
 		AllowSetForegroundWindow: { args: ["u32"], returns: "i32" },
+		SetClassLongPtrW: { args: ["u64", "i32", "u64"], returns: "u64" },
+		InvalidateRect: { args: ["u64", "ptr", "i32"], returns: "i32" },
 		PostMessageW: { args: ["u64", "u32", "u64", "u64"], returns: "i32" },
 	});
-	const { symbols: kernel } = dlopen("kernel32.dll", { GetCurrentThreadId: { args: [], returns: "u32" } });
+	const { symbols: kernel } = dlopen("kernel32.dll", {
+		GetCurrentThreadId: { args: [], returns: "u32" },
+		SetEnvironmentVariableW: { args: ["ptr", "ptr"], returns: "i32" },
+	});
+	const { symbols: drawing } = dlopen("gdi32.dll", { CreateSolidBrush: { args: ["u32"], returns: "u64" } });
 	const wide = (text: string) => Buffer.from(`${text}\0`, "utf16le");
 	const outer = wide("Chrome_WidgetWin_0");
 	const inner = wide("Chrome_WidgetWin_1");
@@ -59,6 +90,15 @@ export async function windowsWindowing(platform: NodeJS.Platform = process.platf
 	const pid = new Uint32Array(1);
 	const threadOf = (window: number) => user.GetWindowThreadProcessId(BigInt(window), ptr(pid));
 	const child = (parent: number, name: Buffer) => Number(user.FindWindowExW(BigInt(parent), 0n, ptr(name), null));
+	/** Every window of this program that the framework made. */
+	const ours = () => {
+		const all: number[] = [];
+		for (let window = child(0, frame); window; window = Number(user.FindWindowExW(0n, BigInt(window), ptr(frame), null))) {
+			threadOf(window);
+			if (pid[0] === process.pid) all.push(window);
+		}
+		return all;
+	};
 	return {
 		front() {
 			const window = Number(user.GetForegroundWindow());
@@ -107,10 +147,21 @@ export async function windowsWindowing(platform: NodeJS.Platform = process.platf
 				const size = user.GetSystemMetrics(metric);
 				return [which, user.LoadImageW(0n, ptr(file), 1, size, size, 0x10)] as const;
 			});
-			for (let window = child(0, frame); window; window = Number(user.FindWindowExW(0n, BigInt(window), ptr(frame), null))) {
-				threadOf(window);
-				if (pid[0] !== process.pid) continue;
-				for (const [which, image] of loaded) if (image) user.PostMessageW(BigInt(window), 0x80, BigInt(which), image);
+			for (const window of ours()) for (const [which, image] of loaded) if (image) user.PostMessageW(BigInt(window), 0x80, BigInt(which), image);
+		},
+		emptyPage(colour) {
+			// Set with Windows itself: what a program puts in its own copy of the environment does not reach the browser part.
+			const name = wide("WEBVIEW2_DEFAULT_BACKGROUND_COLOR");
+			const value = wide(colour);
+			kernel.SetEnvironmentVariableW(ptr(name), ptr(value));
+		},
+		under(blueGreenRed) {
+			const brush = drawing.CreateSolidBrush(blueGreenRed);
+			if (!brush) return;
+			// The brush is the class's (-10 is GCLP_HBRBACKGROUND), so that one is put for all, and is Windows' to take away.
+			for (const window of ours()) {
+				user.SetClassLongPtrW(BigInt(window), -10, brush);
+				user.InvalidateRect(BigInt(window), null, 1);
 			}
 		},
 	};

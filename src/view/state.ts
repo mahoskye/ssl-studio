@@ -806,6 +806,20 @@ export function keepUnsavedSoon(after = KEEP_AFTER) {
 }
 
 /**
+ * Another folder stands in the place of one of the project. Unsaved text and the open tabs are kept with the folder itself,
+ * wherever a link leads to: the next start looks with the one that is there now. So all is kept once more, whole. After a
+ * keep that is under way, which may have been of the folder before. What was kept is still known, to be forgotten when it is saved.
+ */
+function keepAnew() {
+	keeping = keeping.then(() => {
+		for (const [path, was] of keptVersions) keptVersions.set(path, { ...was, version: -1 });
+		keptBases.clear();
+	});
+	keepUnsavedSoon(0);
+	rememberTabs();
+}
+
+/**
  * As the page goes (a reload, a browser tab closed): what is unsaved is sent to be kept, now, without waiting for
  * a keep that is under way, since nothing after this is sure to run. Nothing is asked: the text comes back with
  * the folder (ADR 0042).
@@ -2830,6 +2844,10 @@ session.onReady(() => {
  * in a tab: it opens with the unsaved text that was kept for it, if there is any (ADR 0042). A file that is only
  * read (a definition peeked at) is read as it is on disk, and the kept text waits for its tab.
  */
+let viewToCome: ((path: string) => Promise<unknown> | undefined) | undefined;
+/** Who brings the view of a file that did not come with the first page (ADR 0136). It is there before the file has a tab, or the tab would first be empty and the place and the keyboard in it lost. */
+export const bringViewsBy = (bring: (path: string) => Promise<unknown> | undefined) => (viewToCome = bring);
+
 async function loadDoc(path: string, forTab = false): Promise<Doc | null> {
 	path = canonical(path);
 	const existing = docs.get(path);
@@ -2840,6 +2858,7 @@ async function loadDoc(path: string, forTab = false): Promise<Doc | null> {
 	const kept = forTab ? keptPending.get(path) : undefined;
 	let file: Awaited<ReturnType<typeof backend.read>> | null = null;
 	let unread = "";
+	const view = viewToCome?.(path)?.catch(() => undefined);
 	try {
 		file = await backend.read(path);
 	} catch (e: any) {
@@ -2847,6 +2866,8 @@ async function loadDoc(path: string, forTab = false): Promise<Doc | null> {
 		if (!kept) throw e;
 		unread = String(e?.message ?? e);
 	}
+	// One that cannot be read says so in the tab itself.
+	if (view) await view;
 	// Drop stale reads if a workspace reset or folder removal happened mid-read so no zombie model or stale didOpen attaches (C3-5).
 	const curWsAfter = snapshot(state).workspace;
 	if (workspaceResetEpoch() !== startEpoch || (startedInsideWs && !isInsideWorkspace(path, curWsAfter))) {
@@ -4620,7 +4641,6 @@ on("fileChanged", ({ path, folder }) => {
 });
 /** A folder within the project came, went or is another one: what was read of the files in it is read again. No file that is gone with it is told of by itself. */
 function folderMovedOnDisk(path: string, folder: FolderMoved) {
-	invalidateImageCache();
 	bumpPlanDocVersion();
 	session.folderMoved(path, folder.here);
 	scriptsChanged.fire(path, workspaceResetEpoch(), folder);
@@ -4631,7 +4651,7 @@ function folderMovedOnDisk(path: string, folder: FolderMoved) {
  * read of one is read again, as it is wanted. The language server is started anew by who tells this, and knows it from there.
  */
 on("folderReplaced", ({ path }) => {
-	invalidateImageCache();
+	keepAnew();
 	bumpPlanDocVersion();
 	scriptsChanged.fire(path);
 	void fileChangedOnDisk(path, { deferTree: true });

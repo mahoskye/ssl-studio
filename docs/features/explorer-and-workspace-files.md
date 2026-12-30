@@ -227,6 +227,7 @@ Append-only log of changes from the initial living spec.
 | `2026-12-28` | Git's own store | Said to show late | Nothing is said where only `.git` or a skipped folder has no watch (`REQ-17`). |
 | `2026-12-29` | Stash dropped | Row stayed | The folder with the stashes is watched where git keeps it outside (`REQ-01`). |
 | `2026-12-29` | Folder swapped | Old scripts kept | The language server forgets what was in it and reads what is there (`REQ-17`). |
+| `2026-12-29` | Link in the way | Led out of project | Every link on the way is looked at, and git goes by it too (`REQ-17`). |
 | `2026-12-29` | Link turned | Files refused | A link the folder was opened by is followed; one that has come since is not (`REQ-17`). |
 | `2026-12-28` | Folder put anew | Not looked at | The return to the window tells of what is gone and what is there, tabs and symbols too (`REQ-17`). |
 

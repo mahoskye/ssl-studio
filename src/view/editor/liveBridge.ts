@@ -239,3 +239,11 @@ export function isInMarkdownTextEditor(target: EventTarget | null, activeLanguag
 	if (el.closest(".monaco-editor") && activeLanguage === "markdown") return true;
 	return false;
 }
+
+/** Gives the keyboard to a document that is only read. Its page moves by the keys then, and stays where it is. Only one who comes there with Tab sees a frame around it. */
+export function keyboardToReader(host: HTMLElement | null | undefined) {
+	if (!host) return;
+	host.dataset.given = "";
+	host.addEventListener("blur", () => delete host.dataset.given, { once: true });
+	host.focus({ preventScroll: true });
+}

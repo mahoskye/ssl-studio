@@ -25,7 +25,9 @@
   `catalog.ts` is the same answer as places in the text.
 - **What writes a document out line by line takes `linesAndCode`.** It gives an
   item and the code on its line a line each, and the code without the room that
-  the item or quote takes.
+  the item or quote takes. A quote in it is had from `quoteAt`. The document is
+  read once: lines that were moved or taken out of a quote are not read again,
+  since as a text of their own they can say something else.
 - **HTML round code changes nothing.** The app draws the Markdown in a
   `<details>` itself, so code right under its tag is code here.
 - This is Markdown only. What the code says is the language server's
@@ -33,8 +35,8 @@
 
 ## Consequences
 
-- To read a document of a hundred kilobytes takes about five milliseconds, where
-  the old scan took next to nothing. The last document read is kept, so
+- To read a note of 300 kilobytes that is full of code takes about 81
+  milliseconds, where the old scan took 14. The last document read is kept, so
   asking again about the same text costs nothing.
 - Replies of the agent keep the scan in `markdownFences.ts`: they are read while
   they come in, and a block that is cut short there has rules of its own.

@@ -8,15 +8,14 @@ import { bringFindBarBack } from "./findBar";
 import { continueLists } from "./markdownKeys";
 import { listsWhileTyping } from "./markdownLinks";
 import { bringInto, stillAt, type Page } from "./bringInto";
-import { emitSplitScrollSync, liveEditorAt, placeInSource, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor, type Place } from "./liveBridge";
-import { keyboardToReader, MarkdownLiveEditor } from "./MarkdownLiveEditor";
+import { emitSplitScrollSync, keyboardToReader, liveEditorAt, placeInSource, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor, type Place } from "./liveBridge";
 import { Icon } from "../Icon";
 import { RegionBoundary } from "../RegionBoundary";
 import { tabShown } from "../recentTabs";
 import { createEffect, createMemo, createRoot, createSignal, flush, For, getOwner, onCleanup, onSettled, runWithOwner, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { monaco } from "./monaco";
-import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, editorMode, focusRequest, folderForPath, frontTab, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, isUntitled, keepTab, liveSettingsForPath, lspStarts, markdownMode, moveTab, newUntitled, mention, notify, onWorkspaceFullReset, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, rememberedPlace, rememberPlace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setEditorMode, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tableTextMode, takePlaceInHalf, takeReveal, togglePin, openedForALook, workspaceResetEpoch } from "../state";
+import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, editorMode, focusEditor, focusRequest, folderForPath, frontTab, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, isUntitled, keepTab, liveSettingsForPath, lspStarts, markdownMode, moveTab, newUntitled, mention, notify, onWorkspaceFullReset, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, rememberedPlace, rememberPlace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setEditorMode, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tableTextMode, takePlaceInHalf, takeReveal, togglePin, openedForALook, workspaceResetEpoch } from "../state";
 import { choose } from "../dialogs";
 import { docAuditData } from "../docAudit";
 import { requestHealthScope } from "../panels/healthModel";
@@ -28,10 +27,10 @@ import { chooseFromMenu, type RowMenuEntry } from "../panels/RowMenu";
 import type { Point } from "../panels/Rows";
 import { symbols } from "../panels/Objects";
 import { flatRegions, regionColor, symbolPath } from "./regions";
-import { BlocksView } from "../blocks/BlocksView";
+import { askAgainWhenHere } from "../late";
+import { BlocksView, MarkdownLiveEditor, PlanView, TableView } from "../pieces";
 import { focusBlocks } from "../blocks/blocksBridge";
 import { isPlanPath } from "../plan/model";
-import { PlanView } from "../plan/PlanView";
 import { baseName, dirName, joinPath, relativePath, relativeTo } from "../../shared/paths";
 import { folderParts } from "../../shared/docSections";
 import { linkWritten } from "../../shared/docLinks";
@@ -46,7 +45,6 @@ import { linksTo } from "../linksTo";
 import { docs, isMarkdown, isTable, wrapsLines } from "../project";
 import { DOC_FOLDERS, isCatalog, registryTitle, toneOf } from "../../shared/projectDocs";
 import { docsGoverningFile, ticketForFile } from "../../shared/workContext";
-import { TableView } from "./TableView";
 import { FileView } from "./FileView";
 import { useDebugMarks } from "./debugMarks";
 import { useConflictMarks } from "./conflictMarks";
@@ -646,6 +644,7 @@ export function EditorGroup(props: { index: number }) {
 		// "Focus editor": the text editor, or whichever view of the file is showing in its place.
 		const stopFocus = focusRequest.listen((target) => {
 			if (target !== "editor" || state.activeGroup !== props.index) return;
+			if (!isMonacoVisible()) askAgainWhenHere(focusEditor);
 			if (showLive()) {
 				const live = liveEditorAt(props.index);
 				if (live) return void live.focus();

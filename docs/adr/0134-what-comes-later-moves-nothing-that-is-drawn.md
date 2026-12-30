@@ -32,6 +32,9 @@ and [ADR 0065](0065-a-release-is-what-its-commits-changed.md) (releases), and ke
 - In packets, manifests and bundles each row of a registry is a line of a list:
   its name, and then what each other column says. Nothing is cut, and empty cells
   are left out. The CSV forms keep their columns.
+- A cell is shown as it stands in the file. Where Markdown would take a sign in it
+  for a mark (`*.csv`, `<site>`), the cell is written as code, here and in the
+  runbook. Line breaks and runs of spaces in it become one space.
 
 ## Consequences
 

@@ -281,6 +281,7 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `2026-12-28` | Ticket made anew | Old export known | It begins anew, and what the next export has beyond it is listed (`REQ-09`). |
 | `2026-12-28` | New description | Could be passed over | Without "What is asked" in the ticket it is offered under a new one (`REQ-09`). |
 | `2026-12-29` | Registry in release | Six columns wide | Each row is a line that begins with its name, uncut (`CTR-01`, ADR 0134). |
+| `2026-12-29` | Signs in a registry | Read as marks | A cell with a sign of Markdown or HTML is written as code (`CTR-01`, ADR 0134). |
 
 ## 6. Verification & Traceability
 

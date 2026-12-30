@@ -94,7 +94,8 @@ describe("Debugger & Data Source Runner UI — 27-theme WCAG AA contrast & wirin
 
 		const mainSrc = repoRead("src/view/main.tsx");
 		expect(mainSrc).toContain("syncDebugWorkspace(canonical(workspace.root), workspace.root);");
-		expect(mainSrc).toContain("await restoreTabs();\n\tif (workspace) void hydrateActiveDebugSession();");
+		expect(mainSrc.indexOf("void hydrateActiveDebugSession()")).toBeGreaterThan(mainSrc.indexOf("await restoreTabs();"));
+		expect(mainSrc).toContain("\n\tif (workspace) void hydrateActiveDebugSession();");
 		expect(mainSrc).toContain("flushDebugPersistedState(true)");
 
 		const webSrc = repoRead("src/bun/web.ts");
@@ -144,7 +145,7 @@ describe("Debugger & Data Source Runner UI — 27-theme WCAG AA contrast & wirin
 		expect(debugPanelSrc).not.toContain("onCleanup(");
 		expect(debugPanelSrc).toContain("untrack");
 		expect(debugPanelSrc).toContain("const prevRows = untrack(params);");
-		expect(debugPanelSrc).toContain("() => [targetPath(), targetKind(), symbolsReady(), procedures(), topLevelParams()] as const,");
+		expect(debugPanelSrc).toContain("() => [targetPath(), targetKind(), symbolsReady() && codeKnown(), procedures(), runsWhole()] as const,");
 		expect(debugPanelSrc).toContain("const revision = isInactivePinnedSsl ? (isOpen ? docEditTick() : state.treeVersion) : 0;");
 		expect(debugPanelSrc).toContain("await session.scratchSymbols(res.text)");
 		expect(debugPanelSrc).toContain("symbolsReadyPath");
