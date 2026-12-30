@@ -26,6 +26,13 @@ None open.
   Electrobun. A way out is another console (`Ctrl+Alt+F3`) and stopping the
   app there.
   *Seen by: app on Linux (X11), 2026-12-23.*
+- **Unsaved text seems to be gone after a link to the project was turned and the window
+  did not notice before it closed.** The link is turned in the app's own terminal, while
+  the app is closed, or a moment before it closes, and it is opened again: no tabs, no
+  unsaved text, and nothing is said. The text is still kept with the folder the link led to
+  before, and comes back when the link leads there again. Coming back to the window once
+  after the turn is enough for all to be well (ADR 0131). It should be said, at least.
+  *Seen by: app, 2026-12-29.*
 
 ## P3
 
@@ -70,10 +77,6 @@ None open.
   one tab is forgotten, though the other tab still shows it
   ([ADR 0132](../adr/0132-the-open-tabs-are-kept-with-the-unsaved-text.md)).
   *Seen by: app and code, 2026-12-29.*
-- **Unsaved text stays with the old folder when the app is killed right after a link to
-  the project was turned,** before the window has heard of it. It is there again when the
-  link leads back.
-  *Seen by: the code, 2026-12-29.*
 - **A run within 0.3 s of typing can go by the text before it.** With Run and Debug open,
   which procedure is run is decided from what the language server said last.
   *Seen by: the code, 2026-12-29.*
@@ -90,4 +93,16 @@ None open.
   *Seen by: the code, 2026-12-29.*
 - **A note of 300 KB with a block of code every few lines answers a key after half a
   second or more.** One with a usual share of code takes some 50 ms and more on a busy machine.
+  *Seen by: report, 2026-12-29.*
+- **In a ticket's release packet as Markdown a cell that reads `![x](y)` has its address
+  changed,** also in the code font. The packet's Word and HTML and the manifest are right.
+  *Seen by: report, 2026-12-29.*
+- **Code that is fenced four spaces in under an item has two spaces too many** before each
+  line in Word and Jira.
+  *Seen by: report, 2026-12-29.*
+- **A picture pasted into a script or a JSON file writes `image.png` there,** and into a
+  table it does nothing and says nothing.
+  *Seen by: report, 2026-12-29.*
+- **A copied tab that only shows a document says "unsaved changes" of it** after the
+  other tab has saved. Nothing of it is kept.
   *Seen by: report, 2026-12-29.*

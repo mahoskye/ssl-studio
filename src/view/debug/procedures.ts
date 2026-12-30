@@ -6,7 +6,7 @@ import { backend } from "../backend";
 import { monaco } from "../editor/monaco";
 import { session } from "../lsp/session";
 import type { SyntaxNodeIn } from "../blocks/model";
-import { canonical, documents, notify, state } from "../state";
+import { canonical, documents, lspStarts, notify, state } from "../state";
 import { debug, setDebug } from "./store";
 
 type Sym = monaco.languages.DocumentSymbol;
@@ -15,7 +15,7 @@ export type Procedure = { name: string; params: string[]; line: number };
 /** How long a run waits for the procedures of its script. */
 export const PROCEDURES_MS = 10_000;
 
-export const serverComes = () => state.lsp.state === "running" || state.lsp.state === "starting";
+export const serverComes = () => state.lsp.state === "running" || lspStarts();
 
 /** That a run waited in vain. One whose procedure was known before goes on with that. */
 export const tellUnlisted = (path: string) =>
