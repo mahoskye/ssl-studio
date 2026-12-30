@@ -30,9 +30,14 @@ keyboard.
   pasted once more: the editor, the table and the document have their own ways with
   it. It is never typed, for typed lines are indented anew. Where there is no place for
   it, a notice says so.
-- **Every command that opens a box, a list or the terminal holds the keys,** and none
-  has to be thought of: a name that ends in "…" says that it opens something, and
-  any other says so with `opens` in the table of commands.
+- **The commands that ask for something late hold the keys, each by its own word.** They are
+  those of git for a branch, a tag, a commit, a stash and the message, and the two for the
+  terminal. A rule for every command was tried and taken back: a command cannot say
+  beforehand whether it opens something this time, and keys that were meant for a box
+  that had the keyboard already were lost.
+- **A command that opens nothing this time hinders nothing.** Once the work of Commit or of
+  the terminal is done, the keys go to what has the keyboard, whether or not it had it
+  before. A shortcut, Escape or a press of the mouse in that moment has them written first.
 - **A shortcut does not wait.** Ctrl+S saves at once. Where it opens a box of its
   own, the keys that wait are let go of: they were not for that one.
 - **Escape and a press of the mouse let go of them.**
@@ -51,10 +56,9 @@ keyboard.
 - A key that the page presses again does by itself nothing that a browser does for
   a key. The module writes the letters itself, through the code editor's own
   command in a script, and with the browser's editing commands elsewhere.
-- `test/running.keyboard-commands.test.ts` runs the commands one after another. It
-  fails for one that opens something to write in and does not say so, and for one
-  that loses what was typed or writes it into the script.
-- What opens late and is no command needs one word, `keysWaitFor`. Work that goes on after its list
+- What is typed right behind a command that does not hold the keys goes where the
+  keyboard is until its box is there, as before.
+- What opens late needs one word, `keysWaitFor`. Work that goes on after its list
   has closed has to be outside it, or hold no keys: they are given as soon as the
   list has the keyboard.
 - `test/running.typed-ahead.test.ts` presses the keys with no pause, with a language

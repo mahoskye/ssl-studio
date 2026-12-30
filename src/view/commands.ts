@@ -198,7 +198,7 @@ const activePathNow = () => {
  * the quieter second line that explains it. `names` are other names it is looked for under: VS Code's, where ours is
  * called something else, and the one it had here before. The command list finds it by them.
  */
-export type Command = { id: string; label: string; detail?: string; names?: string[]; /** Opens a box, a list or the terminal, though its name does not end in "…". What is typed from then on is for that (ADR 0130). */ opens?: true; /** Gives a promise where it takes its time. */ run: () => unknown };
+export type Command = { id: string; label: string; detail?: string; names?: string[]; /** Gives a promise where it takes its time. */ run: () => unknown };
 
 const toggle = (key: "bottom") => {
 	const cur = snapshot(state);
@@ -321,8 +321,10 @@ const toggleTerminal = () => {
 };
 /** The first one starts only when the panel is opened, and has the keyboard once its shell is there. */
 const untilTerminalIsThere = async () => {
-	for (let tries = 0; tries < 200 && !document.activeElement?.closest?.('[data-panel="terminal"] textarea'); tries++) await new Promise((next) => setTimeout(next, 25));
+	for (let tries = 0; tries < 200 && !isInTerminal(); tries++) await new Promise((next) => setTimeout(next, 25));
+	return isInTerminal() ? undefined : false;
 };
+const isInTerminal = () => Boolean(document.activeElement?.closest?.('[data-panel="terminal"] textarea'));
 const showWorkspacePanel = (id: PanelId) => {
 	if (!snapshot(state).workspace) return notify("Open a folder first.");
 	showPanel(id);
@@ -597,7 +599,7 @@ export const commands: Command[] = [
 	{ id: "quick-open", label: "Go to file…", names: ["File: Open File…"], run: () => setState((s) => { s.quickPick = "files"; }) },
 	{ id: "quick-outline", label: "Go to Symbol in Editor…", detail: "Procedures, regions, headings, or sections in the active file", names: ["Go to symbol in file…"], run: () => (activePathNow() ? setState((s) => { s.quickPick = "outline"; }) : notify("Open a file first.")) },
 	{ id: "symbols", label: "Go to Symbol in Workspace…", detail: "Anywhere in the workspace", names: ["Go to symbol…"], run: () => setState((s) => { s.quickPick = "symbols"; }) },
-	{ id: "command-palette", label: "Show all commands", detail: "The app's, and the open text editor's", opens: true, run: () => setState((s) => { s.quickPick = "commands"; }) },
+	{ id: "command-palette", label: "Show all commands", detail: "The app's, and the open text editor's", run: () => setState((s) => { s.quickPick = "commands"; }) },
 	{ id: "go-to-line", label: "Go to Line/Column…", detail: "In the open file", names: ["Go to line…"], run: () => openLinePicker() },
 	{ id: "show-notifications", label: "Notifications: Show Notifications", detail: "Notifications you have not cleared", run: () => showNotices(true) },
 	{ id: "new-untitled", label: "File: New Untitled Text File", detail: "A floating buffer that stays in memory until saved", names: ["New untitled file"], run: () => newUntitled() },
@@ -676,7 +678,7 @@ export const commands: Command[] = [
 	{ id: "copy-designer", label: "Copy for Designer", detail: "Selection, procedure or file, formatted", run: () => copyForDesigner() },
 	{ id: "copy-code-citation", label: "Copy Markdown code citation", detail: "Copy a [file#L10-L25](path#L10-L25) link for the active file and selection", run: () => copyCodeCitation(false) },
 	{ id: "copy-code-citation-excerpt", label: "Copy Markdown code citation + excerpt", detail: "Copy a Markdown code citation followed by a fenced excerpt of the selected lines", run: () => copyCodeCitation(true) },
-	{ id: "find-in-docs", label: "Find references in Docs", detail: "Search for the selected text, word at cursor, or file stem across docs/", opens: true, run: () => findReferencesInDocs() },
+	{ id: "find-in-docs", label: "Find references in Docs", detail: "Search for the selected text, word at cursor, or file stem across docs/", run: () => findReferencesInDocs() },
 	{ id: "wrap-region", label: "Wrap in region…", detail: "The selected lines, or in Blocks what is chosen", run: () => (activeBlocksView()?.wrapInRegion ?? wrapInRegion)() },
 	{ id: "blocks-move-to-region", label: "Move to region…", detail: "The chosen procedures of the Blocks view, into a region or out of one", names: ["Blocks: Move to region"], run: moveToRegion },
 	{ id: "insert-procedure", label: "Insert procedure", run: () => insertTemplate(TEMPLATES.find((t) => t.id === "procedure")!) },
@@ -747,23 +749,23 @@ export const commands: Command[] = [
 	{ id: "split-ticket", label: "Ticket: Split Checklist into Sub-Ticket…", detail: "Extract checked or selected checklist items from a ticket into a linked child sub-ticket", run: () => runProjectDocAction("splitTicketSubticket") },
 	{ id: "import-mermaid-plan", label: "Plan: Import Mermaid Flowchart as Plan…", detail: "Convert a Mermaid flowchart from the open document, the clipboard or a file into a .plan.json chart", run: () => importMermaidPlanCommand() },
 	{ id: "plan-link-code", label: "Plan: Link Step to Code…", detail: "Pick the procedure, script or data source behind the step that is chosen in the flow chart", run: () => void (linkStepToCode() || notify("Open a flow chart and choose a step first.")) },
-	{ id: "git-blame-line", label: "Git: Show Line Commit & Ticket (Blame)", detail: "Show the commit, author, date, and ticket that last modified the current line", opens: true, run: () => gitBlameLineCommand() },
+	{ id: "git-blame-line", label: "Git: Show Line Commit & Ticket (Blame)", detail: "Show the commit, author, date, and ticket that last modified the current line", run: () => gitBlameLineCommand() },
 	{ id: "git-switch-branch", label: "Git: Switch Branch…", detail: "Switch to another local Git branch", names: ["Git: Checkout to…"], run: () => gitSwitchBranchCommand() },
 	{ id: "git-checkout-at", label: "Git: Switch to Tag or Commit…", detail: "Set the folder to a tag or a commit, on no branch: to try what was delivered", names: ["Git: Checkout to (Detached)…"], run: () => gitCheckoutAtForRepo() },
 	{ id: "git-create-branch", label: "Git: Create Branch…", detail: "Make a branch where the folder stands now, and switch to it", run: () => gitCreateBranchForRepo() },
-	{ id: "git-create-branch-from", label: "Git: Create Branch From…", detail: "Make a branch at a tag, another branch or a commit: the maintenance branch of a release begins at its tag", run: () => gitCreateBranchFromForRepo() },
-	{ id: "git-cherry-pick", label: "Git: Cherry-Pick…", detail: "Bring one commit of another branch over to this one, such as a bug mended in a maintenance branch", names: ["Git: Cherry Pick…"], run: () => gitCherryPickForRepo() },
-	{ id: "git-revert", label: "Git: Revert Commit…", detail: "Take back what one commit did, with a commit of its own: the history stays as it is", run: () => gitRevertForRepo() },
+	{ id: "git-create-branch-from", label: "Git: Create Branch From…", detail: "Make a branch at a tag, another branch or a commit: the maintenance branch of a release begins at its tag", run: () => keysWaitForList(() => gitCreateBranchFromForRepo()) },
+	{ id: "git-cherry-pick", label: "Git: Cherry-Pick…", detail: "Bring one commit of another branch over to this one, such as a bug mended in a maintenance branch", names: ["Git: Cherry Pick…"], run: () => keysWaitForList(() => gitCherryPickForRepo()) },
+	{ id: "git-revert", label: "Git: Revert Commit…", detail: "Take back what one commit did, with a commit of its own: the history stays as it is", run: () => keysWaitForList(() => gitRevertForRepo()) },
 	{ id: "git-create-tag", label: "Git: Create Tag…", detail: "Name the last commit, such as release-5.1.1", run: () => gitCreateTagForRepo() },
-	{ id: "git-delete-tag", label: "Git: Delete Tag…", detail: "Take a tag away on this machine", run: () => gitDeleteTagForRepo() },
-	{ id: "git-push-tag", label: "Git: Push Tag…", detail: "Send a tag to the remote: a push of the branch does not take it along", names: ["Git: Push Tags"], run: () => gitPushTagForRepo() },
+	{ id: "git-delete-tag", label: "Git: Delete Tag…", detail: "Take a tag away on this machine", run: () => keysWaitForList(() => gitDeleteTagForRepo()) },
+	{ id: "git-push-tag", label: "Git: Push Tag…", detail: "Send a tag to the remote: a push of the branch does not take it along", names: ["Git: Push Tags"], run: () => keysWaitForList(() => gitPushTagForRepo()) },
 	{ id: "git-review-branch", label: "Git: Review Branch…", detail: "Show all that a branch brings, a colleague's too, file by file and without going to it", run: () => gitReviewBranchForRepo() },
 	{ id: "git-merge-branch", label: "Git: Merge Branch…", detail: "Bring another branch into this one, one of here or one of the remote's", names: ["Git: Merge…"], run: () => gitMergeBranchForRepo() },
-	{ id: "git-files-since", label: "Git: Files Changed Since…", detail: "List what changed since a tag, branch or commit, with the tickets of its commits: to compare, for a turnover or a changelog", run: () => gitFilesSinceCommand() },
+	{ id: "git-files-since", label: "Git: Files Changed Since…", detail: "List what changed since a tag, branch or commit, with the tickets of its commits: to compare, for a turnover or a changelog", run: () => keysWaitForList(() => gitFilesSinceCommand()) },
 	{ id: "git-abort-merge", label: "Git: Abort Merge, Cherry-Pick or Revert…", detail: "Give up a merge, or a commit that is being brought over or taken back, before it is committed, and put the files back", names: ["Git: Abort Cherry Pick"], run: () => gitAbortMergeForRepo() },
-	{ id: "git-commit", label: "Git: Commit", detail: "Commit what is staged with the message in Source control, or go there to write it", names: ["Git: Commit Staged"], opens: true, run: () => gitPanelCommand("commit") },
-	{ id: "git-stage-all", label: "Git: Stage All Changes", detail: "Put every changed file into the next commit", opens: true, run: () => gitPanelCommand("stage-all") },
-	{ id: "git-unstage-all", label: "Git: Unstage All Changes", detail: "Take every staged file out of the next commit; its changes stay", opens: true, run: () => gitPanelCommand("unstage-all") },
+	{ id: "git-commit", label: "Git: Commit", detail: "Commit what is staged with the message in Source control, or go there to write it", names: ["Git: Commit Staged"], run: () => keysWaitForOpened(() => gitPanelCommand("commit")) },
+	{ id: "git-stage-all", label: "Git: Stage All Changes", detail: "Put every changed file into the next commit", run: () => gitPanelCommand("stage-all") },
+	{ id: "git-unstage-all", label: "Git: Unstage All Changes", detail: "Take every staged file out of the next commit; its changes stay", run: () => gitPanelCommand("unstage-all") },
 	{ id: "git-stage-selected", label: "Git: Stage Selected Ranges", detail: "Put the selected lines, or the change the cursor is in, into the next commit", run: () => stagePartCommand(false) },
 	{ id: "git-unstage-selected", label: "Git: Unstage Selected Ranges", detail: "Take the selected lines of a staged change, or the one the cursor is in, out of the next commit", run: () => stagePartCommand(true) },
 	{ id: "next-change", label: "Go to Next Change", detail: "In a comparison, or in this file: the next lines that differ from what git has", run: () => goToChangeCommand() },
@@ -776,8 +778,8 @@ export const commands: Command[] = [
 	{ id: "git-fetch", label: "Git: Fetch", detail: "Ask the remote what is new, without changing any file", run: () => gitRemoteForRepo("fetch") },
 	{ id: "git-pull", label: "Git: Pull", detail: "Bring in what the branch on the remote has", run: () => gitRemoteForRepo("pull") },
 	{ id: "git-push", label: "Git: Push", detail: "Send this branch's commits to the remote, or publish a branch that is new", names: ["Git: Publish Branch…"], run: () => gitRemoteForRepo("push") },
-	{ id: "git-amend", label: "Git: Amend Last Commit…", detail: "Add what is staged to the last commit, or change its message, while no remote has it", names: ["Git: Commit (Amend)", "Git: Commit Staged (Amend)"], run: () => gitLastCommitCommand("amend") },
-	{ id: "git-undo-commit", label: "Git: Undo Last Commit", detail: "Take the last commit back and leave its changes staged, while no remote has it", opens: true, run: () => gitLastCommitCommand("undo") },
+	{ id: "git-amend", label: "Git: Amend Last Commit…", detail: "Add what is staged to the last commit, or change its message, while no remote has it", names: ["Git: Commit (Amend)", "Git: Commit Staged (Amend)"], run: () => keysWaitForOpened(() => gitLastCommitCommand("amend")) },
+	{ id: "git-undo-commit", label: "Git: Undo Last Commit", detail: "Take the last commit back and leave its changes staged, while no remote has it", run: () => gitLastCommitCommand("undo") },
 	{ id: "git-stash-pop", label: "Git: Pop Latest Stash", detail: "Bring back what was put aside last, and take it off the list", run: () => gitPopLatestCommand() },
 	{ id: "git-stash", label: "Git: Stash…", detail: "Put the changes aside, or bring back, look at or drop what was", names: ["Git: Stash (Include Untracked)", "Git: Pop Stash…", "Git: Apply Stash…", "Git: Drop Stash…", "Git: View Stash…"], run: () => gitStashCommand() },
 	{ id: "project-state", label: "Project state…", detail: "Where the project stands, in plain words", run: () => newState() },
@@ -842,8 +844,8 @@ export const commands: Command[] = [
 	{ id: "docs", label: "View: Show Docs", run: () => showWorkspacePanel("docs") },
 	{ id: "objects", label: "View: Show Document outline", detail: "Headings, regions and procedures of the open file", names: ["Explorer: Focus on Outline View"], run: () => showWorkspacePanel("objects") },
 	{ id: "palette", label: "View: Show Palette", detail: "Templates, process shapes and graph controls", run: () => showWorkspacePanel("palette") },
-	{ id: "reference", label: "View: Show Reference", detail: "Built-in functions, classes and keywords", opens: true, run: () => showWorkspacePanel("reference") },
-	{ id: "search", label: "View: Show Search", names: ["Search: Find in Files"], opens: true, run: () => {
+	{ id: "reference", label: "View: Show Reference", detail: "Built-in functions, classes and keywords", run: () => showWorkspacePanel("reference") },
+	{ id: "search", label: "View: Show Search", names: ["Search: Find in Files"], run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
 		const startEpoch = workspaceResetEpoch();
 		const startWs = workspaceKey(snapshot(state).workspace);
@@ -854,7 +856,7 @@ export const commands: Command[] = [
 			search.focusSearch(seed);
 		});
 	} },
-	{ id: "replace-in-files", label: "Search: Replace in Files", detail: "In Search: what would change is shown first, and nothing is written until it is confirmed", opens: true, run: () => {
+	{ id: "replace-in-files", label: "Search: Replace in Files", detail: "In Search: what would change is shown first, and nothing is written until it is confirmed", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
 		const startEpoch = workspaceResetEpoch();
 		const startWs = workspaceKey(snapshot(state).workspace);
@@ -885,14 +887,14 @@ export const commands: Command[] = [
 			if (!search.stepSearchResult(-1)) notify("No search results to navigate.");
 		});
 	} },
-	{ id: "git", label: "View: Show Source Control", detail: "What has changed since the last commit, and the next commit", opens: true, run: () => showWorkspacePanel("git") },
+	{ id: "git", label: "View: Show Source Control", detail: "What has changed since the last commit, and the next commit", run: () => showWorkspacePanel("git") },
 	{ id: "debug-panel", label: "View: Show Run and Debug", detail: "Scripts, data sources, breakpoints, variables and watches", run: () => showWorkspacePanel("debug") },
 	{ id: "history", label: "View: Show History", detail: "Local snapshots on save and Git commit history", names: ["Explorer: Focus on Timeline View"], run: () => showWorkspacePanel("history") },
 	{ id: "health", label: "View: Show Health", detail: "The script against the house style, calls to what is missing, broken links", run: () => showWorkspacePanel("health") },
-	{ id: "agent", label: "View: Show Agent", names: ["Chat: Open Chat"], opens: true, run: () => showWorkspacePanel("agent") },
+	{ id: "agent", label: "View: Show Agent", names: ["Chat: Open Chat"], run: () => showWorkspacePanel("agent") },
 	{ id: "problems", label: "View: Show Problems", names: ["View: Toggle Problems", "Problems: Focus on Problems View"], run: () => goToBelow("problems") },
 	{ id: "output", label: "View: Show Output", names: ["View: Toggle Output", "Output: Focus on Output View"], run: () => goToBelow("output") },
-	{ id: "debug-console", label: "View: Show Debug Console", detail: "REPL, Data Source Result Grid, SQL Trace and DB Diff", names: ["Debug: Focus on Debug Console View"], opens: true, run: () => goToBelow("debug") },
+	{ id: "debug-console", label: "View: Show Debug Console", detail: "REPL, Data Source Result Grid, SQL Trace and DB Diff", names: ["Debug: Focus on Debug Console View"], run: () => goToBelow("debug") },
 	{ id: "debug-run", label: "Debug: Run / Debug current file", detail: "Run the active SSL script, Data Source (.ds), or SQL file", names: ["Debug: Start Debugging", "Debug: Start Without Debugging"], run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
 		return Promise.all([import("./editor/debugMarks"), import("./debug/store")]).then(([marks, m]) => {
@@ -945,16 +947,16 @@ export const commands: Command[] = [
 	{ id: "debug-step-back", label: "Debug: Step Back", detail: "Step backward in Trace Replay or a capable DAP session", run: () => import("./debug/store").then((m) => m.stepBackDebug()) },
 	{ id: "debug-pause", label: "Debug: Pause", detail: "Pause a running DAP session", run: () => import("./debug/store").then((m) => m.pauseDebug()) },
 	{ id: "debug-stop", label: "Debug: Stop", detail: "Stop the active debug session", names: ["Debug: Stop Debugging"], run: () => import("./debug/store").then((m) => m.stopDebug()) },
-	{ id: "terminal", label: "View: Toggle Terminal", detail: "Open the terminal in the bottom panel or go to it, and hide it from there", opens: true, run: toggleTerminal },
-	{ id: "terminal-new", label: "Terminal: Create New Terminal", detail: "Spawn a new interactive shell session in the workspace folder", opens: true, run: () => {
+	{ id: "terminal", label: "View: Toggle Terminal", detail: "Open the terminal in the bottom panel or go to it, and hide it from there", run: () => keysWaitForOpened(toggleTerminal) },
+	{ id: "terminal-new", label: "Terminal: Create New Terminal", detail: "Spawn a new interactive shell session in the workspace folder", run: () => keysWaitForOpened(() => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
 		return import("./panels/Terminal").then((t) => {
 			// Start spawn before mounting `<Terminal />` so mount auto-spawn sees the pending creation and never double-spawns (B6).
 			const pending = t.createTerminal();
 			showBottom("terminal");
-			return pending;
+			return pending.then(untilTerminalIsThere);
 		});
-	} },
+	}) },
 	{ id: "terminal-clear", label: "Terminal: Clear", detail: "Clear the active terminal screen and scrollback", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
 		return import("./panels/Terminal").then((t) => t.clearActiveTerminal());
@@ -963,7 +965,7 @@ export const commands: Command[] = [
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
 		return import("./panels/Terminal").then((t) => t.killActiveTerminal());
 	} },
-	{ id: "terminal-find", label: "Terminal: Find", detail: "Search inside the active terminal output", names: ["Terminal: Focus Find"], opens: true, run: () => {
+	{ id: "terminal-find", label: "Terminal: Find", detail: "Search inside the active terminal output", names: ["Terminal: Focus Find"], run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
 		requestTerminalFind();
 		showBottom("terminal", { focus: false });
@@ -987,21 +989,21 @@ export const commands: Command[] = [
 	{ id: "move-panel-back", label: "Move right panel to the left", detail: "The one that is open", run: () => moveActiveSidePanel("right") },
 	// The agent
 	{ id: "agent-ask", label: "Ask the agent…", detail: "About the selection, or the procedure the cursor is in", run: () => askCommand() },
-	{ id: "attach-file-to-agent", label: "Agent: Attach active file to Agent", detail: "Attach the open workspace file to the next Agent turn context", names: ["Chat: Add File to Chat"], opens: true, run: () => { const p = activePathNow(); if (!p) return notify("Open a file first."); attachFileToAgent(p); } },
+	{ id: "attach-file-to-agent", label: "Agent: Attach active file to Agent", detail: "Attach the open workspace file to the next Agent turn context", names: ["Chat: Add File to Chat"], run: () => { const p = activePathNow(); if (!p) return notify("Open a file first."); attachFileToAgent(p); } },
 	{ id: "show-in-explorer", label: "File: Reveal Active File in Explorer View", detail: "Highlight and scroll to the open file in the Explorer tree", names: ["Explorer: Reveal active file in Explorer"], run: () => { const p = activePathNow(); if (!p) return notify("Open a file first."); showInExplorer(p); } },
-	{ id: "tidy", label: "Tidy file with the agent", opens: true, run: () => (!snapshot(state).workspace ? notify("Open a folder first.") : (startTidy(), showPanel("agent"))) },
+	{ id: "tidy", label: "Tidy file with the agent", run: () => (!snapshot(state).workspace ? notify("Open a folder first.") : (startTidy(), showPanel("agent"))) },
 	// The IDE
 	{ id: "style-profile", label: "Edit style profile…", detail: "How the language server formats and checks", run: () => openStyleProfile() },
 	{ id: "lsp-restart", label: "Restart language server", run: () => (!snapshot(state).workspace ? notify("Open a folder first.") : restartLsp()) },
 	{ id: "zoom-in", label: "View: Zoom In", detail: "A larger interface", run: () => zoom(1) },
 	{ id: "zoom-out", label: "View: Zoom Out", detail: "A smaller interface", run: () => zoom(-1) },
 	{ id: "zoom-reset", label: "View: Reset Zoom", run: () => zoom(0) },
-	{ id: "settings", label: "Preferences: Open Settings (UI)", names: ["Open settings…", "Preferences: Open User Settings", "Preferences: Open Workspace Settings"], opens: true, run: () => openSettings() },
-	{ id: "settings-json", label: "Preferences: Open Settings (JSON)", detail: "Edit raw User or Workspace settings.json", names: ["Preferences: Open User Settings (JSON)", "Preferences: Open Workspace Settings (JSON)"], opens: true, run: () => openSettings("__json__") },
-	{ id: "agent-customizations", label: "Agent: Configure Customizations", detail: "Manage Instructions, Skills, Custom Agents, Prompts, and MCP Servers", opens: true, run: () => openCustomizations() },
-	{ id: "agent-mcp", label: "Agent: Manage MCP Servers", detail: "Configure and trust local stdio or remote MCP servers", names: ["MCP: List Servers"], opens: true, run: () => openCustomizations("mcp") },
+	{ id: "settings", label: "Preferences: Open Settings (UI)", names: ["Open settings…", "Preferences: Open User Settings", "Preferences: Open Workspace Settings"], run: () => openSettings() },
+	{ id: "settings-json", label: "Preferences: Open Settings (JSON)", detail: "Edit raw User or Workspace settings.json", names: ["Preferences: Open User Settings (JSON)", "Preferences: Open Workspace Settings (JSON)"], run: () => openSettings("__json__") },
+	{ id: "agent-customizations", label: "Agent: Configure Customizations", detail: "Manage Instructions, Skills, Custom Agents, Prompts, and MCP Servers", run: () => openCustomizations() },
+	{ id: "agent-mcp", label: "Agent: Manage MCP Servers", detail: "Configure and trust local stdio or remote MCP servers", names: ["MCP: List Servers"], run: () => openCustomizations("mcp") },
 	{ id: "color-theme", label: "Preferences: Color Theme…", detail: "Choose light, dark or another theme for the window and the code", run: () => chooseThemeCommand() },
-	{ id: "keyboard-shortcuts", label: "Preferences: Open Keyboard Shortcuts", detail: "Every command's keys, to look up and to change", names: ["Show keyboard shortcuts…"], opens: true, run: () => openSettings("keyboard") },
+	{ id: "keyboard-shortcuts", label: "Preferences: Open Keyboard Shortcuts", detail: "Every command's keys, to look up and to change", names: ["Show keyboard shortcuts…"], run: () => openSettings("keyboard") },
 	{ id: "about", label: "About SSL Studio", detail: "Its version, and the language server's and the agent's", names: ["Help: About"], run: about },
 ];
 
@@ -1269,8 +1271,7 @@ export function runCommand(id: string, options: { remember?: boolean } = {}) {
 	const why = whyNotFromABox(id) || whyBehind(id);
 	if (why) return notify(why);
 	if (options.remember) recent = noteUsed(recent, id);
-	if (command.opens || command.label.endsWith("…")) void keysWaitForOpened(command.run);
-	else command.run();
+	command.run();
 }
 
 let settingsOpener: (query?: string) => void = () => {};

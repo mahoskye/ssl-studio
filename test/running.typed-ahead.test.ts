@@ -170,6 +170,49 @@ test("what is typed for the first list and for the one after it, in one go, choo
 	await app.seesNo("unsaved changes");
 }));
 
+test("what is typed right after a command for a commit, a tag or a message is for its list or box, and nothing of it is in the script", inApp({ files: WELLS, git: true, before: (folder, git) => {
+	git("switch", "-q", "-c", "WL-9-rain");
+	git("commit", "-q", "--allow-empty", "-m", "Rain");
+	git("switch", "-q", "main");
+	git("tag", "v1");
+	writeFileSync(join(folder, "AGENTS.md"), "# Rain\n");
+	git("add", "-A");
+} }, async (app) => {
+	await app.open("Weekly.ssl");
+	await app.sees("PROCEDURE Weekly");
+	const inList = () => app.measure<string>("document.querySelector('[role=dialog] input')?.value ?? ''");
+	for (const command of ["Git: Cherry-Pick", "Git: Revert Commit", "Git: Files Changed Since", "Git: Delete Tag", "Git: Create Branch From"]) {
+		await askFor(app, "mod+shift+p", command, command);
+		await app.quickly("enter", "z", "q");
+		await app.until(`the list of ${command} has what was typed`, async () => (await inList()) === "zq");
+		await app.keys("escape");
+		await app.until("the script has the keyboard", async () => (await app.keyboard()) === "the code editor");
+	}
+	// Once more from the box itself: no focus comes from that, and what is typed is for it all the same.
+	for (const [word, says] of [["zq", "zq"], ["wx", "wx"]] as const) {
+		await askFor(app, "mod+shift+p", "Git: Commit", "Git: Commit");
+		await app.quickly("enter", ...letters(word));
+		await app.until("the message has what was typed", () => app.measure<boolean>(`document.activeElement.matches("[aria-label='Commit message']") && document.activeElement.value.includes(${JSON.stringify(says)})`));
+		await app.keys("mod+a", "backspace");
+	}
+	expect(app.disk("src/Reports/Weekly.ssl")).toBe(REPORT);
+	await app.seesNo("unsaved changes");
+}));
+
+test("the terminal that is hidden by its command leaves the keys to the script, and a shortcut right behind them is no hindrance", inApp({ files: WELLS }, async (app) => {
+	await app.open("Weekly.ssl");
+	await app.sees("PROCEDURE Weekly");
+	await askFor(app, "mod+shift+p", "View: Toggle Terminal", "View: Toggle Terminal");
+	await app.keys("enter");
+	await app.until("the terminal has the keyboard", () => app.measure<boolean>("Boolean(document.activeElement.closest('[data-panel=terminal] textarea'))"));
+	await askFor(app, "mod+shift+p", "View: Toggle Terminal", "View: Toggle Terminal");
+	await app.keys("enter");
+	await app.until("the script has the keyboard", async () => (await app.keyboard()) === "the code editor");
+	await app.type("/*k;");
+	await app.keys("mod+s");
+	await app.saved("src/Reports/Weekly.ssl", `/*k;${REPORT}`);
+}));
+
 test("a command line that is typed right after the terminal was asked for arrives whole, a new one and the first one alike", inApp({ files: WELLS }, async (app) => {
 	await app.open("Weekly.ssl");
 	await app.sees("PROCEDURE Weekly");
