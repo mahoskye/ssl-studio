@@ -4605,7 +4605,6 @@ on("fileChanged", ({ path, folder }) => {
 });
 /** A folder within the project came, went or is another one: what was read of the files in it is read again. No file that is gone with it is told of by itself. */
 function folderMovedOnDisk(path: string, folder: FolderMoved) {
-	invalidateImageCache();
 	bumpPlanDocVersion();
 	session.folderMoved(path, folder.here);
 	scriptsChanged.fire(path, workspaceResetEpoch(), folder);
@@ -4616,7 +4615,6 @@ function folderMovedOnDisk(path: string, folder: FolderMoved) {
  * read of one is read again, as it is wanted. The language server is started anew by who tells this, and knows it from there.
  */
 on("folderReplaced", ({ path }) => {
-	invalidateImageCache();
 	bumpPlanDocVersion();
 	scriptsChanged.fire(path);
 	void fileChangedOnDisk(path, { deferTree: true });
