@@ -815,15 +815,20 @@ export class RunningApp {
 		await (await this.chromium!).empty(this.url, this.browser);
 		await this.drawn();
 	}
-	/** A second tab of the browser with the same project, as one that was copied by hand. The hand is in it for the work, and it is closed then. */
-	async copied(work: () => Promise<void>) {
+	/** A second tab of the browser with the same project, as one that was copied by hand. The hand is in it for the work, and it is closed then: `first` puts it back into the first tab for a while. */
+	async copied(work: (first: (work: () => Promise<void>) => Promise<void>) => Promise<void>) {
 		const first = this.browser;
 		await this.window();
+		const second = this.browser;
 		try {
 			await this.drawn();
-			await work();
+			await work(async (there) => {
+				this.browser = first;
+				await there();
+				this.browser = second;
+			});
 		} finally {
-			await this.browser.close();
+			await second.close();
 			this.browser = first;
 		}
 	}
