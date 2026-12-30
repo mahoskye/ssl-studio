@@ -31418,7 +31418,7 @@ export const breaks: readonly Break[] = [
 		spec: "csv-registries-and-table-editor",
 		id: "REQ-06",
 		file: "src/view/editor/TableView.tsx",
-		find: "if (tr) to(scrollEl.scrollTop + tr.getBoundingClientRect().top - kept.top);",
+		find: "if (tr) to(scrollEl.scrollTop + tr.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top - kept.top);",
 		replace: "",
 		test: "test/running.tables-shared.test.ts",
 		name: "whoever looks elsewhere in a long table stays there, and in a sorted one the row that is shown next is chosen for one that is gone",
