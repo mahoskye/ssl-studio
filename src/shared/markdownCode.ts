@@ -98,17 +98,59 @@ export function codeLines(text: string): (line: number) => boolean {
 	return (line) => lines.has(line);
 }
 
+/** A document, or what stands in a quote of it, in lines, with its blocks of code by the line each opens on here. */
+export type WrittenLines = { lines: string[]; code: ReadonlyMap<number, LineBlock> };
+export type LineBlock = Omit<CodeBlock, "from" | "to">;
+
+/** The sign of a quote as what writes a document out line by line knows it. Set in further than this it is none there. */
+const QUOTE = /^[ \t]{0,3}>[ \t]?/;
+
 /**
- * A document in lines for what writes it out line by line, with its blocks of code by the line each opens on. Code that
- * begins on the line of a list's item is given the next line: the item is one line then, and the code is another.
+ * Lines with what begins on an item's own line given the next one: code, or the quote that code begins in. The lines are
+ * not read again. As a text of its own an item that begins with nothing ends at the first empty line, and code with one
+ * in it was cut there.
  */
-export function linesAndCode(text: string): { lines: string[]; code: ReadonlyMap<number, CodeBlock> } {
-	const lines = text.split("\n");
-	for (const { first, mark } of [...codeBlocks(text)].reverse()) {
-		const line = lines[first]!;
-		const before = line.slice(0, line.indexOf(mark));
-		// In a quote it stays: a quote is read again without its marks.
-		if (before.trim() && !before.includes(">")) lines.splice(first, 1, before, before.replace(/\S/g, " ") + line.slice(before.length));
+function onItsOwnLine(lines: readonly string[], blocks: Iterable<LineBlock>): WrittenLines {
+	const out: string[] = [];
+	const code = new Map<number, LineBlock>();
+	let next = 0;
+	const upTo = (end: number) => {
+		while (next < end) out.push(lines[next++]!);
+	};
+	for (const block of blocks) {
+		const line = lines[block.first]!;
+		const item = /^[^>]*/.exec(line.slice(0, line.indexOf(block.mark)))![0];
+		upTo(block.first);
+		if (item.trim()) out.push(item);
+		const first = out.length;
+		out.push(item.replace(/\S/g, " ") + line.slice(item.length));
+		next++;
+		upTo(block.last + 1);
+		code.set(first, { ...block, first, last: out.length - 1 });
 	}
-	return { lines, code: new Map(codeBlocks(lines.join("\n")).map((block) => [block.first, block])) };
+	upTo(lines.length);
+	return { lines: out, code };
 }
+
+/** A document for what writes it out line by line. Code in a quote has its place too: ask `quoteAt` for a line before the code. */
+export const linesAndCode = (text: string): WrittenLines => onItsOwnLine(text.split("\n"), codeBlocks(text));
+
+/** The quote that begins at a line, without its signs, and the line after it. Null where none begins. */
+export function quoteAt({ lines, code }: WrittenLines, at: number): (WrittenLines & { next: number }) | null {
+	const inside: string[] = [];
+	const blocks: LineBlock[] = [];
+	let i = at;
+	while (i < lines.length && QUOTE.test(lines[i]!)) {
+		const block = code.get(i);
+		const last = block?.last ?? i;
+		if (block) blocks.push({ ...block, first: i - at, last: last - at });
+		for (; i <= last; i++) inside.push(lines[i]!.replace(/^[ \t]*>[ \t]?/, ""));
+	}
+	return i > at ? { ...onItsOwnLine(inside, blocks), next: i } : null;
+}
+
+/** The same without the lines before one of them. */
+export const linesFrom = ({ lines, code }: WrittenLines, from: number): WrittenLines => ({
+	lines: lines.slice(from),
+	code: new Map([...code].filter(([line]) => line >= from).map(([line, block]) => [line - from, { ...block, first: line - from, last: block.last - from }])),
+});

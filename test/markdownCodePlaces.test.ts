@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
 import { inflateRawSync } from "node:zlib";
+import { marked } from "marked";
 import { markdownToDocx } from "../src/bun/docx";
 import { demoteMarkdownHeadings, markdownToJira, parseTestRunDocument, transformMarkdownFootnotes } from "../src/shared/docExport";
 import { hasCatalogPlace, withFenceClosed } from "../src/shared/catalog";
 import { findCodeCitations, refreshCitationExcerpt } from "../src/shared/codeCitations";
 import { rewriteHeadingReferences } from "../src/shared/docLinks";
-import { segmentMarkdownBlocks } from "../src/shared/markdownDiff";
+import { codeBlocks } from "../src/shared/markdownCode";
+import { diffMarkdownBlocks, segmentMarkdownBlocks } from "../src/shared/markdownDiff";
 import { documentHeadings, markdownStats, nextFootnoteNumber } from "../src/shared/markdownEdit";
 import { wordRuns } from "../src/shared/markdownWords";
 import { protectedMarkdownSpans, replaceErDiagramBlock } from "../src/shared/menuBar";
@@ -21,8 +23,8 @@ const lf = (...lines: string[]) => lines.join("\n");
 /** Code that begins on the line of an item, and code four blanks in: each says a heading, a footnote and more that are none. */
 const CODE = lf("1. ```sql", "   # not a heading", "   [^1]: not a note", "   ```", "2. The weir", "   - The mill", "", "     ```", "     # nor this", "     ```", "");
 
-/** The words of each paragraph of a Word file, with whether it is code. */
-function wordLines(markdown: string): string[] {
+/** The document in a Word file. */
+function wordXml(markdown: string): string {
 	const bytes = Buffer.from(markdownToDocx({ markdown, title: "Levels" } as Parameters<typeof markdownToDocx>[0]));
 	for (let at = 0; bytes.readUInt32LE(at) === 0x04034b50; ) {
 		const [method, size, name, extra] = [bytes.readUInt16LE(at + 8), bytes.readUInt32LE(at + 18), bytes.readUInt16LE(at + 26), bytes.readUInt16LE(at + 28)];
@@ -30,14 +32,36 @@ function wordLines(markdown: string): string[] {
 		if (bytes.toString("utf8", at + 30, at + 30 + name) === "word/document.xml") {
 			const raw = bytes.subarray(from, from + size);
 			const xml = (method ? inflateRawSync(raw) : raw).toString("utf8");
-			return [...xml.matchAll(/<w:p>.*?<\/w:p>/gs)]
-				.map(([one]) => (/Consolas|Courier|mono/i.test(one) ? "code: " : "") + [...one.matchAll(/<w:t[ >][^<]*|<w:br\/>/g)].map(([part]) => (part === "<w:br/>" ? "/" : part.replace(/^<[^>]*>/, ""))).join(""))
-				.filter((line) => line.trim());
+			return xml;
 		}
 		at = from + size;
 	}
 	throw new Error("no document in it");
 }
+
+/** The words of each paragraph of a Word file, with whether it is code. */
+const wordLines = (markdown: string) =>
+	[...wordXml(markdown).matchAll(/<w:p>.*?<\/w:p>/gs)]
+		.map(([one]) => (/Consolas|Courier|mono/i.test(one) ? "code: " : "") + [...one.matchAll(/<w:t[ >][^<]*|<w:br\/>/g)].map(([part]) => (part === "<w:br/>" ? "/" : part.replace(/^<[^>]*>/, ""))).join(""))
+		.filter((line) => line.trim());
+
+/** What is a block of code in Word, in Jira, and on a page of HTML, without the empty lines. */
+const filled = (lines: string[]) => lines.filter((line) => line.trim()).join("\n");
+const plain = (xml: string) => xml.replace(/<[^>]*>/g, "").replace(/&(lt|gt|quot|amp);/g, (_, sign: string) => ({ lt: "<", gt: ">", quot: '"', amp: "&" })[sign]!);
+/** Lines of code that follow each other are one block: something stands between two boxes. */
+const wordCode = (markdown: string) => {
+	const all: string[][] = [];
+	let open = false;
+	for (const [line] of wordXml(markdown).matchAll(/<w:p>.*?<\/w:p>/gs)) {
+		const code = line.includes('w:val="SSLStudioCode');
+		if (code && !open) all.push([]);
+		if (code) all.at(-1)!.push(plain(line));
+		open = code;
+	}
+	return all.map(filled);
+};
+const jiraCode = (markdown: string) => [...markdownToJira(markdown).matchAll(/^(?:[*#]+ )?\{code(?::[^}\n]*)?\}\n(.*?)^\{code\}$/gms)].map(([, code]) => filled(code!.split("\n")));
+const pageCode = (markdown: string) => [...(marked.parse(markdown, { async: false, gfm: true }) as string).matchAll(/<pre><code[^>]*>(.*?)<\/code><\/pre>/gs)].map(([, code]) => filled(plain(code!).split("\n")));
 
 test("in Jira code of an item is code, and what comes after it is none", () => {
 	expect(markdownToJira(`${CODE}\nThe **stage**.\n`).trim()).toBe(
@@ -155,4 +179,75 @@ test("the columns of a script go into the table that stands below code in an ite
 	expect([merged.addedTables, merged.addedColumns, merged.text.split("| Column |").length - 1]).toEqual([0, 1, 1]);
 	expect(merged.text).toContain("In metres");
 	expect(merged.text.startsWith(text.slice(0, text.indexOf("| DEPTH")))).toBe(true);
+});
+
+test("code with an empty line in it is whole in Word and in Jira, as on a page, and what comes after it is none", () => {
+	const after = lf("2. Read **the gauge**.", "", "## After", "", "See [the mill](mill.md).", "", "| Well | Level |", "| --- | --- |", "| W-1 | 12 |", "");
+	const cases = [
+		lf("1. ```sql", "   SELECT LEVEL", "", "   FROM WELLS", "   ```", after),
+		lf("1. ```mermaid", "   graph TD", "", "   A --- B", "   ```", after),
+		lf("Do this:", "   - ```sql", "     SELECT 2", "", "     FROM WELLS", "     ```", "", after),
+		lf("> ```sql", "> SELECT 3", ">", "> FROM WELLS", "> ```", "", after),
+		lf("> 1. ```sql", ">    SELECT 4", ">", ">    FROM WELLS", ">    ```", "> 2. quoted", "", after),
+		lf("- > ```sql", "  > SELECT 5", "  >", "  > FROM WELLS", "  > ```", "", after),
+		lf("> [!note] Levels", "> - ```sql", ">   SELECT 6", ">", ">   FROM WELLS", ">   ```", "", after),
+		lf("- a", "  - b", "", "    - ```sql", "      SELECT 7", "", "      FROM WELLS", "      ```", "", after),
+	];
+	for (const text of cases) {
+		const page = pageCode(text);
+		expect(page).toHaveLength(1);
+		expect([text, jiraCode(text), wordCode(text)]).toEqual([text, page, page]);
+		const jira = markdownToJira(text);
+		for (const said of ["Read *the gauge*.", "\nh2. After\n", "[the mill|mill.md]", "||Well||Level||"]) expect(jira).toContain(said);
+		expect(jira + wordLines(text).join("\n")).not.toContain("```");
+		expect(wordLines(text)).toContain("After");
+	}
+	expect(markdownToJira(cases[3]!)).toStartWith("{quote}\n{code:sql}\nSELECT 3\n\nFROM WELLS\n{code}\n{quote}\n");
+	expect(markdownToJira(cases[4]!)).toStartWith("{quote}\n# {code:sql}\nSELECT 4\n\nFROM WELLS\n{code}\n# quoted\n{quote}\n");
+});
+
+/** The same numbers in each run, from 0 up to 1. */
+function numbers(seed: number): () => number {
+	return () => {
+		seed = (seed + 0x6d2b79f5) | 0;
+		let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+}
+
+test("in ten thousand made documents the code in Jira, and in some of them in Word, is that of the document", () => {
+	const next = numbers(135);
+	const one = <T>(of: readonly T[]): T => of[Math.floor(next() * of.length)]!;
+	let withCode = 0;
+	for (let nth = 0; nth < 10_000; nth++) {
+		let line = 0;
+		const text = Array.from({ length: 3 + Math.floor(next() * 12) }, () => {
+			const before = one(["", "", "", "  ", "   ", "    ", "      ", "- ", "1. ", "2. ", "  - ", "   - ", "> ", "> ", "> - ", ">   ", "- > ", "  > ", "- - ", ">"]);
+			return before + one(["```", "```", "```sql", "~~~", "````", "", "", `w${++line}`, `w${++line}`, `# w${++line}`]);
+		}).join("\n");
+		const code = codeBlocks(text).map((block) => filled(block.code));
+		if (code.length) withCode++;
+		expect([text, jiraCode(text)]).toEqual([text, code]);
+		if (nth % 20 === 0) expect([text, wordCode(text)]).toEqual([text, code]);
+	}
+	expect(withCode).toBeGreaterThan(5000);
+});
+
+test("a comparison marks what changed in the code of an item and of a quote, and shows no tag as text", () => {
+	const drawn = (source: string) => marked.parse(source, { async: false, gfm: true }) as string;
+	for (const [lead, room] of [["1. ", "   "], ["> ", "> "], ["- a\n\n  - ", "    "], ["> - ", ">   "], ["- a\n  ", "  "]]) {
+		const text = (level: number, word: string) => `${lead}\`\`\`sql\n${room}SELECT ${level} < 9\n${room.trimEnd()}\n${room}FROM WELLS\n${room}\`\`\`\n${room}${word}\n`;
+		const row = diffMarkdownBlocks(text(1, "noon"), text(2, "night")).rows.find((each) => each.kind === "modified")!;
+		const [was, now] = [drawn(row.beforeHighlighted!), drawn(row.afterHighlighted!)];
+		expect([lead, was + now]).toEqual([lead, expect.not.stringContaining("&lt;del")]);
+		expect(was + now).not.toMatch(/&lt;(?:ins|\/)|```/);
+		expect(was).toMatch(/<pre><code class="language-sql">SELECT <del class="md-diff-del">1<\/del> &lt; 9\n\nFROM WELLS<\/code><\/pre>/);
+		expect(now).toMatch(/<pre><code class="language-sql">SELECT <ins class="md-diff-ins">2<\/ins> &lt; 9\n\nFROM WELLS<\/code><\/pre>/);
+		expect(now).toContain('<ins class="md-diff-ins">night</ins>');
+		expect(now.trim()).toMatch(/<\/(?:ol|ul|blockquote)>$/);
+	}
+	// Code that is new in an item is marked line by line.
+	const [added] = diffMarkdownBlocks("- a\n", "- a\n  ```\n  stage\n  ```\n").rows;
+	expect(drawn(added!.afterHighlighted!)).toContain('<pre><code><ins class="md-diff-ins">stage</ins></code></pre>');
 });
