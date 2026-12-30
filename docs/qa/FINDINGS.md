@@ -49,8 +49,8 @@ None open.
 - **`ExecFunction(sName: …, aParameters: …)` stands on almost every line** as
   parameter hints, always the same two words, and `DoProc` has two of its own.
   `starlims-lsp` 0.39.0 gives them whatever the least number of parameters is
-  set to. To be asked of the server: hint the target's own parameters, not
-  the dispatcher's.
+  set to. Asked of the server (mahoskye/starlims-lsp#422): hint the target's own
+  parameters, not the dispatcher's.
   *Seen by: app, 2026-12-25, and the server's code.*
 - **A test script with more than 12 small procedures is told to check what it is
   responsible for.** The note is the style guide's, by way of the server, and
@@ -58,8 +58,9 @@ None open.
   *Seen by: app, 2026-12-25.*
 - **A call to a procedure that no longer exists is told of only in an open file.** After
   a split or a rename by hand, callers in closed scripts are in Problems nowhere, and
-  neither is a class field that is gone. To be asked of `starlims-lsp`: diagnostics for the
-  workspace's closed files, and for undeclared fields.
+  neither is a class field that is gone. Asked of `starlims-lsp`: diagnostics for the
+  workspace's closed files (mahoskye/starlims-lsp#423). Unknown fields it leaves out on
+  purpose, since assigning one makes it.
   *Seen by: app, 2026-12-25.*
 - **Health is silent about a renamed category whose only call is a script's own.** A script
   that calls itself by the name its category had before looks the same as one that covers a
