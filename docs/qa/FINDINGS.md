@@ -81,6 +81,12 @@ None open.
 - **A run within 0.3 s of typing can go by the text before it.** With Run and Debug open,
   which procedure is run is decided from what the language server said last.
   *Seen by: the code, 2026-12-29.*
+- **What is typed right behind most commands goes where the keyboard is** until their box
+  is there: Settings from the command list, say. The lists of git, the terminal, a rename and
+  "Go to file" hold the keys. A rule for all commands was tried and lost letters in Search,
+  since a command cannot say beforehand whether it opens something
+  ([ADR 0130](../adr/0130-keys-wait-for-what-they-are-meant-for.md)).
+  *Seen by: the code, 2026-12-29.*
 - **A name typed ahead with an input method or a dead key is not held** until its box is
   there ([ADR 0130](../adr/0130-keys-wait-for-what-they-are-meant-for.md)): only the
   browser can put such letters together.
