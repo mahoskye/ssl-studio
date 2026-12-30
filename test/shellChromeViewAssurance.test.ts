@@ -3093,7 +3093,7 @@ describe("Cycle 3 Adversarial Ratchets [C3-2]..[C3-13][C3-Q1]", () => {
 			expect(keysFor("recent-tab")).toBe("Ctrl+Tab");
 			expect(keysFor("terminal")).toBe("Ctrl+`");
 			expect(markdownKeysLabel("md-bold")).toBe("Cmd+B");
-			expect(statusBarGoToLineTitle()).toBe("Go to a line (Cmd+G in the editor)");
+			expect(statusBarGoToLineTitle()).toBe("Go to a line (Ctrl+G in the editor)");
 			expect(centerTabCloseMenuEntry().keys).toBe("Cmd+W");
 			expect(editorGroupShortcutTooltips().formatTitle).toBe("Format document (Cmd+Shift+I)");
 			expect(boxContextKey("copy")).toBe("Cmd+C");

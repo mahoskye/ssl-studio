@@ -945,11 +945,14 @@ describe("B9-4: the window is not closed over text still being typed, nor over u
 describe("ADR 0042: unsaved text is kept, and comes back when the folder is opened again", () => {
 	beforeAll(connectTestRpc);
 	afterAll(disconnectTestRpc);
-	/** The tabs and panels the window remembers for the folders of these tests. Through the window's own storage: in a run of every test file it is whichever file's came first, not this file's `storage`. */
+	/** The tabs the backend has kept for each folder. */
+	const keptTabs = new Map<string, string>();
+	/** The tabs of the folders of these tests, and the panels that the window remembers for them. Through the window's own storage: in a run of every test file it is whichever file's came first, not this file's `storage`. */
 	const forgetTabs = () => {
-		for (const root of ["/ws", "/other"]) for (const kind of ["tabs", "views"]) localStorage.removeItem(`ssl-studio.${kind}:${root}`);
+		keptTabs.clear();
+		for (const root of ["/ws", "/other"]) localStorage.removeItem(`ssl-studio.views:${root}`);
 	};
-	const rememberedTabs = (tabs: string[], active: string) => localStorage.setItem("ssl-studio.tabs:/ws", JSON.stringify({ groups: [{ tabs, active }], activeGroup: 0 }));
+	const rememberedTabs = (tabs: string[], active: string) => keptTabs.set("/ws", JSON.stringify({ groups: [{ tabs, active }], activeGroup: 0 }));
 	beforeEach(() => {
 		resetAll();
 		forgetKeptRecord();
@@ -980,6 +983,8 @@ describe("ADR 0042: unsaved text is kept, and comes back when the folder is open
 			}
 			if (method === "unsavedKeep") keeps.push({ root: args[0] as string, keep: args[1] as KeptText[], drop: args[2] as string[] });
 			if (method === "unsavedKept") return kept;
+			if (method === "tabsKeep") return void keptTabs.set(String(args[0]), String(args[1]));
+			if (method === "tabsKept") return keptTabs.get(String(args[0])) ?? null;
 			if (method === "settings") return { effective: structuredClone(DEFAULT_SETTINGS), user: {}, workspace: {} };
 			if (method === "themes") return [];
 			if (method === "info") return { app: "0.1.0", selftest: false };
@@ -1163,7 +1168,7 @@ describe("ADR 0042: unsaved text is kept, and comes back when the folder is open
 	test("a new file that both halves showed comes back in both", async () => {
 		backendOf({}, [{ path: "untitled:Untitled-2", text: "draft\n" }]);
 		const half = { tabs: ["untitled:Untitled-2", "untitled:Untitled-7"], active: "untitled:Untitled-2" };
-		localStorage.setItem("ssl-studio.tabs:/ws", JSON.stringify({ groups: [half, half], activeGroup: 1 }));
+		keptTabs.set("/ws", JSON.stringify({ groups: [half, half], activeGroup: 1 }));
 		await restoreTabs();
 		flush();
 		expect(tabs()).toEqual([["untitled:Untitled-2"], ["untitled:Untitled-2"]]);
@@ -1525,8 +1530,12 @@ describe("What is said goes when it is no longer so, and what is left unsaved is
 	});
 
 	test("that the language server is not running is said until it is", () => {
-		notifyServerDown("The language server is not running.");
-		expect(standing()).toEqual(["The language server is not running."]);
+		notifyServerDown("format SSL files");
+		expect(standing()).toEqual(["The language server is not running; restart it to format SSL files."]);
+		setState((s) => {
+			s.lsp = { state: "starting" };
+		});
+		expect(standing()).toEqual(["The language server is starting. When it runs, ask again to format SSL files."]);
 		setState((s) => {
 			s.lsp = { state: "running" };
 		});

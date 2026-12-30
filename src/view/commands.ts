@@ -50,6 +50,7 @@ import { lineChanges } from "../shared/lineDiff";
 import { localDay } from "../shared/dates";
 import { baseName, dirName, hasDotGitSegment, isInside, joinPath, relativePath, relativeTo } from "../shared/paths";
 import { defaultLayout, type DocFile, type GitBranchesResult, type GitGraphCommit, type GitMergeHow, type GitStashResult, type Settings, type SettingsPatch } from "../shared/protocol";
+import { codeBlocks } from "../shared/markdownCode";
 import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, ON_THE_TEXT, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
 import { byName } from "../shared/nameOrder";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
@@ -97,6 +98,7 @@ import { activeBlocksView } from "./blocks/blocksBridge";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, manageTemplates, newNoteFromTemplate } from "./templater";
 import { defaultKeysForPlatform, displayKeyForPlatform, editorKeyLeft, effectiveKeys, isMacPlatform, isModifierKey, keyNamesByLetter, keyNamesForPlatform, keysOf, type KeyPress } from "./keys";
 import { anyMenuOpen, modalOpen, setFocusFallback, setPaletteKeys } from "./modal";
+import { keysWaitForList, keysWaitOn, setTypedAhead } from "./typedAhead";
 import { noteUsed } from "./quickRank";
 import { clampScale, stepScale, UI_SCALE } from "./uiScale";
 import {
@@ -135,6 +137,7 @@ import {
 	nextTab,
 	mentionDone,
 	notify,
+	lspStarts,
 	notifyServerDown,
 	openFile,
 	openFolder,
@@ -1134,7 +1137,7 @@ async function formatActiveDocument() {
 	const languageId = doc.model.getLanguageId();
 	if (languageId === "ssl") {
 		if (state.lsp.state !== "running") {
-			return notifyServerDown("The language server is not running; restart it to format SSL files.");
+			return notifyServerDown("format SSL files");
 		}
 		const editor = activeEditor();
 		if (!editor) return;
@@ -1195,7 +1198,7 @@ export async function fixAllActiveSslDocument() {
 	if (isPathReadOnly(path)) return notify("Cannot edit a file inside a read-only workspace folder.", "error");
 	if (doc.model.getLanguageId() !== "ssl") return notify("SSL: Fix All applies only to SSL files.");
 	if (state.lsp.state !== "running") {
-		return notifyServerDown("The language server is not running; restart it to run SSL Quick Fixes.");
+		return notifyServerDown("run SSL Quick Fixes");
 	}
 	const model = doc.model;
 	const version = model.getVersionId();
@@ -1478,15 +1481,14 @@ async function copyForDesigner() {
 		notify("Could not reach the clipboard.", "error");
 		return;
 	}
-	if (formatted) {
-		notify(`Copied the ${what}, formatted, for Designer.`);
-	} else if (isSslModel && !lspRunning) {
-		notify(`Copied the ${what} for Designer (unformatted — language server is not running).`);
-	} else if (isSslModel) {
-		notify(`Copied the ${what} for Designer (unformatted — formatter did not answer).`);
-	} else {
-		notify(`Copied the ${what} for Designer (unformatted).`);
-	}
+	notify(copiedForDesigner(what, formatted, !isSslModel || lspRunning, isSslModel));
+}
+
+/** What a copy for Designer says of itself: whether it is formatted, and if not why. `asked`: the server ran, and was asked. */
+export function copiedForDesigner(what: string, formatted: boolean, asked: boolean, isSsl = true): string {
+	if (formatted) return `Copied the ${what}, formatted, for Designer.`;
+	const why = !isSsl ? "" : asked ? " — formatter did not answer" : lspStarts() ? " — the language server is starting; copy again when it runs" : " — language server is not running";
+	return `Copied the ${what} for Designer (unformatted${why}).`;
 }
 
 async function upsertMarkdownToc() {
@@ -2473,39 +2475,11 @@ async function runProjectDocAction(name: keyof R6ProjectDocsApi) {
 
 /** Extracts fenced Mermaid flowchart blocks from Markdown text with 1-based start/end lines. */
 function findMermaidBlocks(markdown: string): { code: string; startLine: number; /** The line its code begins on. */ firstLine: number; endLine: number }[] {
-	const lines = markdown.split(/\r?\n/);
-	const out: ReturnType<typeof findMermaidBlocks> = [];
-	let i = 0;
-	while (i < lines.length) {
-		const open = /^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$/.exec(lines[i]!);
-		if (!open) {
-			i++;
-			continue;
-		}
-		const ch = open[1]![0]!;
-		const len = open[1]!.length;
-		const info = open[2]!.trim();
-		if (ch === "`" && info.includes("`")) {
-			i++;
-			continue;
-		}
-		const lang = (info.split(/\s+/)[0] ?? "").toLowerCase();
-		const closeRe = new RegExp(`^[ \\t]{0,3}${ch}{${len},}[ \\t]*$`);
-		let closeIdx = -1;
-		for (let j = i + 1; j < lines.length; j++) {
-			if (closeRe.test(lines[j]!)) {
-				closeIdx = j;
-				break;
-			}
-		}
-		if (closeIdx < 0) break;
-		if (lang === "mermaid" || lang === "mmd") {
-			const code = lines.slice(i + 1, closeIdx).join("\n").trim();
-			if (code) out.push({ code, startLine: i + 1, firstLine: lines.findIndex((line, at) => at > i && line.trim() !== "") + 1, endLine: closeIdx + 1 });
-		}
-		i = closeIdx + 1;
-	}
-	return out;
+	return codeBlocks(markdown).flatMap((block) => {
+		const code = block.code.join("\n").trim();
+		if (!block.closed || !code || (block.lang !== "mermaid" && block.lang !== "mmd")) return [];
+		return [{ code, startLine: block.first + 1, firstLine: block.first + 2 + block.code.findIndex((line) => line.trim() !== ""), endLine: block.last + 1 }];
+	});
 }
 
 /** The line that the flowchart in a text begins with, by which it is known in a list, or null where the parser finds none. */
@@ -2991,6 +2965,7 @@ async function resolveGitCommandRepo(
 			})),
 		});
 		if (!chosen || isStale()) return null;
+		keysWaitOn();
 		const hit = ordered.find((r) => canonical(r.root) === canonical(chosen));
 		return { root: chosen, name: hit?.name, readOnly: Boolean(hit && locked(hit)) };
 	}
@@ -3120,8 +3095,10 @@ const otherBranches = (info: GitBranchesResult, icon: "git-branch" | "git-merge"
 	...remoteBranches({ ...info, further: info.further.filter((each) => each.of !== info.current || !info.branches.find((branch) => branch.current)?.upstream) }),
 ];
 
+export const gitReviewBranchForRepo = (explicitRepoRoot?: string) => keysWaitForList(() => reviewOneBranch(explicitRepoRoot));
+
 /** Shows in Source control all that a branch brings, against the main one: how a colleague's work is read before it is merged. */
-export async function gitReviewBranchForRepo(explicitRepoRoot?: string) {
+async function reviewOneBranch(explicitRepoRoot?: string) {
 	const target = await gitCommandAt("Review Branch", explicitRepoRoot, undefined, true);
 	if (!target) return;
 	const { isStale } = target;
@@ -3187,8 +3164,10 @@ async function mayChangeLocked(target: { root?: string; name?: string }, what: s
 
 const gitFailed = (e: any) => ({ ok: false, message: String(e?.message ?? e) });
 
+export const gitCreateTagForRepo = (explicitRepoRoot?: string, at?: GitPlace) => keysWaitForList(() => createTag(explicitRepoRoot, at));
+
 /** Names a commit, the last one unless another is given. With a remote, the notice offers to send the tag: a push of the branch leaves it here. */
-export async function gitCreateTagForRepo(explicitRepoRoot?: string, at?: GitPlace) {
+async function createTag(explicitRepoRoot?: string, at?: GitPlace) {
 	const git = await gitCommandAt("Create Tag", explicitRepoRoot);
 	if (!git) return;
 	const typed = await ask(at ? `Name of the new tag at ${at.name}` : "Name of the new tag, at the last commit", "");
@@ -3320,7 +3299,10 @@ async function leavesCommitsAlone(root: string | undefined, known?: GitBranchesR
 }
 
 /** Checks out a tag or a commit by itself, on no branch: to look at what was delivered, or to try something against it. `typed` is what its list looks for when it opens. */
-export async function gitCheckoutAtForRepo(explicitRepoRoot?: string, place?: GitPlace, typed = "") {
+export const gitCheckoutAtForRepo = (explicitRepoRoot?: string, place?: GitPlace, typed = "") =>
+	place ? checkoutAt(explicitRepoRoot, place) : keysWaitForList(() => checkoutAt(explicitRepoRoot, undefined, typed));
+
+async function checkoutAt(explicitRepoRoot?: string, place?: GitPlace, typed = "") {
 	const git = await gitCommandAt("Switch to a Commit", explicitRepoRoot, undefined, true);
 	if (!git) return;
 	const items = place ? [] : await gitPlaces(git.root, false);
@@ -3334,11 +3316,13 @@ export async function gitCheckoutAtForRepo(explicitRepoRoot?: string, place?: Gi
 	await doneByGit(git, () => backend.gitCheckoutAt(at.ref, git.root, may === "locked"));
 }
 
+export const gitCreateBranchForRepo = (explicitRepoRoot?: string, at?: GitPlace, name = ""): Promise<boolean> => keysWaitForList(() => createBranch(explicitRepoRoot, at, name));
+
 /**
  * Makes a branch where the folder stands, or at another place, for a name that is typed, and switches to it. What is not
  * committed comes along, as with git itself. True when it is there. `name` is the one that the box begins with.
  */
-export async function gitCreateBranchForRepo(explicitRepoRoot?: string, at?: GitPlace, name = ""): Promise<boolean> {
+async function createBranch(explicitRepoRoot?: string, at?: GitPlace, name = ""): Promise<boolean> {
 	const target = await gitCommandAt("Create Branch", explicitRepoRoot);
 	if (!target) return false;
 	const { isStale } = target;
@@ -3353,8 +3337,10 @@ export async function gitCreateBranchForRepo(explicitRepoRoot?: string, at?: Git
 	return Boolean((await doneByGit(target, () => backend.gitCreateBranch(asRefName(typed), target.root, from?.ref)))?.ok);
 }
 
+export const gitMergeBranchForRepo = (explicitRepoRoot?: string) => keysWaitForList(() => mergeBranch(explicitRepoRoot));
+
 /** Merges a branch that is chosen into the one that is checked out. Files both sides changed are left to settle, and the first of them opens. */
-export async function gitMergeBranchForRepo(explicitRepoRoot?: string) {
+async function mergeBranch(explicitRepoRoot?: string) {
 	const target = await gitCommandAt("Merge Branch", explicitRepoRoot);
 	if (!target) return;
 	const { isStale } = target;
@@ -3541,7 +3527,10 @@ export async function gitStashFiles(paths: string[], repoRoot?: string) {
 /** What a stash is called, when something was said: a ticket's key that was left standing as it was put there is that alone. */
 const stashMessage = (said: string) => said.trim().replace(/:$/, "") || undefined;
 
-export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
+/** The list opens once git has named the branches: the letters of one that are typed before are for the list (ADR 0130). */
+export const gitSwitchBranchForRepo = (explicitRepoRoot?: string) => keysWaitForList(() => switchBranch(explicitRepoRoot));
+
+async function switchBranch(explicitRepoRoot?: string) {
 	const target = await gitCommandAt("Switch Branch", explicitRepoRoot, undefined, true);
 	if (!target) return;
 	const { isStale } = target;
@@ -3653,7 +3642,9 @@ export async function gitLastCommitCommand(step: "amend" | "undo") {
 	await (step === "amend" ? startAmend(target.root) : undoLastCommit(target.root));
 }
 
-export async function gitStashForRepo(explicitRepoRoot?: string) {
+export const gitStashForRepo = (explicitRepoRoot?: string) => keysWaitForList(() => stashOrBringBack(explicitRepoRoot));
+
+async function stashOrBringBack(explicitRepoRoot?: string) {
 	const target = await gitCommandAt("Git Stash", explicitRepoRoot, STASHES_OR_CHANGES, true);
 	if (!target) return;
 	const { isStale } = target;
@@ -3915,6 +3906,14 @@ let stopEnterGuard: (() => void) | null = null;
 
 export function installKeys() {
 	setFocusFallback(focusEditor);
+	setTypedAhead(
+		(at, text) => {
+			const editor = monaco.editor.getEditors().find((each) => each.getDomNode()?.contains(at));
+			editor?.trigger("keyboard", "type", { text });
+			return Boolean(editor);
+		},
+		() => notify("That took too long to wait for: what was typed meanwhile was let go of, and is written nowhere."),
+	);
 	setPaletteKeys((e) => {
 		if (e.getModifierState?.("AltGraph")) return null;
 		const { id } = resolveCommandKey(e, keymap(), undefined, state.settings.keys ?? {});

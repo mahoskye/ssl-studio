@@ -17,6 +17,7 @@ import { isPlanPath } from "./plan/model";
 import { fileTier, filterCommands, isScript, matchWords, orderCommands, otherNameFound, rankSymbols } from "./quickRank";
 import { csvColumns, mdSections, planStages, symbols as fileSymbols } from "./panels/Objects";
 import { activeDoc, activePath, canonical, documents, focusEditor, isInsideWorkspace, isPathReadOnly, markdownMode, onWorkspaceFullReset, openAtName, openFile, relativeInWorkspace, revealInFront, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
+import { keysWaitFor } from "./typedAhead";
 import { docs, isMarkdown, isTable } from "./project";
 import { csvDelimiterForPath, parseCsv } from "../shared/csv";
 import { findHeadingLine } from "../shared/markdownEdit";
@@ -31,7 +32,7 @@ import { fileTarget, isPlainListJumpKey, lineAsked, parseQuickFacets, prefixFor,
  * `detail` follows the label on its line (a path, a shortcut); `note` is the quieter line below. `stay` keeps the
  * box open after the row is picked: the row changed what the box lists.
  */
-type Item = { label: string; detail?: string; note?: string; divide?: boolean; /** A file's name, for its mark beside the label. */ file?: string; readOnly?: boolean; stay?: boolean; /** Tried before the box closes: true when it did all there was to do. */ atOnce?: () => boolean; run: () => void };
+type Item = { label: string; detail?: string; note?: string; divide?: boolean; /** A file's name, for its mark beside the label. */ file?: string; readOnly?: boolean; stay?: boolean; /** Tried before the box closes: true when it did all there was to do. */ atOnce?: () => boolean; /** Gives a promise where it takes its time: keys that are pressed meanwhile are for what it opens (ADR 0130). */ run: () => unknown };
 
 const TITLES: Record<QuickMode, string> = {
 	files: "Go to file",
@@ -42,6 +43,9 @@ const TITLES: Record<QuickMode, string> = {
 	help: "What can be typed here",
 };
 const PAGE = 10;
+
+/** Opens a file, and says whether it is the one in front then. */
+const goTo = (path: string, options?: Parameters<typeof openFile>[1]) => openFile(path, options).then(() => activePath() === canonical(path));
 
 type Sym = monaco.languages.DocumentSymbol;
 /** A file's symbols in the order they are written, each with the one it is inside. */
@@ -377,7 +381,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 								detail: `H${h.level} · line ${h.line} · ${f.rel}`,
 								file: baseName(f.path),
 								readOnly: isPathReadOnly(f.path),
-								run: () => void openFile(f.path, { reveal: { line: h.line, column: 1 }, keep: true }),
+								run: () => goTo(f.path, { reveal: { line: h.line, column: 1 }, keep: true }),
 							});
 							if (expanded.length >= 100) break;
 						}
@@ -389,7 +393,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 							file: baseName(f.path),
 							readOnly: isPathReadOnly(f.path),
 							run: () =>
-								void (async () => {
+								(async () => {
 									const epoch = workspaceResetEpoch();
 									await openFile(f.path, { keep: true });
 									if (workspaceResetEpoch() !== epoch || !isInsideWorkspace(f.path)) return;
@@ -409,7 +413,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 				detail: [f.status, f.tags.length ? f.tags.slice(0, 2).map((t) => `#${t}`).join(" ") : "", f.rel].filter(Boolean).join(" · "),
 				file: baseName(f.path),
 				readOnly: isPathReadOnly(f.path),
-				run: () => void openFile(f.path, asked.at ? { reveal: asked.at, keep: true } : { keep: true }),
+				run: () => goTo(f.path, asked.at ? { reveal: asked.at, keep: true } : { keep: true }),
 			}));
 		}
 
@@ -433,7 +437,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 		if (mode() === "line") {
 			const path = activeDoc()?.binary ? null : activePath();
 			const at = path ? lineAsked(query(), activeDoc()?.model.getLineCount() ?? 1) : null;
-			return path && at ? [{ label: `Go to line ${at.line}${at.column > 1 ? `, column ${at.column}` : ""}`, detail: rel(path), atOnce: () => revealInFront(path, at), run: () => void openFile(path, { reveal: at }) }] : [];
+			return path && at ? [{ label: `Go to line ${at.line}${at.column > 1 ? `, column ${at.column}` : ""}`, detail: rel(path), atOnce: () => revealInFront(path, at), run: () => goTo(path, { reveal: at }) }] : [];
 		}
 
 		if (mode() === "outline") {
@@ -460,7 +464,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 										return;
 									}
 								}
-								void openFile(path, { reveal: { line: section.line, column: 1 } });
+								return goTo(path, { reveal: { line: section.line, column: 1 } });
 							},
 						};
 					});
@@ -478,7 +482,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 							const table = parseCsv(doc.model.getValue(), { prefer: csvDelimiterForPath(path) });
 							const cell = table.header[c.index];
 							const pos = cell ? doc.model.getPositionAt(cell.start) : { lineNumber: 1, column: 1 };
-							void openFile(path, { reveal: { line: pos.lineNumber, column: pos.column } });
+							return goTo(path, { reveal: { line: pos.lineNumber, column: pos.column } });
 						},
 					}));
 			}
@@ -496,7 +500,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 								setState((s) => {
 									s.cursor = { line: targetLine, column: 1 };
 								});
-								void openFile(path, { reveal: { line: targetLine, column: 1 } });
+								return goTo(path, { reveal: { line: targetLine, column: 1 } });
 							},
 						});
 					}
@@ -509,7 +513,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 								setState((s) => {
 									s.cursor = { line: node.line, column: 1 };
 								});
-								void openFile(path, { reveal: { line: node.line, column: 1 } });
+								return goTo(path, { reveal: { line: node.line, column: 1 } });
 							},
 						});
 					}
@@ -522,7 +526,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 				.map(({ symbol, inside }) => ({
 					label: symbol.name,
 					detail: `${inside ? `${inside} · ` : ""}line ${symbol.range.startLineNumber}`,
-					run: () => void openFile(path, { reveal: { line: symbol.selectionRange.startLineNumber, column: symbol.selectionRange.startColumn } }),
+					run: () => goTo(path, { reveal: { line: symbol.selectionRange.startLineNumber, column: symbol.selectionRange.startColumn } }),
 				}));
 		}
 
@@ -566,7 +570,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 			detail: [`#${tag}`, d.status, rel(d.path)].filter(Boolean).join(" · "),
 			file: baseName(d.path),
 			readOnly: isPathReadOnly(d.path),
-			run: () => void openFile(d.path, { keep: true }),
+			run: () => goTo(d.path, { keep: true }),
 		}));
 
 		const codeSymbols: Item[] = symbolsFor(symbols(), query(), { sig: currentWsSig(), resetEpoch: workspaceResetEpoch() })
@@ -579,7 +583,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 					label: s.name,
 					detail: `${s.containerName ? s.containerName + " · " : ""}${rel(path)}`,
 					readOnly: isPathReadOnly(path),
-					run: () => void (r.start.character > 0 ? openFile(path, { reveal: { line: r.start.line + 1, column: r.start.character + 1 } }) : openAtName(path, r.start.line + 1)),
+					run: () => (r.start.character > 0 ? goTo(path, { reveal: { line: r.start.line + 1, column: r.start.character + 1 } }) : openAtName(path, r.start.line + 1)),
 				};
 			});
 
@@ -609,7 +613,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 					detail: `H${h.level} · line ${h.line} · ${rel(d.path)}`,
 					file: baseName(d.path),
 					readOnly: isPathReadOnly(d.path),
-					run: () => void openFile(d.path, { reveal: { line: h.line, column: 1 }, keep: true }),
+					run: () => goTo(d.path, { reveal: { line: h.line, column: 1 }, keep: true }),
 				});
 			}
 		}
@@ -632,7 +636,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 				detail: `${d.status ? `${d.status} · ` : ""}${rel(d.path)}`,
 				file: baseName(d.path),
 				readOnly: isPathReadOnly(d.path),
-				run: () => void openFile(d.path, { keep: true }),
+				run: () => goTo(d.path, { keep: true }),
 			}));
 
 		const ticketFileItems: Item[] = [];
@@ -645,7 +649,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 					detail: `${d.ticket ? `${d.ticket} file · ` : ""}${rel(tf.path)}`,
 					file: baseName(tf.path),
 					readOnly: isPathReadOnly(tf.path),
-					run: () => void openFile(tf.path, { keep: true }),
+					run: () => goTo(tf.path, { keep: true }),
 				});
 				if (ticketFileItems.length >= 25) break;
 			}
@@ -665,10 +669,11 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 			}
 			close();
 			// Defer running after the current Enter keydown/keypress cycle settles so focus-shifting commands never leak a stray newline into CM6.
-			setTimeout(() => {
-				if (workspaceResetEpoch() !== epoch) return;
-				item.run();
-			}, 0);
+			// What is typed from now on is for what it opens, or for the text again.
+			void keysWaitFor(async () => {
+				await new Promise((next) => setTimeout(next));
+				if (workspaceResetEpoch() === epoch) return item.run();
+			});
 		} else {
 			item.run();
 			setSelected(0);
@@ -693,13 +698,14 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 			}
 		},
 	);
+	const noServer = () => (state.lsp.state === "starting" ? "The language server is starting." : "The language server is not running.");
 	/** What the list says when it has no rows: why, and what to do. */
 	const status = () => {
 		if (items().length) return "";
 		if (loading()) return "Loading…";
 		if (mode() === "files" && failed()) return failed();
 		if (mode() === "files") return !state.workspace ? "Open a folder to go to its files." : query().trim() ? "No files match." : "This folder has no files.";
-		if (mode() === "symbols") return !docs().length && state.lsp.state !== "running" ? "The language server is not running." : query().trim() ? (symbols()?.capped ? "No symbols, headings, or tagged documents match. In a workspace this large, only open files are matched by initials: type part of the name." : "No symbols, headings, or tagged documents match.") : "Type a symbol, #tag, heading, ticket key, or document title.";
+		if (mode() === "symbols") return !docs().length && state.lsp.state !== "running" ? noServer() : query().trim() ? (symbols()?.capped ? "No symbols, headings, or tagged documents match. In a workspace this large, only open files are matched by initials: type part of the name." : "No symbols, headings, or tagged documents match.") : "Type a symbol, #tag, heading, ticket key, or document title.";
 		if (mode() === "outline") {
 			const path = activePath();
 			const doc = activeDoc();
@@ -709,7 +715,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 			if (isTable(path) || doc?.model.getLanguageId() === "csv") return "This table has no columns.";
 			if (isPlanPath(path)) return "This plan has no stages or steps.";
 			if (doc && hasOutline(doc.model.getLanguageId())) return "This file has no outline items.";
-			if (state.lsp.state !== "running") return "The language server is not running.";
+			if (state.lsp.state !== "running") return noServer();
 			return "This file has no symbols.";
 		}
 		if (mode() === "line") return !activePath() ? "Open a file to go to a line of it." : activeDoc()?.binary ? "The open file is not text: it has no lines to go to." : `Type a line number, 1 to ${activeDoc()?.model.getLineCount() ?? 1}; 12:5 is line 12, column 5.`;

@@ -2089,9 +2089,11 @@ export async function launchDebug(opts: {
 
 export async function runActiveFileInDebugger() {
 	if (procedureKnown && !(await procedureKnown())) return;
-	const cur = snapshot(debug);
-	const pinned = cur.pinnedTarget && isInsideWorkspace(cur.pinnedTarget) ? cur.pinnedTarget : null;
-	const candidate = pinned || activePath();
+	const target = () => {
+		const pinned = snapshot(debug).pinnedTarget;
+		return pinned && isInsideWorkspace(pinned) ? pinned : activePath();
+	};
+	const candidate = target();
 	if (!candidate || !isRunnablePath(candidate) || !isDebuggableFile(candidate)) {
 		notify("Open an SSL script (.ssl, .srvscr), Data Source (.ds), or SQL file (.sql) first.");
 		return;
@@ -2104,6 +2106,9 @@ export async function runActiveFileInDebugger() {
 	const lang = doc?.model.getLanguageId() ?? "";
 	const isDs = isDataSourceName(candidate);
 	const targetKind: DebugTargetKind = isDs ? "datasource" : isSqlLanguage(lang) || isSqlPath(candidate) ? "sql" : "script";
+	// With the panel open it has chosen the procedure (`procedureKnown`).
+	if (targetKind === "script" && !procedureKnown && (!(await (await import("./procedures")).chooseWithoutPanel(candidate)) || target() !== candidate)) return;
+	const cur = snapshot(debug);
 	const chosen = effectiveDebugBackend(candidate);
 	const canonCandidate = canonical(candidate);
 	const proc = targetKind === "script" && cur.selectedProcedurePath === canonCandidate ? cur.selectedProcedure : "";

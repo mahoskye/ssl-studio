@@ -15,7 +15,7 @@ import { localDay } from "../shared/dates";
 import { imageType } from "../shared/fileKind";
 import { frontMatter, one } from "../shared/frontMatter";
 import { linkAddress } from "../shared/htmlToMarkdown";
-import { exportedFence } from "../shared/markdownFences";
+import { codeLines, linesAndCode } from "../shared/markdownCode";
 import { formulaFromWord } from "../shared/wordFormula";
 import { isGitMetadataPath, isPathInsideRoot, resolveRealPath } from "./workspace";
 
@@ -1366,23 +1366,10 @@ function tableXml(headers: string[], rows: string[][], ctx: DocxContext, compact
 function extractFootnoteDefs(lines: string[]): { bodyLines: string[]; footnotes: Map<string, string> } {
 	const footnotes = new Map<string, string>();
 	const bodyLines: string[] = [];
-	let fenceChar = "";
-	let fenceLen = 0;
+	const inCode = codeLines(lines.join("\n"));
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i]!;
-		const f = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
-		if (f) {
-			if (!fenceChar) {
-				fenceChar = f[1]![0]!;
-				fenceLen = f[1]!.length;
-			} else if (f[1]![0] === fenceChar && f[1]!.length >= fenceLen && /^[ \t]*$/.test(line.slice(f[0].length))) {
-				fenceChar = "";
-				fenceLen = 0;
-			}
-			bodyLines.push(line);
-			continue;
-		}
-		if (fenceChar) {
+		if (inCode(i)) {
 			bodyLines.push(line);
 			continue;
 		}
@@ -1416,7 +1403,8 @@ const MAX_LIST_START = 32767;
  */
 const MAX_ORDERED_LISTS = 2000;
 
-function renderMarkdownBlocks(lines: string[], ctx: DocxContext, opts: RenderBlockOptions = {}): string[] {
+function renderMarkdownBlocks(body: string[], ctx: DocxContext, opts: RenderBlockOptions = {}): string[] {
+	const { lines, code: codeAt } = linesAndCode(body.join("\n"));
 	const blocks: string[] = [];
 	const quotePPr = opts.quotePPr ?? "";
 	const quotePPrNoInd = quotePPr.replace(/<w:ind\b[^>]*\/>/g, "");
@@ -1502,19 +1490,10 @@ function renderMarkdownBlocks(lines: string[], ctx: DocxContext, opts: RenderBlo
 			continue;
 		}
 		// Fenced code block (including Mermaid PNG embedding!)
-		const fence = exportedFence(line);
-		if (fence) {
-			const { delim, len, lang } = fence;
-			i++;
-			const code: string[] = [];
-			while (i < lines.length) {
-				if (new RegExp(`^[ \\t]{0,3}${delim}{${len},}[ \\t]*$`).test(lines[i]!)) {
-					i++;
-					break;
-				}
-				code.push(lines[i]!);
-				i++;
-			}
+		const block = codeAt.get(i);
+		if (block) {
+			const { code, lang } = block;
+			i = block.last + 1;
 			if (lang === "mermaid" || lang === "mmd") {
 				const drawing = ctx.embedMermaid(code.join("\n"));
 				if (drawing) {
@@ -1707,7 +1686,8 @@ function renderMarkdownBlocks(lines: string[], ctx: DocxContext, opts: RenderBlo
 		while (
 			i < lines.length &&
 			lines[i]!.trim() &&
-			!/^[ \t]{0,3}(?:#{1,6}\s|>|`{3,}|~{3,}|\$\$|[-*+]\s|\d+\.\s|<!--)/.test(lines[i]!) &&
+			!codeAt.has(i) &&
+			!/^[ \t]{0,3}(?:#{1,6}\s|>|\$\$|[-*+]\s|\d+\.\s|<!--)/.test(lines[i]!) &&
 			!/^[ \t]*(?:!\[[^\]]*\]\([^)]+\)|!\[\[[^[\]]+\]\])[ \t]*$/.test(lines[i]!) &&
 			!(lines[i]!.includes("|") && i + 1 < lines.length && /^[ \t]*\|?[ \t:|-]+\|[ \t:|-]*$/.test(lines[i + 1]!))
 		) {

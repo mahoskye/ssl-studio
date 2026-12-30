@@ -230,6 +230,11 @@ describe("Round 7B P1-18 — renameProseTagInMarkdown", () => {
 		expect(out).toContain("-- #auth still inside tilde fence\r\n");
 		expect(out).toContain("End #security.");
 	});
+
+	test("a tag below code in an item has the new name, and one in that code or in a quote's keeps its own", () => {
+		const code = "- a\n  - ```sql\n    -- #weir\n    ```\n\n> - ```\n>   #weir\n>   ```\n\n";
+		expect(renameProseTagInMarkdown(`${code}At #weir.\n`, "weir", "mill")).toBe(`${code}At #mill.\n`);
+	});
 });
 
 describe("Round 7B P2-19 & P2-23 — Health.tsx pure helpers", () => {

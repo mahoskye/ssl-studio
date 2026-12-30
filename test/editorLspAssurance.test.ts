@@ -1194,9 +1194,9 @@ describe("Cycle 3 Adversarial Regressions (Backend, Themes & Shared): C3-2, C3-3
 			expect((await backend.api.lspState()).state).toBe("running");
 
 			states.length = 0;
-			// Start restart WITHOUT awaiting: lspState MUST transition synchronously to "stopped" before loadInfo() resolves!
+			// Start restart WITHOUT awaiting: lspState MUST be "running" no more before loadInfo() resolves: stopped, and the next on its way.
 			const restartPromise = backend.api.lspRestart();
-			expect((await backend.api.lspState()).state).toBe("stopped");
+			expect((await backend.api.lspState()).state).toBe("starting");
 			expect(states[0]).toBe("stopped");
 			await restartPromise;
 			expect((await backend.api.lspState()).state).toBe("running");

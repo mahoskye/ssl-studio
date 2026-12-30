@@ -3766,12 +3766,14 @@ describe("Cycle 3 Adversarial Regressions (View, LSP Session & Editor): C3-1, C3
 			const defaultShellMap = effectiveKeys(defaultKeysForPlatform(true), {});
 			const defaultShell = { map: defaultShellMap, chosen: {} as Record<string, string> };
 
-			// Cmd+G / Cmd+Shift+G MUST yield to shell go-to-line / graph (not hijacked by Monaco!)
-			expect(shellCommandOn("cmd+g", defaultShell, true)).toBe("go-to-line");
-			expect(shellCommandOn("cmd+shift+g", defaultShell, true)).toBe("graph");
-			expect(editorTakesKey(["cmd+g", "ctrl+g"], defaultShell)).toBe(false);
-			expect(editorTakesKey(["cmd+shift+g", "ctrl+shift+g"], defaultShell)).toBe(false);
-			expect(editorKeysOf("editor.action.nextMatchFindAction", defaultShell)).toEqual([]);
+			// Cmd+G and Cmd+Shift+G find; "go to line" and the call graph are on the Ctrl key itself (ADR 0133).
+			expect(shellCommandOn("cmd+g", defaultShell, true)).toBeUndefined();
+			expect(shellCommandOn("cmd+shift+g", defaultShell, true)).toBeUndefined();
+			expect(shellCommandOn("ctrl+g", defaultShell, true)).toBe("go-to-line");
+			expect(shellCommandOn("ctrl+shift+g", defaultShell, true)).toBe("graph");
+			expect(editorTakesKey(["cmd+g"], defaultShell)).toBe(true);
+			expect(editorTakesKey(["cmd+shift+g"], defaultShell)).toBe(true);
+			expect(editorKeysOf("editor.action.nextMatchFindAction", defaultShell)).toEqual(["cmd+g"]);
 
 			// Cmd+J (joinLines) beats default shell toggle-panel (ADR 0034), AND Cmd+D has no shell conflict.
 			expect(editorTakesKey(["cmd+j", "ctrl+j"], defaultShell)).toBe(true);

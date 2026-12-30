@@ -61,8 +61,9 @@ import { recheckPlans, trackPlan } from "./plan/check";
 import { trackColumns } from "./columnCheck";
 import { trackDoc, trackJson, trackToml, trackXml } from "./docCheck";
 import { recall, remember } from "./graph/canvas";
-import { packPlaces, packTabs, packViews, placesKey, tabsKey, unpackPlaces, unpackTabs, unpackViews, viewsKey, type FilePlace } from "./editor/sessionTabs";
+import { packPlaces, packTabs, packViews, placesKey, unpackPlaces, unpackTabs, unpackViews, viewsKey, type FilePlace } from "./editor/sessionTabs";
 import { writeAnew } from "./editor/writeAnew";
+import { textToSave } from "./editor/undoStops";
 import { movedAcross, othersOf, placed, previewed, rightOf, withPin } from "../shared/tabOrder";
 import { applyRecentPathDelete, applyRecentPathRename, mergeRecentPath } from "../shared/menuBar";
 import {
@@ -284,9 +285,14 @@ function notifyMarked(as: "changed" | "gone", paths: readonly string[], text: st
 	if (as === "changed") leavesInTime(nextMessage - 1);
 }
 
-/** For a notice that the language server is not running: so until it runs. */
-export function notifyServerDown(text: string) {
-	notify(text, "error", undefined, () => (state.lsp.state === "running" ? null : text));
+/** The language server is on its way: it needs a wait, and no restart. */
+export const lspStarts = () => state.lsp.state === "starting" || state.lsp.state === "restarting";
+
+/** That the language server is needed `to` do something and does not run, or is on its way: said until it runs. */
+export function notifyServerDown(to: string) {
+	const text = () => (lspStarts() ? `The language server is starting. When it runs, ask again to ${to}.` : `The language server is not running; restart it to ${to}.`);
+	const [first, kind] = untrack(() => [text(), lspStarts() ? "info" : "error"] as const);
+	notify(first, kind, undefined, () => (state.lsp.state === "running" ? null : text()));
 }
 
 /** The number of the notice just given, for whoever may have to take it back. */
@@ -1598,7 +1604,7 @@ export function rememberTabs() {
 	if (!key || !tabsReadyNow) return;
 	// A document with no file yet has its place among the tabs too: it comes back there if it has text that was
 	// kept (ADR 0042), and one left empty has nothing to come back with and is passed over (restoreTabs).
-	remember(tabsKey(key), packTabs(cur.groups, cur.activeGroup));
+	backend.tabsKeep(key, packTabs(cur.groups, cur.activeGroup)).catch((e) => log(`which files are open could not be kept: ${e instanceof Error ? e.message : String(e)}`));
 }
 
 // --- the place each file was left at ------------------------------------------------------
@@ -1738,7 +1744,9 @@ export async function restoreTabs() {
 	try {
 		// What was unsaved when the folder was left, before any of its files is read: a file that is opened below
 		// opens with the text it was left with.
+		const wereOpen = root && !skipTabs ? recallTabs(root) : null;
 		if (root && !(await recallUnsaved(root, isCurrent))) return;
+		const saved = unpackTabs(await wereOpen);
 		if (!isCurrent()) return;
 		// The panels first: they are there at once, and the files take a moment to read.
 		const views = root ? unpackViews(recall(viewsKey(root)), LEFT_VIEWS, BOTTOM_VIEWS) : {};
@@ -1760,7 +1768,6 @@ export async function restoreTabs() {
 				run: () => void openKeptPending(root, () => workspaceResetEpoch() === btnEpoch && workspaceKey(snapshot(state).workspace) === root),
 			});
 		}
-		const saved = root && !skipTabs ? unpackTabs(recall(tabsKey(root))) : null;
 		if (root && !saved && !skipTabs) await openKeptPending(root, isCurrent);
 		if (!root || !saved || !isCurrent()) return;
 		const read: string[][] = [];
@@ -1823,8 +1830,8 @@ export async function restoreTabs() {
 			s.groups = used.length ? used : groups.slice(0, 1);
 			s.activeGroup = Math.max(0, used.findIndex((group) => group === inUse));
 		});
-		// Unsaved text of a file that had no tab among those (the tabs are remembered by the window, the text by the
-		// app: one may be there without the other) gets a tab of its own.
+		// Unsaved text of a file that had no tab among those (a crash may have come between the two, and a list of
+		// tabs may not read: one may be there without the other) gets a tab of its own.
 		await openKeptPending(root, isCurrent);
 	} finally {
 		if (isCurrent()) {
@@ -1854,6 +1861,13 @@ export async function restoreTabs() {
 		}
 	}
 }
+
+/** Which files were open there. Where it cannot be read the folder opens with none, but for those with unsaved text. */
+const recallTabs = (root: string) =>
+	backend.tabsKept(root).catch((e) => {
+		log(`which files were open in ${baseName(root)} could not be read: ${e instanceof Error ? e.message : String(e)}`);
+		return null;
+	});
 
 /**
  * Asks the backend for the unsaved text it kept for this folder, and puts it where a file that is opened finds it
@@ -2935,7 +2949,8 @@ setFormattingHost({
 	},
 	formatSsl: async (code, path) => {
 		if (snapshot(state).lsp.state !== "running") {
-			return { ok: false, error: "Start or restart the language server to format SSL code.", lspOffline: true };
+			if (untrack(lspStarts)) return { ok: false, error: "The language server is starting. When it runs, ask again to format SSL code.", lspOffline: "starting" };
+			return { ok: false, error: "Start or restart the language server to format SSL code.", lspOffline: "not running" };
 		}
 		try {
 			const ws = snapshot(state).workspace;
@@ -4102,7 +4117,7 @@ export async function save(
 			return false;
 		}
 		const version = doc.model.getAlternativeVersionId();
-		const text = named ? tableTextToWrite(path, doc.model.getValue(), doc.savedText) : doc.model.getValue();
+		const text = named ? tableTextToWrite(path, textToSave(doc.model), doc.savedText) : textToSave(doc.model);
 		// What is written over is kept as any other overwriting here keeps it.
 		if (onDisk) await backend.historyKeep(target).catch(() => {});
 		if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
@@ -4216,7 +4231,7 @@ export async function save(
 	doc.model.pushStackElement();
 	const version = doc.model.getAlternativeVersionId();
 	// A table Excel wrote keeps its bare LF inside cells: the model made every line end of it CRLF when it was opened.
-	const text = tableTextToWrite(path, doc.model.getValue(), doc.savedText);
+	const text = tableTextToWrite(path, textToSave(doc.model), doc.savedText);
 	options.writes?.(text);
 	// "It was read as text": a file that holds a zero byte the user typed is still theirs to save.
 	let result: { mtime: number; encoding?: string };

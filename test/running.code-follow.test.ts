@@ -1,6 +1,8 @@
 // The everyday tasks `follow` and `find` (docs/qa/README.md), in the running app: from a call to its procedure, to the
 // other callers and back, and to a name or a place by the keyboard, the breadcrumbs and the outline.
 import { expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { DOUBLE, inApp, type RunningApp } from "./runningApp";
 import { DEPTHS, WELLS } from "./runningProject";
 
@@ -119,4 +121,49 @@ test("with several folders open, the list of callers names each file with its fo
 	await app.keys("shift+f12");
 	await app.until("the callers are listed", async () => (await listed(app)).length === 3);
 	expect(await listed(app)).toEqual(["Weekly.ssl wells/src/Reports", "Weekly.ssl wells/src/Reports", "Depths.ssl wells/src/Wells"]);
+}));
+
+test("while the language server is yet to be started, the outline says that it is starting, and then has the procedures", inApp({ files: WELLS, env: { SSL_STUDIO_HOLDS_LSP: "1" } }, async (app) => {
+	const OUTLINE = "[aria-label='Outline of the open file']";
+	const said = () => app.measure<string>(`[...document.querySelectorAll(".hint")].map((hint) => hint.textContent).find((text) => /This file's outline/.test(text)) ?? ""`);
+	await app.open("Depths.ssl");
+	await app.until("the outline says something of the server", async () => (await said()) !== "");
+	expect(await said()).toBe("The language server is starting. This file's outline comes from it.");
+	writeFileSync(join(app.base, "lsp-may-start"), "");
+	await app.sees("DepthOf", OUTLINE);
+	expect(await said()).toBe("");
+}));
+
+test("Format and Fix All asked for while the language server is yet to be started say that it is starting, and nothing of a restart", inApp({ files: WELLS, env: { SSL_STUDIO_HOLDS_LSP: "1" } }, async (app) => {
+	const notices = async () => (await app.front()).notices.join(" | ");
+	await app.open("Depths.ssl");
+	await app.keys("mod+shift+i");
+	await app.until("Format says something", async () => (await notices()) !== "");
+	expect(await notices()).toContain("The language server is starting. When it runs, ask again to format SSL files.");
+	await app.command("SSL: Fix All");
+	await app.until("so does Fix All", async () => (await notices()).includes("ask again to run SSL Quick Fixes."));
+	expect(await notices()).not.toContain("not running");
+	// Said until it runs, and then it formats.
+	writeFileSync(join(app.base, "lsp-may-start"), "");
+	await app.until("the notices are gone", async () => (await notices()) === "");
+}));
+
+test("Copy for Designer and the SSL in a document, asked for while the language server is yet to be started, say that it is starting, and are formatted once it runs", inApp({ files: { ...WELLS, "src/Wells/Rough.ssl": ":PROCEDURE Level;\n:RETURN 1;\n:ENDPROC;\n", "docs/level.md": "# Level\n\n```ssl\n:PROCEDURE Level;\n:RETURN 1;\n:ENDPROC;\n```\n" }, env: { SSL_STUDIO_HOLDS_LSP: "1" } }, async (app) => {
+	const said = async (words: string) => app.until(`it says: ${words}`, async () => (await app.front()).notices.join(" | ").includes(words));
+	await app.open("level.md");
+	await app.command("Format document");
+	await said("Skipped 1 SSL code block because the language server is starting.");
+	await app.click("Designer");
+	await said("Copied the SSL code block for Designer (unformatted — the language server is starting; copy again when it runs).");
+	await app.open("Rough.ssl");
+	await app.sees("PROCEDURE Level");
+	await app.keys("mod+shift+c");
+	await said("Copied the file for Designer (unformatted — the language server is starting; copy again when it runs).");
+	expect(await app.clipboard()).toBe(":PROCEDURE Level;\n:RETURN 1;\n:ENDPROC;\n");
+	expect((await app.front()).notices.join(" | ")).not.toContain("not running");
+	writeFileSync(join(app.base, "lsp-may-start"), "");
+	await app.sees("Level", "[aria-label='Outline of the open file']");
+	await app.keys("mod+shift+c");
+	await said("formatted, for Designer.");
+	expect(await app.clipboard()).toContain("\n\t:RETURN 1;");
 }));

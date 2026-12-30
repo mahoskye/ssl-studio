@@ -16,7 +16,7 @@ import { tabShown } from "../recentTabs";
 import { createEffect, createMemo, createRoot, createSignal, flush, For, getOwner, onCleanup, onSettled, runWithOwner, Show, snapshot, untrack } from "solid-js";
 import { createAsyncQuery } from "../asyncQuery";
 import { monaco } from "./monaco";
-import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, editorMode, focusRequest, folderForPath, frontTab, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, isUntitled, keepTab, liveSettingsForPath, markdownMode, moveTab, newUntitled, mention, notify, onWorkspaceFullReset, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, rememberedPlace, rememberPlace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setEditorMode, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tableTextMode, takePlaceInHalf, takeReveal, togglePin, openedForALook, workspaceResetEpoch } from "../state";
+import { activePath, applySqlDialectForPath, canonical, closeAllTabs, closeOtherTabs, closeTab, closeTabsToRight, displayName, documents, editorMode, focusRequest, folderForPath, frontTab, isInsideWorkspace, isMultiRootWorkspace, isPathReadOnly, isPrimaryReadOnly, isUntitled, keepTab, liveSettingsForPath, lspStarts, markdownMode, moveTab, newUntitled, mention, notify, onWorkspaceFullReset, openFile, openToSide, planMode, readOnlyFolderForPath, relativeInWorkspace, rememberedPlace, rememberPlace, resolveLiveSettingsForPath, revealSignal, revert, save, saveAll, setFolderReadOnly, setEditorMode, setMarkdownMode, setPlanMode, setState, setTableTextMode, split, state, tableTextMode, takePlaceInHalf, takeReveal, togglePin, openedForALook, workspaceResetEpoch } from "../state";
 import { choose } from "../dialogs";
 import { docAuditData } from "../docAudit";
 import { requestHealthScope } from "../panels/healthModel";
@@ -1638,7 +1638,7 @@ export function EditorGroup(props: { index: number }) {
 										disabled={formatDisabled()}
 										title={
 											formatDisabled()
-												? "Start or restart the language server to format SSL files"
+												? lspStarts() ? "The language server is starting" : "Start or restart the language server to format SSL files"
 												: editorGroupShortcutTooltips(state.settings.keys).formatTitle
 										}
 										aria-label="Format document"

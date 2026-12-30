@@ -1010,7 +1010,7 @@ export function TableView(props: { path: string; group?: number }) {
 		const curAlt = model.getAlternativeVersionId();
 		lastAltVersion = curAlt;
 		const before = table().rows;
-		const others = isOfSomebodyElse(model, change) ? { names: keyColumns(), shown: shownRows() } : null;
+		const others = isOfSomebodyElse(model, change) ? { names: keyColumns(), shown: shownRows(), inSight: rowsInSight() } : null;
 		const next = model.getValue();
 		setText(next);
 		// The text changed under an open cell editor, and not by that editor's own commit: the file was reloaded from
@@ -1040,8 +1040,12 @@ export function TableView(props: { path: string; group?: number }) {
 		if (columnsMoved) moveCheckedColumn(columnsMoved);
 		const after = parseCurrentCsv(next).rows;
 		const count = after.length;
+		if (others) {
+			const now = rowsAfter(before, after, others.names);
+			keepInSight(others.inSight, now.nowAt);
+			return goAlong(now, others.shown);
+		}
 		if (count !== before.length) clearRowHeights();
-		if (others) return goAlong(rowsAfter(before, after, others.names), others.shown);
 		const cur = current();
 		if (cur !== null && cur >= count) setCurrent(count > 0 ? count - 1 : null);
 	});
@@ -1205,6 +1209,42 @@ export function TableView(props: { path: string; group?: number }) {
 			}
 		} else wasThere ??= { row: cell.row, column: cell.column };
 		setActiveCell({ ...cell, row });
+	};
+	/** The rows in sight and how far down each stands, or none in a table that is at its top: there it stays. */
+	const rowsInSight = () => {
+		if (!scrollEl?.scrollTop || !body) return [];
+		const from = scrollEl.getBoundingClientRect().top + (headRow?.offsetHeight ?? 0);
+		return [...body.querySelectorAll<HTMLElement>("tr[data-row]")]
+			.map((row) => ({ row: Number(row.dataset.row), top: row.getBoundingClientRect().top, bottom: row.getBoundingClientRect().bottom }))
+			.filter(({ top, bottom }) => bottom > from && top < from + scrollEl!.clientHeight);
+	};
+	/**
+	 * Somebody else wrote the file: what is in sight stays where it is, whatever came or went above it. The heights that were
+	 * measured go along with their rows. Without them the rows above were guessed anew, and the table moved by a dozen rows.
+	 */
+	const keepInSight = (inSight: ReturnType<typeof rowsInSight>, nowAt: (row: number) => number | null) => {
+		const heights = [...rowHeights].map(([row, height]) => [row < 0 ? null : nowAt(row), height] as const);
+		rowHeights.clear();
+		for (const [row, height] of heights) if (row !== null) rowHeights.set(row, height);
+		setRowHeightVer((v) => v + 1);
+		const kept = inSight.find(({ row }) => nowAt(row) !== null);
+		if (!kept) return;
+		const row = nowAt(kept.row)!;
+		queueMicrotask(() => {
+			if (disposed || !scrollEl) return;
+			flush();
+			const to = (top: number) => {
+				scrollEl!.scrollTop = top;
+				setScrollTop(scrollEl!.scrollTop);
+				flush();
+			};
+			const drawn = () => body?.querySelector<HTMLElement>(`tr[data-row="${row}"]`);
+			const at = visEntryIdxForRow(row);
+			if (at < 0) return;
+			if (!drawn()) to(virtualWindow().offsets[at] ?? 0);
+			const tr = drawn();
+			if (tr) to(scrollEl.scrollTop + tr.getBoundingClientRect().top - kept.top);
+		});
 	};
 	const shownRows = () => displayRows().map(({ index }) => index);
 	const isCellSelected = (row: number, col: number) => {

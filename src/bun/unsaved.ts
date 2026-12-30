@@ -199,6 +199,29 @@ export class Unsaved {
 		});
 	}
 
+	/**
+	 * Keeps which files are open in a workspace, as the view has written it down: beside the unsaved text, for both are
+	 * wanted back after a crash. The page's own storage is written to the disk by the browser part at its leisure, and a
+	 * crash took the tabs of the last minutes with it (ADR 0132). `key` is what the view knows the workspace by.
+	 */
+	keepTabs(key: string, tabs: string): Promise<void> {
+		const file = join(this.dir(key), "tabs.json");
+		return stores.run(file, () => atomicWrite(file, tabs));
+	}
+
+	/** Which files were open there, as it was last kept; null where nothing was. */
+	tabs(key: string): Promise<string | null> {
+		const file = join(this.dir(key), "tabs.json");
+		return stores.run(file, async () => {
+			try {
+				return await Bun.file(file).text();
+			} catch (e: any) {
+				if (e?.code === "ENOENT") return null;
+				throw e;
+			}
+		});
+	}
+
 	/** Moves kept `untitled:` drafts from `fromRoot` to `toRoot` when a multi-root workspace promotes a new Primary folder (Q2). */
 	async migrateUntitled(fromRoot: string, toRoot: string): Promise<void> {
 		if (!fromRoot || !toRoot || this.dir(fromRoot) === this.dir(toRoot)) return;

@@ -211,6 +211,30 @@ describe("the backend keeps unsaved text for the view", () => {
 		again.dispose();
 	});
 
+	test("the open tabs of each workspace are kept beside its unsaved text, the last that were given, and neither is in the way of the other", async () => {
+		const { root, file } = place();
+		const other = place();
+		const first = createBackend(hostOf().host, root);
+		await first.ready;
+		const opened = (await first.api.workspace())!.root;
+		expect(await first.api.tabsKept(opened)).toBeNull();
+		await first.api.unsavedKeep(opened, [{ path: file, text: "edited\n", saved: { text: "one\n", mtime: 3 } }], []);
+		await Promise.all(["one", "two", "three"].map((tabs) => first.api.tabsKeep(opened, tabs)));
+		await expect(first.api.tabsKeep(other.root, "planted")).rejects.toThrow("only for a workspace that was opened here");
+		await expect(first.api.tabsKept(other.root)).rejects.toThrow("only for a workspace that was opened here");
+		await first.api.openFolder(other.root);
+		expect(await first.api.tabsKept((await first.api.workspace())!.root)).toBeNull();
+		first.dispose();
+		const again = createBackend(hostOf().host, root);
+		await again.ready;
+		expect(await again.api.tabsKept(opened)).toBe("three");
+		expect((await again.api.unsavedKept()).map((each) => each.text)).toEqual(["edited\n"]);
+		await again.api.unsavedKeep(opened, [], [file]);
+		expect(await again.api.tabsKept(opened)).toBe("three");
+		again.dispose();
+		expect(existsSync(join(root, "tabs.json"))).toBe(false);
+	});
+
 	test("with no folder open there is nothing kept to ask for", async () => {
 		const backend = createBackend(hostOf().host);
 		await expect(backend.api.unsavedKept()).rejects.toThrow("no workspace open");

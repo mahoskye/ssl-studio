@@ -199,15 +199,16 @@ test("whoever looks elsewhere in a long table stays there, and in a sorted one t
 	/** The row that is in the middle of what is in sight, by the number in its name. */
 	const inSight = () => app.measure<number>(`(() => { const box = document.querySelector(".table-scroll").getBoundingClientRect(); return Number(document.elementFromPoint(box.left + 100, box.top + box.height / 2).closest("tr")?.querySelector('[data-col="0"]')?.innerText.slice(2)); })()`);
 	let [was, rows] = [0, [...RAIN]];
-	// A little further down, where the row of the cell is drawn still, and far down, where it is not. How high the rows
-	// above are is only guessed there, and guessed anew, which moves what is in sight by some rows.
-	for (const [by, least, off] of [[400, 15, 5], [20000, 300, 40]] as const) {
+	// A little further down, where the row of the cell is drawn still, and far down, where it is not and where how high the
+	// rows above are is only guessed.
+	for (const [by, least] of [[400, 15], [20000, 300]] as const) {
 		await app.measure(`document.querySelector(".table-scroll").scrollTop = ${by}`);
 		await app.until("it is scrolled, and stands still", async () => was === (was = await inSight()) && was > least);
 		rows = [`R-0${by},Snow,0`, ...rows];
 		writeFileSync(app.path("registry/rain.csv"), lines(HEAD, ...rows));
 		await app.sees(`${rows.length} rows`);
-		expect(Math.abs((await inSight()) - was)).toBeLessThan(off);
+		await app.until("it stands still again", async () => was === (await inSight()));
+		expect(await inSight()).toBe(was);
 	}
 	await app.type("Melt");
 	await app.keys("enter", "mod+s");

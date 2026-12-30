@@ -799,6 +799,13 @@ export interface BackendApi {
 	unsavedKeep(root: string, keep: KeptText[], drop: string[]): Promise<void>;
 	/** The unsaved text kept for the open folder, to be shown again as it was left; with `IN_SETTINGS`, what was typed there. */
 	unsavedKept(from?: typeof IN_SETTINGS): Promise<KeptText[]>;
+	/**
+	 * Keeps which files are open in a workspace, beside its unsaved text and as soon as it changes, so that a crash does
+	 * not bring back the tabs of some minutes before (ADR 0132). `key` is the workspace file, or the first folder.
+	 */
+	tabsKeep(key: string, tabs: string): Promise<void>;
+	/** What `tabsKeep` was last given for this workspace; null where it was given nothing. */
+	tabsKept(key: string): Promise<string | null>;
 	/** README.md, AGENTS.md and project.toml, then the Markdown and plans in the project's docs and plans folders. */
 	docs(options?: { templatesFolder?: string }): Promise<DocFile[]>;
 	/** Folders whose doc listing exceeded the deterministic cap, with exact total file counts. */

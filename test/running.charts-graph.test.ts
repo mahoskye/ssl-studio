@@ -20,7 +20,7 @@ const shows = (app: RunningApp, wanted: string[]) => {
 const [DAY, DEEP, RAIN, WEEKLY, DEPTH, DRY] = ["src/Rain/Snow.v2.ssl Day", "src/Rain/Snow.v2.ssl Deep", "src/Rain/Weekly.ssl Rain", "src/Reports/Weekly.ssl Weekly", "src/Wells/Depths.ssl DepthOf", "src/Wells/Depths.ssl IsDry"] as [string, string, string, string, string, string];
 
 test("the call graph shows who calls whom, one procedure with those that call it as far as is asked, and opens the code", inApp({ files: FILES }, async (app) => {
-	await app.keys("mod+shift+g");
+	await app.keys("ctrl+shift+g");
 	await shows(app, [DAY, DEEP, RAIN, WEEKLY, DEPTH, DRY]);
 	await app.sees("6 procedures, 4 calls");
 	await app.choose("Show", "Scripts nobody calls");
@@ -54,7 +54,7 @@ test("the call graph shows who calls whom, one procedure with those that call it
 }));
 
 test("a call that is written into a script is in the graph and in its list once they are read again, and leads to the code", inApp({ files: FILES }, async (app) => {
-	await app.keys("mod+shift+g");
+	await app.keys("ctrl+shift+g");
 	await app.sees("6 procedures, 4 calls");
 	await app.open("src/Reports/Weekly.ssl");
 	await app.toEnd();
@@ -62,7 +62,7 @@ test("a call that is written into a script is in the graph and in its list once 
 	await app.type("\tnDepth := ExecFunction(\"Wells.Depths.IsDry\", {\"W-02\", 9});");
 	await app.keys("mod+s");
 	await app.saved("src/Reports/Weekly.ssl", REPORT.replace("(nDepth));\n\n", "(nDepth));\n\tnDepth := ExecFunction(\"Wells.Depths.IsDry\", {\"W-02\", 9});\n"));
-	await app.keys("mod+shift+g");
+	await app.keys("ctrl+shift+g");
 	await app.click("Scripts changed — Refresh Call Graph");
 	await app.sees("6 procedures, 5 calls");
 	await app.keys("mod+f");
@@ -81,7 +81,7 @@ test("a call that is written into a script is in the graph and in its list once 
 test("the impact of a procedure names all that come to it, near and far, and is put at the end of the ticket that is picked", inApp({ files: FILES }, async (app) => {
 	const ticket = "docs/tickets/WL-7.md";
 	const days = [await app.day()];
-	await app.keys("mod+shift+g");
+	await app.keys("ctrl+shift+g");
 	await app.sees("6 procedures, 4 calls");
 	await app.click("DepthOf: procedure in src/Wells/Depths.ssl, table WELLS");
 	await app.click("Impact");

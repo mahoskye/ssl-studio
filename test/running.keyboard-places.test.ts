@@ -28,7 +28,7 @@ test("a tab that is pressed beside Settings, the call graph that is closed and a
 	await press(app, '.virtual-group [role=tab][title*="Weekly.ssl"]');
 	await has(app, "the code editor");
 	await app.type("a");
-	await app.keys("mod+shift+g");
+	await app.keys("ctrl+shift+g");
 	await app.sees("IsDry", ".graph");
 	await press(app, "[aria-label='Close Call graph']");
 	await has(app, "the code editor");

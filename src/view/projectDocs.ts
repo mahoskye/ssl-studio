@@ -134,7 +134,7 @@ import { exportPlace, placeSaid } from "./exportPlace";
 import { recall, remember } from "./graph/canvas";
 import { tasks, taskTally, toggleTask } from "../shared/tasks";
 import type { LinkMend } from "../shared/docChecks";
-import { exportedFence } from "../shared/markdownFences";
+import { codeBlocks, codeLines } from "../shared/markdownCode";
 import { bareNameTarget, isPictureName, linkFile, linkWritten, ownLinkEdits, rewriteHeadingReferences, withLinkFiles, type LinkEdit } from "../shared/docLinks";
 import { foldersOfPages, picturesSaid } from "../shared/importedDocs";
 import { byName } from "../shared/nameOrder";
@@ -4718,23 +4718,10 @@ function extractMarkdownSection(body: string, headingQuery: string): string | nu
 	if (!headMatch) return null;
 	const level = headMatch[1]!.length;
 	const out: string[] = [lines[startIdx]!];
-	let fenceChar = "";
-	let fenceLen = 0;
+	const inCode = codeLines(lines.join("\n"));
 	for (let i = startIdx + 1; i < lines.length; i++) {
 		const ln = lines[i]!;
-		const fm = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(ln);
-		if (fm) {
-			if (!fenceChar) {
-				fenceChar = fm[1]![0]!;
-				fenceLen = fm[1]!.length;
-			} else if (fm[1]![0] === fenceChar && fm[1]!.length >= fenceLen && /^[ \t]*$/.test(ln.slice(fm[0].length))) {
-				fenceChar = "";
-				fenceLen = 0;
-			}
-			out.push(ln);
-			continue;
-		}
-		if (!fenceChar) {
+		if (!inCode(i)) {
 			const hm = /^[ \t]{0,3}(#{1,6})[ \t]+/.exec(ln);
 			if (hm && hm[1]!.length <= level) break;
 		}
@@ -4801,24 +4788,11 @@ async function expandTransclusionsForExport(
 	const nameIdx = buildDocNameIndex(allDocs, wsRoot);
 	const lines = body.split("\n");
 	const out: string[] = [];
-	let fenceChar = "";
-	let fenceLen = 0;
+	const inCode = codeLines(body);
 	let currentHeadingLevel = 1;
 
-	for (const line of lines) {
-		const fm = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
-		if (fm) {
-			if (!fenceChar) {
-				fenceChar = fm[1]![0]!;
-				fenceLen = fm[1]!.length;
-			} else if (fm[1]![0] === fenceChar && fm[1]!.length >= fenceLen && /^[ \t]*$/.test(line.slice(fm[0].length))) {
-				fenceChar = "";
-				fenceLen = 0;
-			}
-			out.push(line);
-			continue;
-		}
-		if (fenceChar) {
+	for (const [i, line] of lines.entries()) {
+		if (inCode(i)) {
 			out.push(line);
 			continue;
 		}
@@ -4910,34 +4884,10 @@ function bytesToBase64(buf: ArrayBuffer): string {
 async function rasterizeMermaidPngsForDocx(markdown: string): Promise<Record<string, string>> {
 	if (typeof document === "undefined" || !/```|~~~/.test(markdown)) return {};
 	const body = frontMatter(markdown).body.replace(/\r\n/g, "\n");
-	const lines = body.split("\n");
-	const sources: string[] = [];
-	let outerFence: { ch: string; len: number } | null = null;
-	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i]!;
-		if (outerFence) {
-			if (new RegExp(`^[ \\t]{0,3}${outerFence.ch}{${outerFence.len},}[ \\t]*$`).test(line)) outerFence = null;
-			continue;
-		}
-		const fenceOpen = exportedFence(line);
-		if (fenceOpen) {
-			const { delim, len, lang } = fenceOpen;
-			if (lang === "mermaid" || lang === "mmd") {
-				const closeRe = new RegExp(`^[ \\t]{0,3}${delim}{${len},}[ \\t]*$`);
-				const block: string[] = [];
-				let j = i + 1;
-				while (j < lines.length && !closeRe.test(lines[j]!)) {
-					block.push(lines[j]!);
-					j++;
-				}
-				const code = block.join("\n").trim();
-				if (code) sources.push(code);
-				i = j;
-				continue;
-			}
-			outerFence = { ch: delim, len };
-		}
-	}
+	const sources = codeBlocks(body)
+		.filter(({ lang }) => lang === "mermaid" || lang === "mmd")
+		.map(({ code }) => code.join("\n").trim())
+		.filter(Boolean);
 	if (!sources.length) return {};
 
 	const out: Record<string, string> = {};
@@ -5024,39 +4974,21 @@ export async function renderCleanHtmlForExport(
 	const mermaidToken = `SSLMERMAID_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}_`;
 	const lines = rawBody.split("\n");
 	const rebuilt: string[] = [];
-	let outerFence: { ch: string; len: number } | null = null;
+	const blocks = new Map(codeBlocks(rawBody).map((block) => [block.first, block]));
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i]!;
-		if (outerFence) {
-			if (new RegExp(`^[ \\t]{0,3}${outerFence.ch}{${outerFence.len},}[ \\t]*$`).test(line)) outerFence = null;
-			rebuilt.push(line);
-			continue;
-		}
-		const fenceOpen = exportedFence(line);
-		if (fenceOpen) {
-			const { delim, len, lang } = fenceOpen;
-			if (lang === "mermaid" || lang === "mmd") {
-				const closeRe = new RegExp(`^[ \\t]{0,3}${delim}{${len},}[ \\t]*$`);
-				const block: string[] = [];
-				let j = i + 1;
-				while (j < lines.length && !closeRe.test(lines[j]!)) {
-					block.push(lines[j]!);
-					j++;
-				}
-				const code = block.join("\n").trim();
-				if (code && j < lines.length) {
-					const svg = await renderMermaidSvgForExport(code);
-					if (svg) {
-						const idx = mermaidSvgs.length;
-						mermaidSvgs.push(svg);
-						rebuilt.push("", `${mermaidToken}${idx}__`, "");
-						i = j;
-						continue;
-					}
-				}
-			}
-			outerFence = { ch: delim, len };
-			rebuilt.push(line);
+		const block = blocks.get(i);
+		if (block) {
+			const code = block.code.join("\n").trim();
+			const svg = block.closed && code && (block.lang === "mermaid" || block.lang === "mmd") ? await renderMermaidSvgForExport(code) : null;
+			if (svg) {
+				// The drawing stands where its code did: in the item of a list, or in the quote.
+				const before = line.slice(0, line.indexOf(block.mark));
+				const room = before.replace(/[^\s>]/g, " ");
+				rebuilt.push(room.trimEnd(), `${before}${mermaidToken}${mermaidSvgs.length}__`, room.trimEnd());
+				mermaidSvgs.push(svg);
+			} else rebuilt.push(...lines.slice(i, block.last + 1));
+			i = block.last;
 			continue;
 		}
 		// Convert Obsidian image embeds `![[diagram.png|400]]` into standard Markdown images so marked + base64 inliner render them cleanly.
@@ -5092,10 +5024,11 @@ export async function renderCleanHtmlForExport(
 	if (typeof document === "undefined") {
 		if (!mermaidSvgs.length) return finished;
 		return finished.replace(
-			new RegExp(`<p>${mermaidToken}(\\d+)__<\\/p>`, "g"),
-			(_whole, idxStr: string) => {
+			new RegExp(`(<li>|<p>)${mermaidToken}(\\d+)__\\s*(<\\/li>|<\\/p>)`, "g"),
+			(_whole, opens: string, idxStr: string, ends: string) => {
 				const svg = mermaidSvgs[Number(idxStr)];
-				return svg ? `<figure class="md-mermaid-export">${sanitizeMermaidSvg(svg)}</figure>` : "";
+				const figure = svg ? `<figure class="md-mermaid-export">${sanitizeMermaidSvg(svg)}</figure>` : "";
+				return opens === "<li>" ? `${opens}${figure}${ends}` : figure;
 			},
 		);
 	}
@@ -5135,7 +5068,8 @@ export async function renderCleanHtmlForExport(
 	// Splice pre-rendered Mermaid SVGs safely via `sanitizeMermaidSvg` using the per-call nonce token.
 	if (mermaidSvgs.length) {
 		const tokenRe = new RegExp(`^${mermaidToken}(\\d+)__$`);
-		for (const p of box.querySelectorAll<HTMLElement>("p")) {
+		// An item that is nothing but a drawing has no paragraph.
+		for (const p of box.querySelectorAll<HTMLElement>("p, li")) {
 			const m = tokenRe.exec((p.textContent ?? "").trim());
 			if (!m) continue;
 			const svg = mermaidSvgs[Number(m[1])];
@@ -5143,7 +5077,8 @@ export async function renderCleanHtmlForExport(
 			const fig = document.createElement("figure");
 			fig.className = "md-mermaid-export";
 			fig.innerHTML = sanitizeMermaidSvg(svg);
-			p.replaceWith(fig);
+			if (p.localName === "li") p.replaceChildren(fig);
+			else p.replaceWith(fig);
 		}
 	}
 
@@ -5341,17 +5276,9 @@ async function rasterizeVectorAndWebpImagesForDocx(markdown: string, baseDocPath
 	const body = frontMatter(markdown).body.replace(/\r\n/g, "\n");
 	const lines = body.split("\n");
 	const refs = new Set<string>();
-	let outerFence: { ch: string; len: number } | null = null;
-	for (const line of lines) {
-		if (outerFence) {
-			if (new RegExp(`^[ \\t]{0,3}${outerFence.ch}{${outerFence.len},}[ \\t]*$`).test(line)) outerFence = null;
-			continue;
-		}
-		const fenceOpen = exportedFence(line);
-		if (fenceOpen) {
-			outerFence = { ch: fenceOpen.delim, len: fenceOpen.len };
-			continue;
-		}
+	const inCode = codeLines(body);
+	for (const [i, line] of lines.entries()) {
+		if (inCode(i)) continue;
 		for (const m of line.matchAll(/!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) {
 			const raw = m[1]!.trim();
 			if (!raw || /^(?:https?:|data:)/i.test(raw)) continue;
@@ -6711,25 +6638,11 @@ export function renameProseTagInMarkdown(text: string, oldTag: string, newTag: s
 	const esc = cleanOld.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 	const proseRe = new RegExp(`(^|[\\s([{"'.,;:])#${esc}(?=$|[\\s)\\]}"'.,;:!?])`, "gi");
 	const lines = bodyPart.split(/(\r?\n)/);
-	let inFence: { ch: string; len: number } | null = null;
+	const inCode = codeLines(bodyPart);
 	let inHtmlComment = false;
 	for (let i = 0; i < lines.length; i += 2) {
 		const ln = lines[i]!;
-		const fm = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(ln);
-		if (fm) {
-			const ch = fm[1]![0]!;
-			const len = fm[1]!.length;
-			const rest = fm[2] ?? "";
-			if (!inFence) {
-				if (!(ch === "`" && rest.includes("`"))) inFence = { ch, len };
-				continue;
-			}
-			if (ch === inFence.ch && len >= inFence.len && /^[ \t]*$/.test(rest)) {
-				inFence = null;
-			}
-			continue;
-		}
-		if (inFence) continue;
+		if (inCode(i / 2)) continue;
 		const ranges: [number, number][] = [];
 		let scanFrom = 0;
 		if (inHtmlComment) {
@@ -8182,22 +8095,10 @@ export function applyApprovalToMarkdown(
 	const lines = next.split(/\r?\n/);
 	const fmLines = frontMatter(next).lines;
 	let headingIdx = -1;
-	let fenceChar = "";
-	let fenceLen = 0;
+	const inCode = codeLines(next);
 	for (let i = fmLines; i < lines.length; i++) {
 		const ln = lines[i]!;
-		const fm = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(ln);
-		if (fm) {
-			if (!fenceChar) {
-				fenceChar = fm[1]![0]!;
-				fenceLen = fm[1]!.length;
-			} else if (fm[1]![0] === fenceChar && fm[1]!.length >= fenceLen && /^[ \t]*$/.test(ln.slice(fm[0].length))) {
-				fenceChar = "";
-				fenceLen = 0;
-			}
-			continue;
-		}
-		if (fenceChar) continue;
+		if (inCode(i)) continue;
 		if (/^[ \t]{0,3}##[ \t]+Revision\s+History\b/i.test(ln)) {
 			headingIdx = i;
 			break;
@@ -8738,22 +8639,10 @@ function extractUncheckedChecklistLines(markdown: string): { line: number; text:
 	const fmLines = frontMatter(markdown).lines;
 	const lines = markdown.split(/\r?\n/);
 	const out: { line: number; text: string; raw: string }[] = [];
-	let fenceChar = "";
-	let fenceLen = 0;
+	const inCode = codeLines(markdown);
 	for (let i = fmLines; i < lines.length; i++) {
 		const raw = lines[i]!;
-		const fm = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(raw);
-		if (fm) {
-			if (!fenceChar) {
-				fenceChar = fm[1]![0]!;
-				fenceLen = fm[1]!.length;
-			} else if (fm[1]![0] === fenceChar && fm[1]!.length >= fenceLen && /^[ \t]*$/.test(raw.slice(fm[0].length))) {
-				fenceChar = "";
-				fenceLen = 0;
-			}
-			continue;
-		}
-		if (fenceChar) continue;
+		if (inCode(i)) continue;
 		const m = /^[ \t]*[-*+][ \t]+\[ \][ \t]+(.+)$/.exec(raw);
 		if (m && m[1]!.trim()) {
 			out.push({ line: i + 1, text: m[1]!.trim(), raw });
@@ -8829,23 +8718,11 @@ export function splitParentTicketChecklist(
 	const linkLine = `- Split to [[${childKey}]]: ${childTitle}`;
 	let notesIdx = -1;
 	let sectionEnd = lines.length;
-	let fenceChar = "";
-	let fenceLen = 0;
+	const inCode = codeLines(markdown);
 	for (let i = frontMatter(markdown).lines; i < lines.length; i++) {
 		if (gone.has(i)) continue;
 		const raw = lines[i]!.text;
-		const fence = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(raw);
-		if (fence) {
-			if (!fenceChar) {
-				fenceChar = fence[1]![0]!;
-				fenceLen = fence[1]!.length;
-			} else if (fence[1]![0] === fenceChar && fence[1]!.length >= fenceLen && /^[ \t]*$/.test(raw.slice(fence[0].length))) {
-				fenceChar = "";
-				fenceLen = 0;
-			}
-			continue;
-		}
-		if (fenceChar) continue;
+		if (inCode(i)) continue;
 		if (notesIdx < 0) {
 			if (/^[ \t]{0,3}##[ \t]+Notes\b/i.test(raw)) notesIdx = i;
 		} else if (/^[ \t]{0,3}#{1,2}[ \t]+/.test(raw)) {

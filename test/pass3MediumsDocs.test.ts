@@ -429,6 +429,11 @@ describe("2. split into sub-ticket: only the picked items' lines leave the paren
 		expect(splitParentTicketChecklist("# T\n\n## Done\n\n- [ ] a\n\n## Notes\n\nkept\n", new Set([5]), "T-2", "a").text).toBe("# T\n\n## Done\n\n## Notes\n\nkept\n- Split to [[T-2]]: a\n");
 	});
 
+	test("below code that begins on an item's own line the section of notes is found, and a line of that code is none", () => {
+		const code = "1. ```sh\n   ## Notes\n   make\n   ```\n";
+		expect(splitParentTicketChecklist(`# T\n\n${code}\n- [ ] a\n\n## Notes\n\nn\n\n## Next\n`, new Set([8]), "T-2", "a").text).toBe(`# T\n\n${code}\n## Notes\n\nn\n- Split to [[T-2]]: a\n\n## Next\n`);
+	});
+
 	test("an item picked under one that is picked goes once, as part of it; one picked alone leaves its parent item", () => {
 		const nestedDoc = "# T\n\n- [ ] outer\n  - [ ] inner\n    detail\n- [ ] other\n\n## Notes\n\nn\n";
 		const both = splitParentTicketChecklist(nestedDoc, new Set([3, 4]), "T-2", "x");

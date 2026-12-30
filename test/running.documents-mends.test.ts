@@ -102,6 +102,21 @@ test("on paper a formula of two lines has two, a chart below code in c# is drawn
 	expect(app.disk("docs/round.md")).toBe(LEVELS);
 }));
 
+const STEPS = lf("# The steps", "", "1. ```sql", "   select stage", "   ```", "2. The weir", "", "   ```mermaid", "   graph TD", "   A --> B", "   ```", "3. ```mermaid", "   graph TD", "   C --> D", "   ```", "", "It rose.[^1]", "", "[^1]: By night.");
+
+test("on paper the items of a list keep their code and their charts, and a note below them is a note", inApp({ files: { "docs/steps.md": STEPS } }, async (app) => {
+	await app.open("steps.md");
+	await app.measure("new MutationObserver((all) => all.forEach((one) => one.addedNodes.forEach((node) => node.tagName === 'IFRAME' && (window.printed = node.srcdoc)))).observe(document.body, { childList: true }), true");
+	await app.command("Print");
+	await app.until("it is printed", () => app.measure<boolean>("Boolean(window.printed)"));
+	const page = await app.measure<[string[][], string]>(`(() => {
+		const page = new DOMParser().parseFromString(window.printed, "text/html");
+		const items = [...page.querySelectorAll("main > ol:not(section ol) > li, main > ol > li")];
+		return [[...new Set(items)].map((item) => [item.querySelector("pre")?.textContent.trim() ?? "", String(item.querySelectorAll("figure svg").length)]), page.querySelector(".md-footnotes")?.textContent ?? ""];
+	})()`);
+	expect(page).toEqual([[["select stage", "0"], ["", "1"], ["", "1"]], expect.stringContaining("By night.")]);
+}));
+
 const [SKILL, NONE] = [".opencode/skills/gauge-notes/SKILL.md", "No Agent Skills"];
 
 test("the list of links opens at what leads nowhere, and a skill whose file is gone is not said to be none while its text is open", inApp({ files: { "docs/round.md": lf("# The round", "", "See [the mill](mill.md)."), "docs/mill.md": lf("# The mill", "", "See [the round](round.md)."), [SKILL]: lf("---", "name: gauge-notes", "description: Notes of a gauge", "---", "", "Read the level first.") } }, async (app) => {

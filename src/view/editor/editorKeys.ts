@@ -210,13 +210,13 @@ export const displayEditorKey = (name: string) => pressesOf(name).map((press) =>
 /**
  * The Live editor's keys for the commands it shares with the code editor: the code editor's keys of one press, as
  * they are now. Where those could not be read it has the keys it had before, by Cmd on a Mac as they were (the
- * two for a bracket apart, which are on the Ctrl key there too).
+ * two for a bracket and "go to line" apart, which are on the Ctrl key there too).
  */
 export function liveKeysNow(): Record<string, string> {
 	const now = editorKeysNow();
 	if (now) return liveEditorKeys(now);
 	const came = Object.entries(LIVE_KEYS_AS_THEY_CAME);
-	return Object.fromEntries(isMacPlatform() ? came.map(([key, command]) => [/^ctrl\+(shift\+)?m$/.test(key) ? key : key.replace(/^ctrl\+/, "cmd+"), command]) : came);
+	return Object.fromEntries(isMacPlatform() ? came.map(([key, command]) => [/^ctrl\+(shift\+)?m$/.test(key) || MAC_PHYSICAL_CTRL_KEYS.has(key) ? key : key.replace(/^ctrl\+/, "cmd+"), command]) : came);
 }
 
 /**

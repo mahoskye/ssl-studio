@@ -180,7 +180,7 @@ test("the commits and a conversation that are written into a ticket are called w
 }));
 
 test("the impact of a whole script tells two scripts of one name apart, in the panel and in the ticket, where a long path keeps its folder", inApp({ files: WELLS, beside: { upper: { "src/Rain of the stations on the upper river and its side valleys/Daily sums/Weekly.ssl": '/* The rain of a week;\n\n:PROCEDURE RainOfTheStations;\n\n\t:RETURN ExecFunction("Reports.Weekly.Weekly");\n:ENDPROC;\n' } } }, async (app) => {
-	await app.keys("mod+shift+g");
+	await app.keys("ctrl+shift+g");
 	// The buttons of the bar keep their place from when the picture is drawn and fitted.
 	await app.sees('button "RainOfTheStations: procedure in ');
 	await app.click("Impact");
