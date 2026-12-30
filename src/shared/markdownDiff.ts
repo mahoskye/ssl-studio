@@ -521,7 +521,10 @@ function diffQuoteLines(beforeRaw: string, afterRaw: string): { before: string; 
 		const call = CALLOUT_HEAD_RE.exec(l);
 		if (call) return { prefix: call[1]!, body: call[2]! };
 		const m = /^([ \t]{0,3}>[ \t]?)(.*)$/.exec(l);
-		return m ? { prefix: m[1]!, body: m[2]! } : { prefix: "", body: l };
+		if (m) return { prefix: m[1]!, body: m[2]! };
+		// A line of an item below its code: set in as it is, or it would leave the item.
+		const [, prefix, body] = /^([ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?)(.*)$/.exec(l)!;
+		return { prefix: prefix!, body: body! };
 	};
 	/** The lines without the sign of the quote, a formula of several as one. */
 	const partsOf = (raw: string) => {
@@ -695,7 +698,8 @@ function diffTable(beforeRaw: string, afterRaw: string): { before: string; after
 	return { before: outA.join("\n"), after: outB.join("\n") };
 }
 
-function unpackFence(raw: string): { lang: string; bodyLines: string[] } {
+type Unpacked = { lang: string; bodyLines: string[] };
+function unpackFence(raw: string): Unpacked {
 	const [block] = codeBlocks(raw);
 	return block ? { lang: block.lang, bodyLines: block.code } : { lang: "", bodyLines: raw.split("\n") };
 }
@@ -771,9 +775,7 @@ export function diffPlainTextHtml(beforeRaw: string, afterRaw: string): { before
 	return { before: outA.join("\n"), after: outB.join("\n") };
 }
 
-function diffCodeBlockHtml(beforeRaw: string, afterRaw: string): { before: string; after: string } {
-	const a = unpackFence(beforeRaw);
-	const b = unpackFence(afterRaw);
+function diffCodeBlockHtml(a: Unpacked, b: Unpacked): { before: string; after: string } {
 	const anchors = lcsAnchors(a.bodyLines, b.bodyLines, 30_000);
 	const outA: string[] = [];
 	const outB: string[] = [];
@@ -813,9 +815,52 @@ function diffCodeBlockHtml(beforeRaw: string, afterRaw: string): { before: strin
 	};
 }
 
+/**
+ * An item or a quote with code in it. What changed is marked with tags, and between the marks of code a tag is text: code
+ * that changed is written as HTML there. The nth block of code is compared with the nth, and so are the words between them.
+ */
+function diffAroundCode(beforeRaw: string, afterRaw: string, diffWords: typeof diffListItem): { before: string; after: string } {
+	const split = (raw: string) => {
+		const lines = raw.split("\n");
+		const words: (string | null)[] = [];
+		let next = 0;
+		const code = codeBlocks(raw).map((block) => {
+			words.push(block.first > next ? lines.slice(next, block.first).join("\n") : null);
+			next = block.last + 1;
+			const line = lines[block.first]!;
+			return { lang: block.lang, bodyLines: block.code, lead: line.slice(0, line.indexOf(block.mark)), raw: lines.slice(block.first, next).join("\n") };
+		});
+		words.push(next < lines.length ? lines.slice(next).join("\n") : null);
+		return { words, code };
+	};
+	const [a, b] = [split(beforeRaw), split(afterRaw)];
+	if (!a.code.length && !b.code.length) return diffWords(beforeRaw, afterRaw);
+	const [outA, outB]: [string[], string[]] = [[], []];
+	/** The HTML with each line set in as the code was. */
+	const within = (lead: string, html: string) => {
+		const room = lead.replace(/[^\s>]/g, " ");
+		return html.split("\n").map((line, i) => (i ? (room + line).trimEnd() : lead + line)).join("\n");
+	};
+	for (let i = 0; i < Math.max(a.words.length, b.words.length); i++) {
+		const [was, now] = [a.words[i] ?? null, b.words[i] ?? null];
+		if (was !== null || now !== null) {
+			const d = (i ? diffQuoteLines : diffWords)(was ?? "", now ?? "");
+			if (was !== null) outA.push(d.before);
+			if (now !== null) outB.push(d.after);
+		}
+		const [old, fresh] = [a.code[i], b.code[i]];
+		const same = old && fresh && old.lang === fresh.lang && old.bodyLines.join("\n") === fresh.bodyLines.join("\n");
+		const none = { lang: "", bodyLines: [] };
+		const d = same ? null : diffCodeBlockHtml(old ?? none, fresh ?? none);
+		if (old) outA.push(d ? within(old.lead, d.before) : old.raw);
+		if (fresh) outB.push(d ? within(fresh.lead, d.after) : fresh.raw);
+	}
+	return { before: outA.join("\n"), after: outB.join("\n") };
+}
+
 function highlightModifiedBlock(before: MarkdownBlock, after: MarkdownBlock): Pick<MarkdownDiffRow, "beforeHighlighted" | "afterHighlighted" | "preRendered"> {
 	if (before.kind === "code" && after.kind === "code") {
-		const html = diffCodeBlockHtml(before.raw, after.raw);
+		const html = diffCodeBlockHtml(unpackFence(before.raw), unpackFence(after.raw));
 		return { beforeHighlighted: html.before, afterHighlighted: html.after, preRendered: true };
 	}
 	if (before.kind === "heading" && after.kind === "heading") {
@@ -823,11 +868,11 @@ function highlightModifiedBlock(before: MarkdownBlock, after: MarkdownBlock): Pi
 		return { beforeHighlighted: d.before, afterHighlighted: d.after };
 	}
 	if (before.kind === "list-item" && after.kind === "list-item") {
-		const d = diffListItem(before.raw, after.raw);
+		const d = diffAroundCode(before.raw, after.raw, diffListItem);
 		return { beforeHighlighted: d.before, afterHighlighted: d.after };
 	}
 	if ((before.kind === "callout" || before.kind === "blockquote") && (after.kind === "callout" || after.kind === "blockquote")) {
-		const d = diffQuoteLines(before.raw, after.raw);
+		const d = diffAroundCode(before.raw, after.raw, diffQuoteLines);
 		return { beforeHighlighted: d.before, afterHighlighted: d.after };
 	}
 	if (before.kind === "table" && after.kind === "table") {

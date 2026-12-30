@@ -9,8 +9,8 @@ import { localDay } from "./dates";
 import { cellText, headingAnchor, shownLength } from "./docTables";
 import { frontMatter, one, quoteYamlText } from "./frontMatter";
 import { documentHeadings } from "./markdownEdit";
-import { codeLines, linesAndCode } from "./markdownCode";
 import { codeSpan } from "./markdownText";
+import { codeLines, linesAndCode, linesFrom, quoteAt, type WrittenLines } from "./markdownCode";
 import { byName } from "./nameOrder";
 import { isBlocked, isCatalog, registryTitle, toneOf } from "./projectDocs";
 import type { DocFile } from "./protocol";
@@ -81,12 +81,11 @@ function splitMarkdownTableCells(row: string): string[] {
  * links, wikilinks, highlights, and inline emphasis cleanly.
  */
 export function markdownToJira(markdown: string): string {
-	return markdownToJiraInternal(markdown, true);
+	return linesToJira(linesAndCode(frontMatter(markdown).body.replace(/\r\n/g, "\n")));
 }
 
-function markdownToJiraInternal(markdown: string, stripFrontMatter = true): string {
-	const raw = (stripFrontMatter ? frontMatter(markdown).body : markdown).replace(/\r\n/g, "\n");
-	const { lines, code: blocks } = linesAndCode(raw);
+function linesToJira(written: WrittenLines): string {
+	const { lines, code: blocks } = written;
 	const out: string[] = [];
 	let i = 0;
 	const listStack: { width: number; mark: "*" | "#" }[] = [];
@@ -269,6 +268,18 @@ function markdownToJiraInternal(markdown: string, stripFrontMatter = true): stri
 			line = stripped.replace(/^[ \t]+/, "");
 		}
 
+		// Quote, or Obsidian / GitHub callout block -> {panel:title=...}...{panel}. What stands in it is converted by itself.
+		const quote = quoteAt(written, i);
+		if (quote) {
+			listStack.length = 0;
+			const callout = /^[ \t]*\[!([A-Za-z0-9_-]+)\][+-]?[ \t]*(.*)$/.exec(quote.lines[0]!);
+			const converted = linesToJira(callout ? linesFrom(quote, 1) : quote).trimEnd();
+			const title = callout && (callout[2]!.trim() || callout[1]!.toUpperCase()).replace(/([}|])/g, "\\$1");
+			out.push(title ? `{panel:title=${title}}` : "{quote}", ...(converted ? [converted] : []), title ? "{panel}" : "{quote}");
+			i = quote.next;
+			continue;
+		}
+
 		// Fenced code blocks (supports info-string args like ```sql title="x") -> {code:lang}...{code}
 		const block = blocks.get(i);
 		if (block) {
@@ -292,39 +303,6 @@ function markdownToJiraInternal(markdown: string, stripFrontMatter = true): stri
 				out.push(opening);
 			}
 			out.push(...block.code, "{code}");
-			continue;
-		}
-
-		// Obsidian / GitHub callout block -> {panel:title=...}...{panel} (recursively converts nested lists, checklists, code blocks).
-		const callout = /^[ \t]{0,3}>[ \t]*\[!([A-Za-z0-9_-]+)\][+-]?[ \t]*(.*)$/.exec(line);
-		if (callout) {
-			listStack.length = 0;
-			const kind = callout[1]!.toUpperCase();
-			const title = (callout[2]!.trim() || kind).replace(/([}|])/g, "\\$1");
-			i++;
-			const rawBody: string[] = [];
-			while (i < lines.length && /^[ \t]{0,3}>/.test(lines[i]!)) {
-				rawBody.push(lines[i]!.replace(/^[ \t]{0,3}>[ \t]?/, ""));
-				i++;
-			}
-			const converted = rawBody.length ? markdownToJiraInternal(rawBody.join("\n"), false).trimEnd() : "";
-			out.push(`{panel:title=${title}}`);
-			if (converted) out.push(converted);
-			out.push("{panel}");
-			continue;
-		}
-
-		// Standard blockquote (recursively converts nested lists/code)
-		if (/^[ \t]{0,3}>[ \t]?/.test(line)) {
-			listStack.length = 0;
-			const rawBody: string[] = [line.replace(/^[ \t]{0,3}>[ \t]?/, "")];
-			i++;
-			while (i < lines.length && /^[ \t]{0,3}>/.test(lines[i]!)) {
-				rawBody.push(lines[i]!.replace(/^[ \t]{0,3}>[ \t]?/, ""));
-				i++;
-			}
-			const converted = rawBody.length ? markdownToJiraInternal(rawBody.join("\n"), false).trimEnd() : "";
-			out.push("{quote}", ...(converted ? [converted] : []), "{quote}");
 			continue;
 		}
 
