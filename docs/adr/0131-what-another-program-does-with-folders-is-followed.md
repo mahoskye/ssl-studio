@@ -48,7 +48,9 @@ Extends [ADR 0127](0127-a-replaced-folder-starts-the-language-server-anew.md)
 
 ## Consequences
 
-- Each of the folders a link leads to by turns has its own local history and its
-  own unsaved text.
+- Each of the folders a link leads to by turns has its own local history.
+- Unsaved text and the open tabs are kept with the folder that is there. When a
+  link is turned, what is unsaved is kept with the new folder as well, and a save
+  asks which of the two texts is meant. The copy with the folder before stays.
 - While the server reads a large folder again, a rename may leave out callers in
   it, as after a checkout of many files.

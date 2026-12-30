@@ -29493,7 +29493,7 @@ export const breaks: readonly Break[] = [
 		find: "\t\tlinks.push(at);\n",
 		replace: "\t\tif (path.startsWith(at)) links.push(at);\n",
 		test: "test/unwatched.test.ts",
-		name: "[REQ-17] a link that stands since where a real folder was does not lead out of the project: the folder that the link leads to",
+		name: "[REQ-17] a link that stands since where a real folder was does not lead out of the project, wherever on the way it stands",
 	},
 	{
 		task: "commit",
@@ -29504,7 +29504,18 @@ export const breaks: readonly Break[] = [
 		find: "g.astray = () => folder.files.astray;",
 		replace: "",
 		test: "test/unwatched.test.ts",
-		name: "[REQ-17] a link that stands since where a real folder was does not lead out of the project: the folder that the link leads to",
+		name: "[REQ-17] a link that stands since where a real folder was does not lead out of the project, wherever on the way it stands",
+	},
+	{
+		task: "restore",
+		what: "Unsaved text is gone after a restart when another program has turned the link to the project",
+		spec: "explorer-and-workspace-files",
+		id: "REQ-17",
+		file: "src/view/state.ts",
+		find: "keptVersions.set(path, { ...was, version: -1 });",
+		replace: "keptVersions.set(path, was);",
+		test: "test/running.unwatched.test.ts",
+		name: "what was typed and not saved, and the tabs, are there after a restart when another program has turned the link that the project was opened by",
 	},
 	{
 		task: "find",

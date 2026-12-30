@@ -475,8 +475,8 @@ const LED_OUT: [string, (at: (name: string) => string, link: (to: string, name: 
 	["the folder that holds the project's", (at, link) => (mkdirSync(at("water")), renameSync(at("spring"), at("water/project")), link("water", "held"), () => (mkdirSync(at("other")), renameSync(at("autumn"), at("other/project")), renameSync(at("water"), at("was")), link("other", "water")))],
 ];
 
-for (const [what, opened] of LED_OUT)
-	test(`[REQ-17] a link that stands since where a real folder was does not lead out of the project: ${what}`, async () => {
+test("[REQ-17] a link that stands since where a real folder was does not lead out of the project, wherever on the way it stands", async () => {
+	for (const [what, opened] of LED_OUT) {
 		const { api, dispose, at, read } = await linked();
 		rmSync(at("project"), { force: true });
 		const then = opened(at, (to, name) => linkFolder(at(to), at(name)));
@@ -493,7 +493,7 @@ for (const [what, opened] of LED_OUT)
 			git("add", "Put.ssl");
 			for (let times = 0; times < 2; times++) {
 				await api.watchAgain();
-				expect(await read(`${project}/Level.ssl`)).toBe(`outside the workspace: /${project}/Level.ssl`);
+				expect([what, await read(`${project}/Level.ssl`)]).toEqual([what, `outside the workspace: /${project}/Level.ssl`]);
 				await expect(api.write(at(`${project}/Level.ssl`), "")).rejects.toThrow("outside the workspace");
 				await expect(api.create(at(`${project}/New.ssl`), "file")).rejects.toThrow("outside the workspace");
 				expect(await api.gitCommit("Led out").then(() => "made", () => "refused")).toBe("refused");
@@ -503,7 +503,10 @@ for (const [what, opened] of LED_OUT)
 		} finally {
 			await dispose();
 		}
-	});
+		rmSync(dir, { recursive: true, force: true });
+		mkdirSync(dir);
+	}
+});
 
 test("[REQ-17] each of the links that a project folder was opened by may be turned, also one that another one leads through", async () => {
 	const { api, dispose, at, turn, read } = await linked();

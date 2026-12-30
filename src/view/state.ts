@@ -806,6 +806,20 @@ export function keepUnsavedSoon(after = KEEP_AFTER) {
 }
 
 /**
+ * Another folder stands in the place of one of the project. Unsaved text and the open tabs are kept with the folder itself,
+ * wherever a link leads to: the next start looks with the one that is there now. So all is kept once more, whole. After a
+ * keep that is under way, which may have been of the folder before. What was kept is still known, to be forgotten when it is saved.
+ */
+function keepAnew() {
+	keeping = keeping.then(() => {
+		for (const [path, was] of keptVersions) keptVersions.set(path, { ...was, version: -1 });
+		keptBases.clear();
+	});
+	keepUnsavedSoon(0);
+	rememberTabs();
+}
+
+/**
  * As the page goes (a reload, a browser tab closed): what is unsaved is sent to be kept, now, without waiting for
  * a keep that is under way, since nothing after this is sure to run. Nothing is asked: the text comes back with
  * the folder (ADR 0042).
@@ -4630,6 +4644,7 @@ function folderMovedOnDisk(path: string, folder: FolderMoved) {
  * read of one is read again, as it is wanted. The language server is started anew by who tells this, and knows it from there.
  */
 on("folderReplaced", ({ path }) => {
+	keepAnew();
 	bumpPlanDocVersion();
 	scriptsChanged.fire(path);
 	void fileChangedOnDisk(path, { deferTree: true });
