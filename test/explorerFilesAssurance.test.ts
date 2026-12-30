@@ -41,6 +41,7 @@ import {
 	READ_MAX_BYTES,
 	resolveRealPath,
 	gitFolderOutside,
+	gitNews,
 	isGitState,
 	shouldIgnoreWatchEvent,
 	WorkspaceFiles,
@@ -323,6 +324,25 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 		expect(shouldIgnoreWatchEvent("rename", ".123.abcdef012345.ssl-studio-tmp")).toBe(true);
 		expect(["src\\Saved.ssl~RF654fda.TMP", "Saved.md~RF1a2b3c4d.TMP", "src\\RF1.TMP", "Report~RF.md"].map((name) => shouldIgnoreWatchEvent("rename", name))).toEqual([true, true, false, false]);
 		expect(shouldIgnoreWatchEvent("change", "src/Visible.ssl")).toBe(false);
+	});
+
+	test("[REQ-01] what the system says twice of a file of git's, or late, is news once: also of the list of stashes, whose own file may be packed away", () => {
+		const at = fresh("git-news");
+		for (const folder of ["refs", "logs/refs"]) mkdirSync(join(at, folder), { recursive: true });
+		const news = gitNews();
+		const says = (name: string) => [news(at, name), news(at, name)];
+		writeFileSync(join(at, "index"), "1");
+		expect(says("index")).toEqual([true, false]);
+		writeFileSync(join(at, "index"), "12");
+		expect(says("index")).toEqual([true, false]);
+		// A list of two, of one, and none.
+		for (const list of ["one\ntwo\n", "one\n"]) {
+			writeFileSync(join(at, "logs/refs/stash"), list);
+			expect(says("refs/stash")).toEqual([true, false]);
+		}
+		rmSync(join(at, "logs/refs/stash"));
+		expect(says("refs/stash")).toEqual([true, false]);
+		expect(says("HEAD.lock")).toEqual([true, true]);
 	});
 
 	test("[REQ-01] what git does in a terminal is told of: in a repository, below its top and in a worktree; its objects and logs are not", async () => {

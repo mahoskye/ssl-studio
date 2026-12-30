@@ -575,6 +575,23 @@ export function gitFolderOutside(root: string): string | null {
 	}
 }
 
+/**
+ * Whether a file of git's is another one than when it was last told of. The system tells of one change several times, on
+ * Windows also a good while later, and each time git would be asked again. Of the lock on `HEAD` every word counts: it is gone
+ * by then. For the stashes the list of them is looked at: the file that is told of may be the same, or packed away.
+ */
+export function gitNews(): (folder: string, name: string) => boolean {
+	const seen = new Map<string, string>();
+	return (folder, name) => {
+		if (name === "HEAD.lock") return true;
+		const at = join(folder, name === "refs/stash" ? "logs/refs/stash" : name);
+		const now = standsAt(at);
+		if (seen.get(at) === now) return false;
+		seen.set(at, now);
+		return true;
+	};
+}
+
 /** The folder with what all worktrees of a repository have in common, by the one git keeps for one of them. */
 function gitFolderShared(at: string): string {
 	const named = attempt(() => readFileSync(join(at, "commondir"), "utf8").trim());
@@ -1633,7 +1650,8 @@ export class WorkspaceFiles {
 			clearTimeout(this.gitTimer);
 			this.gitTimer = setTimeout(() => onGit?.(), 100);
 		};
-		if (onGit) this.watchGitOutside(gitSoon);
+		const gitChanged = gitNews();
+		if (onGit) this.watchGitOutside((folder, name) => gitChanged(folder, name) && gitSoon());
 		/**
 		 * Whether this process wrote the file only just now. What stands there by then may be somebody else's already: a
 		 * formatter's, say, that runs on what is saved. In the middle of a save that cannot be told, so it is asked again.
@@ -1658,7 +1676,12 @@ export class WorkspaceFiles {
 				if (this.watcher !== watcher) return;
 				if (!name) return;
 				const rel = String(name);
-				if (onGit && isGitState(rel)) return gitSoon();
+				if (onGit && isGitState(rel)) {
+					const parts = rel.split(/[\\/]/);
+					const at = parts.lastIndexOf(".git") + 1;
+					if (gitChanged(join(this.root, ...parts.slice(0, at)), parts.slice(at).join("/"))) gitSoon();
+					return;
+				}
 				if (shouldIgnoreWatchEvent(event, rel)) return;
 				const path = join(this.root, rel);
 				const own = ownJustNow(path);
@@ -1713,20 +1736,20 @@ export class WorkspaceFiles {
 		return { here: true, scripts: false };
 	}
 
-	private watchGitOutside(changed: () => void) {
+	private watchGitOutside(changed: (folder: string, name: string) => void) {
 		try {
 			const at = gitFolderOutside(this.root);
 			if (!at) return;
-			const tellOf = (folder: string, counts: (name: string) => boolean) => {
-				const watcher = watch(folder, (_event, name) => {
-					if (this.gitWatchers.includes(watcher) && name && counts(String(name))) changed();
+			const tellOf = (folder: string, below: string, counts: (name: string) => boolean) => {
+				const watcher = watch(join(folder, below), (_event, name) => {
+					if (this.gitWatchers.includes(watcher) && name && counts(String(name))) changed(folder, below + String(name).replaceAll("\\", "/"));
 				});
 				watcher.on("error", () => {});
 				this.gitWatchers.push(watcher);
 			};
-			tellOf(at, isGitStateFile);
+			tellOf(at, "", isGitStateFile);
 			// The stashes are the whole repository's, also in a worktree. Whichever is dropped, git writes this one file anew.
-			tellOf(join(gitFolderShared(at), "refs"), (name) => name === "stash");
+			tellOf(gitFolderShared(at), "refs/", (name) => name === "stash");
 		} catch {
 			// Not to be watched: coming back to the window asks git again.
 		}
