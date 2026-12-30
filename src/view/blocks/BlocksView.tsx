@@ -27,7 +27,7 @@ import { lspAnswering, session } from "../lsp/session";
 import { ask, choose, quickPick, type QuickPickOption } from "../dialogs";
 import { noteCursor } from "../navigation";
 import { docs, isMarkdown } from "../project";
-import { canonical, dismiss, documents, folderForPath, holdsPendingEdit, isInsideWorkspace, isPathReadOnly, notify, onWorkspaceFullReset, openFile, readOnlyFolderForPath, relativeInWorkspace, resolveLiveSettingsForPath, setState, saidNow, state, workspaceKey, workspaceResetEpoch } from "../state";
+import { canonical, dismiss, documents, folderForPath, holdsPendingEdit, isInsideWorkspace, isPathReadOnly, lspStarts, notify, onWorkspaceFullReset, openFile, readOnlyFolderForPath, relativeInWorkspace, resolveLiveSettingsForPath, setState, saidNow, state, workspaceKey, workspaceResetEpoch } from "../state";
 import { displayKeyForPlatform, isMacPlatform } from "../keys";
 import { typedBox } from "../typedBox";
 import { keyboardIsFree, registerBlocksView, unregisterBlocksView, type BlocksBridgeHandle } from "./blocksBridge";
@@ -3801,7 +3801,7 @@ export function BlocksView(props: { path: string; group: number }) {
 			<Show
 				when={tree.root}
 				fallback={
-					<Show when={failed()} fallback={<p class="hint">{state.lsp.state === "starting" ? "The language server is starting. The blocks come from it." : state.lsp.state !== "running" ? "Blocks need the language server, which is not running. Restart it from the status bar, or switch to Text." : lspAnswering() ? "Reading the structure…" : "Blocks need the language server, which is not answering. Restart it from the status bar, or switch to Text."}</p>}>
+					<Show when={failed()} fallback={<p class="hint">{lspStarts() ? "The language server is starting. The blocks come from it." : state.lsp.state !== "running" ? "Blocks need the language server, which is not running. Restart it from the status bar, or switch to Text." : lspAnswering() ? "Reading the structure…" : "Blocks need the language server, which is not answering. Restart it from the status bar, or switch to Text."}</p>}>
 						<div class="hint" role="alert">
 							<p>The language server could not give this file's structure: {failed()}</p>
 							<button class="link" onClick={() => (setFailed(null), setVersion((v) => v + 1))}>

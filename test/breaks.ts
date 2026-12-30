@@ -31566,6 +31566,28 @@ export const breaks: readonly Break[] = [
 		test: "test/running.documents-exports.test.ts",
 		name: "an embedded picture that is written as code is code in the page, and one beside it is a picture",
 	},
+	{
+		task: "follow",
+		what: "Go to Symbol says that the language server is not running while it starts again",
+		spec: "shell-chrome-menus-and-navigation",
+		id: "REQ-08",
+		file: "src/view/QuickPick.tsx",
+		find: "lspStarts() ? \"The language server is starting.\"",
+		replace: "state.lsp.state === \"starting\" ? \"The language server is starting.\"",
+		test: "test/running.code-follow.test.ts",
+		name: "while the language server starts again after it stopped by itself, Go to Symbol and the blocks say that it is starting",
+	},
+	{
+		task: "write",
+		what: "The blocks ask for a restart of the language server while it starts again",
+		spec: "blocks-view-and-call-graph",
+		id: "REQ-01",
+		file: "src/view/blocks/BlocksView.tsx",
+		find: "lspStarts() ? \"The language server is starting. The blocks",
+		replace: "state.lsp.state === \"starting\" ? \"The language server is starting. The blocks",
+		test: "test/running.code-follow.test.ts",
+		name: "while the language server starts again after it stopped by itself, Go to Symbol and the blocks say that it is starting",
+	},
 ];
 
 /** A file's text with the break in it. */

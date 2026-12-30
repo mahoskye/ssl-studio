@@ -167,3 +167,20 @@ test("Copy for Designer and the SSL in a document, asked for while the language 
 	await said("formatted, for Designer.");
 	expect(await app.clipboard()).toContain("\n\t:RETURN 1;");
 }));
+
+test("while the language server starts again after it stopped by itself, Go to Symbol and the blocks say that it is starting", inApp({ files: { ...WELLS, "src/Bare.ssl": ":RETURN 1;\n", "src/Other.ssl": ":RETURN 2;\n" }, env: { SSL_STUDIO_HOLDS_LSP: "1" } }, async (app) => {
+	writeFileSync(join(app.base, "lsp-may-start"), "");
+	await app.open("Bare.ssl");
+	await app.command("Go to Symbol in Editor");
+	await app.sees("This file has no symbols.", "[role=dialog]");
+	writeFileSync(join(app.base, "lsp-dies"), "");
+	await app.sees("The language server is starting.", "[role=dialog]");
+	await app.keys("escape");
+	await app.open("Other.ssl");
+	await app.click("Blocks");
+	await app.sees("The language server is starting. The blocks come from it.");
+	// And then they are there.
+	writeFileSync(join(app.base, "lsp-may-start"), "");
+	await app.until("the blocks are drawn", async () => !(await app.look()).includes("The blocks come from it"));
+	await app.sees("Collapse all");
+}));
