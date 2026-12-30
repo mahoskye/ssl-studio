@@ -1,7 +1,7 @@
 // A machine whose system has no file watch left, in the running app (test/runningHost.ts makes it so): it is said once, the
 // reason stands in Output, and what another program changed meanwhile is there when the window is come back to.
 import { expect, test } from "bun:test";
-import { cpSync, mkdirSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { linkFolder } from "./machine";
 import { inApp, type RunningApp } from "./runningApp";
@@ -268,12 +268,13 @@ test("what was typed and not saved, and the tabs, are there after a restart when
 	await app.type("/* mine;");
 	await app.keys("mod+n");
 	await app.type("Read the gauge.");
-	// Kept for the folder that the link leads to now, as a second later it is.
-	await app.until("it is kept", () => [...new Bun.Glob("**/unsaved*/**/[fu]-*.json").scanSync({ cwd: app.base, dot: true })].length === 2);
+	/** How many of the two texts are kept, each to its last letter: with every folder that they are kept for. */
+	const kept = () => [...new Bun.Glob("**/unsaved*/**/[fu]-*.json").scanSync({ cwd: app.base, dot: true })].filter((each) => /\/\* mine;|Read the gauge\./.test(readFileSync(join(app.base, each), "utf8"))).length;
+	await app.until("it is kept", () => kept() === 2);
 	rmSync(app.folder, { force: true });
 	linkFolder(`${app.folder}-autumn`, app.folder);
 	await comesBack(app);
-	await app.until("it is kept with the other folder too", () => [...new Bun.Glob("**/unsaved*/**/[fu]-*.json").scanSync({ cwd: app.base, dot: true })].length === 4);
+	await app.until("it is kept with the other folder too", () => kept() === 4);
 	await app.again();
 	await app.sees('tab "Weekly.ssl');
 	await app.sees("Read the gauge.");

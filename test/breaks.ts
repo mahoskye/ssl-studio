@@ -3496,7 +3496,7 @@ export const breaks: readonly Break[] = [
 		spec: "source-control-and-review",
 		id: "REQ-01",
 		file: "src/bun/workspace.ts",
-		find: "if (onGit && isGitState(rel)) return gitSoon();",
+		find: "if (gitChanged(join(this.root, ...parts.slice(0, at)), parts.slice(at).join(\"/\"))) gitSoon();",
 		replace: "",
 		test: "test/explorerFilesAssurance.test.ts",
 		name: "[REQ-01] what git does in a terminal is told of: in a repository, below its top and in a worktree; its objects and logs are not",
