@@ -3,6 +3,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { dirs } from "./paths";
+import { windowColour } from "../shared/firstLook";
 import { atomicWrite } from "./settings";
 
 export type Rect = { x: number; y: number; width: number; height: number };
@@ -52,6 +53,22 @@ export function readLeftWindow(): unknown {
 	} catch {
 		return null;
 	}
+}
+
+const trayFile = () => join(dirs.state, "window-colour.json");
+
+/** The colour the window was last drawn on, for the moment before there is a page in it (ADR 0136). */
+export function readWindowColour(): string | null {
+	try {
+		const { tray } = JSON.parse(readFileSync(trayFile(), "utf8"));
+		return windowColour(tray) ? tray : null;
+	} catch {
+		return null;
+	}
+}
+
+export async function keepWindowColour(tray: unknown): Promise<void> {
+	if (windowColour(tray)) await atomicWrite(trayFile(), JSON.stringify({ tray }) + "\n");
 }
 
 type AWindow = { getFrame(): Rect; isMaximized(): boolean; isMinimized(): boolean; isFullScreen(): boolean };
