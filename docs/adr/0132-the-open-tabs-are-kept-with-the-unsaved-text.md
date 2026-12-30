@@ -34,10 +34,18 @@ The app opens no second tab, but one copied by hand has the same documents,
 and there is one kept text for each. A text for each tab would need a question
 after a restart that nobody can answer, since a tab has no name.
 
-- **It is said, in both tabs,** when a document is unsaved in two, once for
-  each document: only the text typed in last is kept.
-- **What one tab gives up or saves is not forgotten while another tab still has
-  the document unsaved.** Text that was discarded in one tab can come back.
+- **It is said, in both tabs,** when something was typed in the same document
+  in two: only the text typed in last is kept if the app closes.
+- **Once that one is saved or given up, the other's is kept,** also when its
+  tab has been closed since. It is kept with the file it was made over, so it
+  comes back marked, and saving asks.
+- **A tab that only shows a text has no say.** Text that was saved in one tab
+  does not come back as unsaved because another had shown it.
+- Which text is whose is known while the app runs (`src/bun/tabTexts.ts`). The
+  store has one text for each document, so if the app ends while two are
+  unsaved, the one that was not typed in last is gone, as the notice says.
+- Text that came back after a start and is given up in one tab is forgotten,
+  though a second tab still shows it: nothing was typed there.
 
 ## Consequences
 
