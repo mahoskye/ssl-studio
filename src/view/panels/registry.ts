@@ -5,7 +5,6 @@ import { createSignal, snapshot } from "solid-js";
 import { hasOutline } from "../../shared/outline";
 import { recall, remember } from "../graph/canvas";
 import { ICON } from "../icons";
-import { askAgainWhenHere } from "../late";
 import { dockedView } from "../layout";
 import { isPlanPath } from "../plan/model";
 import { activeDoc, activePath, onWorkspaceFullReset, planMode, setState, state, workspaceKey, type PanelId } from "../state";
@@ -245,7 +244,7 @@ export function focusPanel(id: PanelId) {
 		list?.querySelector<HTMLElement>("[data-row]") ??
 		list ??
 		host?.querySelector<HTMLElement>("textarea, input:not([type=checkbox]):not([type=radio])");
-	if (!target) return askAgainWhenHere(() => focusPanel(id));
+	if (!target) return;
 	target.focus();
 	if (target instanceof HTMLInputElement) target.select();
 }

@@ -57,7 +57,7 @@ import {
 	setActiveMarkdownTab,
 } from "./markdownBridge";
 import { computeMinimalTextChange } from "../../shared/textChanges";
-import { MarkdownInspector } from "../pieces";
+import { MarkdownInspector } from "./MarkdownInspector";
 import { hasRoomBeside, isShown, showPanel } from "./registry";
 import { chooseFromMenu, type RowMenuEntry } from "./RowMenu";
 import { focusRowsBelow, focusRowsOrPanelFallback, handleTablistKeyDown, IconButton, Row, RowGroup, Rows, type Point, type RowsApi } from "./Rows";

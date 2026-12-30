@@ -19,23 +19,32 @@ import { applyEditorKeys } from "./editor/editorKeys";
 import { commands, keysFor } from "./commands";
 import { clampScale } from "./uiScale";
 import { Explorer } from "./panels/Explorer";
-import { AgentPanel, CustomizationsHost, CustomizationsView, DebugConsole, DebugConsoleHeaderActions, DebugPanel, Docs, GitPanel, Health, History, SettingsDialog, SettingsView, Terminal, TerminalHeaderActions, terminalPiece } from "./pieces";
+import { History } from "./panels/History";
+import { GitPanel } from "./panels/Git";
+import { DebugPanel } from "./panels/Debug";
+import { DebugConsole, DebugConsoleHeaderActions } from "./panels/DebugConsole";
 import { debug, isDebugActiveReactive } from "./debug/store";
 import { changedCount, useGit } from "./git";
 import { Objects, useSymbols } from "./panels/Objects";
 import { Output, OutputHeaderActions, Problems, ProblemsHeaderActions, scopedCounts } from "./panels/Problems";
+import { focusActiveTerminal, Terminal, TerminalHeaderActions, terminalCount } from "./panels/Terminal";
 import { formatScopedProblemsTooltip } from "./panels/problemsModel";
 import { Search } from "./panels/Search";
 import { Palette } from "./panels/Palette";
 import { Reference } from "./panels/Reference";
+import { Health } from "./panels/Health";
 import { countActivityHealthWarnings } from "./panels/healthModel";
+import { Docs } from "./panels/Docs";
 import { docs, useProject } from "./project";
 import { StyleProfile } from "./StyleProfile";
+import { AgentPanel } from "./agent/Agent";
 import { answerUnseen, useAgentOutOfSight } from "./agent/outOfSight";
 import { agent } from "./agent/store";
 import { GraphView, resetGraphState } from "./graph/GraphView";
 import { session } from "./lsp/session";
 import { QuickPick } from "./QuickPick";
+import { SettingsDialog, SettingsView } from "./Settings";
+import { CustomizationsHost, CustomizationsView } from "./settings/CustomizationsView";
 import { unsavedDrafts, unsavedIn } from "./settings/drafts";
 import { MenuBar } from "./MenuBar";
 import { keepKeyboard } from "./keyboardHome";
@@ -1051,12 +1060,12 @@ export function App() {
 									title={`Terminal${shortcut("terminal")}`}
 									onClick={() => {
 										setState((s) => { s.bottomView = "terminal"; });
-										void terminalPiece.load().then((t) => t.focusActiveTerminal(), () => undefined);
+										focusActiveTerminal();
 									}}
 								>
 									Terminal
-									<Show when={(terminalPiece.now()?.terminalCount() ?? 0) > 1}>
-										<span class="count">{terminalPiece.now()?.terminalCount()}</span>
+									<Show when={terminalCount() > 1}>
+										<span class="count">{terminalCount()}</span>
 									</Show>
 								</button>
 								<button

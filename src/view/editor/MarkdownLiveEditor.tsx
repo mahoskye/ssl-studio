@@ -120,7 +120,6 @@ import {
 	bumpLiveSelection,
 	emitSplitScrollSync,
 	onSplitScrollSync,
-	keyboardToReader,
 	registerLiveEditor,
 	registerReadFind,
 	saveMarkdownSyncAnchor,
@@ -142,6 +141,14 @@ import { undoCursors } from "./undoCursors";
 type SavedLiveView = { anchor: number; head: number; top: PageTop; goneTo: number; folds?: [number, number][] };
 /** By the tab and by the file, two to a document. They outlive the tab. */
 const savedLiveViews = placesByTab<SavedLiveView>(160);
+
+/** Gives the keyboard to a document that is only read. Its page moves by the keys then, and stays where it is. Only one who comes there with Tab sees a frame around it. */
+export function keyboardToReader(host: HTMLElement | null | undefined) {
+	if (!host) return;
+	host.dataset.given = "";
+	host.addEventListener("blur", () => delete host.dataset.given, { once: true });
+	host.focus({ preventScroll: true });
+}
 
 /** Whether a key would write or take away something in an open document. Space and Enter are not among them: they turn the page and follow a link where nothing can be written. */
 export const wouldWrite = (e: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "isComposing">): boolean =>

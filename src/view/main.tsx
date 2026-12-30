@@ -1,5 +1,5 @@
 import { registerMarkdownLinks } from "./editor/markdownLinks";
-import "./styles";
+import "./style.css";
 import { Errored, untrack } from "solid-js";
 import { render } from "@solidjs/web";
 import { App } from "./App";
@@ -13,11 +13,9 @@ import { loadLanguageConfiguration, setEditorKeys } from "./editor/monaco";
 import "./editor/opener";
 import { loadGrammar } from "./editor/textmate";
 import { registerProviders, session } from "./lsp/session";
-import { bringTheRest } from "./late";
-import { viewOf } from "./pieces";
 import { syncWorkspaceThreads } from "./agent/store";
 import { flushDebugPersistedState, hydrateActiveDebugSession, syncDebugWorkspace } from "./debug/store";
-import { bringViewsBy, canonical, keepUnsavedOnLeave, loadProject, loadRecentFilesForWorkspace, loadSettings, log, notify, refreshRecentFolders, relativeInWorkspace, restoreTabs, setState, state, workspaceKey } from "./state";
+import { canonical, keepUnsavedOnLeave, loadProject, loadRecentFilesForWorkspace, loadSettings, log, notify, refreshRecentFolders, relativeInWorkspace, restoreTabs, setState, state, workspaceKey } from "./state";
 import { applyFonts, applyTheme, resolveTheme, shapeEditorMenus } from "./themes/themes";
 import { tellTrayTo } from "../shared/firstLook";
 import { redactSecrets } from "../shared/redact";
@@ -113,7 +111,6 @@ async function start() {
 		session.setRoot(workspace.root);
 		if (state.lsp.state === "running") void session.ensureStarted(workspace.root).catch(() => {});
 	}
-	bringViewsBy(viewOf);
 	document.getElementById("first-look")?.remove();
 	render(
 		() => (
@@ -127,16 +124,7 @@ async function start() {
 	);
 	// The folder opens with the files it was left with.
 	await restoreTabs();
-	// The window is there: now what it did without comes too, whether or not it is asked for, so that nothing has to
-	// be read from beside the page later, when the app may have been updated.
-	let said = false;
-	const rest = bringTheRest((why) => {
-		log(`a part of the window could not be read: ${(why as Error)?.message ?? why}`);
-		if (!said) notify("A part of SSL Studio could not be read, so not everything opens. Start it again; if that does not help, install it again.", "error");
-		said = true;
-	});
 	if (workspace) void hydrateActiveDebugSession();
-	if (state.info?.selftest || state.info?.selftestClose) await rest;
 	if (state.info?.selftestClose) void import("./selftestClose").then((m) => m.selftestClose());
 	else if (state.info?.selftest) void import("./selftest").then((m) => m.selftest());
 }

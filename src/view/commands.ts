@@ -43,7 +43,7 @@ import { requestTerminalFind } from "./panels/terminalBridge";
 import { insertTableInMd, insertTemplate, tabStopsIn } from "./panels/Palette";
 import { linkStepToCode } from "./plan/planBridge";
 import { TEMPLATES } from "../shared/houseStyle";
-import { agentPiece } from "./pieces";
+import { askAbout, attachFileToAgent } from "./agent/Agent";
 import { startTidy } from "./agent/tidy";
 import { isDebugSessionActive, isDebugSteppingActive } from "./debug/store";
 import { lineChanges } from "../shared/lineDiff";
@@ -987,7 +987,7 @@ export const commands: Command[] = [
 	{ id: "move-panel-back", label: "Move right panel to the left", detail: "The one that is open", run: () => moveActiveSidePanel("right") },
 	// The agent
 	{ id: "agent-ask", label: "Ask the agent…", detail: "About the selection, or the procedure the cursor is in", run: () => askCommand() },
-	{ id: "attach-file-to-agent", label: "Agent: Attach active file to Agent", detail: "Attach the open workspace file to the next Agent turn context", names: ["Chat: Add File to Chat"], opens: true, run: () => { const p = activePathNow(); if (!p) return notify("Open a file first."); void agentPiece.load().then((a) => a.attachFileToAgent(p), agentNotRead); } },
+	{ id: "attach-file-to-agent", label: "Agent: Attach active file to Agent", detail: "Attach the open workspace file to the next Agent turn context", names: ["Chat: Add File to Chat"], opens: true, run: () => { const p = activePathNow(); if (!p) return notify("Open a file first."); attachFileToAgent(p); } },
 	{ id: "show-in-explorer", label: "File: Reveal Active File in Explorer View", detail: "Highlight and scroll to the open file in the Explorer tree", names: ["Explorer: Reveal active file in Explorer"], run: () => { const p = activePathNow(); if (!p) return notify("Open a file first."); showInExplorer(p); } },
 	{ id: "tidy", label: "Tidy file with the agent", opens: true, run: () => (!snapshot(state).workspace ? notify("Open a folder first.") : (startTidy(), showPanel("agent"))) },
 	// The IDE
@@ -1273,34 +1273,16 @@ export function runCommand(id: string, options: { remember?: boolean } = {}) {
 	else command.run();
 }
 
-const agentNotRead = (why: unknown) => notify(`The agent's panel could not be read: ${why instanceof Error ? why.message : String(why)}`, "error");
-
-/** What opens a part of the window that comes after the first page: asked for before it is here, it opens as it comes. */
-function openedLater<T>() {
-	let asked: { what?: T } | null = null;
-	let opener = (what?: T): void => void (asked = { what });
-	return {
-		open: (what?: T) => opener(what),
-		is(open: (what?: T) => void) {
-			opener = open;
-			const before = asked;
-			asked = null;
-			// Not while the part is being drawn: opening it writes to what is drawn from.
-			if (before) queueMicrotask(() => open(before.what));
-		},
-	};
-}
-
-const settingsPart = openedLater<string>();
-export const onOpenSettings = (open: (query?: string) => void) => settingsPart.is(open);
+let settingsOpener: (query?: string) => void = () => {};
+export const onOpenSettings = (open: (query?: string) => void) => (settingsOpener = open);
 /** Opens Settings; with `query`, showing only what matches it ("keyboard" for the shortcuts). */
-export const openSettings = (query?: string) => settingsPart.open(query);
+export const openSettings = (query?: string) => settingsOpener(query);
 
 export type CustomizationsTab = "instructions" | "skills" | "agents" | "prompts" | "mcp";
-const customizationsPart = openedLater<CustomizationsTab>();
-export const onOpenCustomizations = (open: (tab?: CustomizationsTab) => void) => customizationsPart.is(open);
+let customizationsOpener: (tab?: CustomizationsTab) => void = () => {};
+export const onOpenCustomizations = (open: (tab?: CustomizationsTab) => void) => (customizationsOpener = open);
 /** Opens the Agent Customizations hub (Instructions, Skills, Custom Agents, Prompts, MCP Servers). */
-export const openCustomizations = (tab?: CustomizationsTab) => customizationsPart.open(tab);
+export const openCustomizations = (tab?: CustomizationsTab) => customizationsOpener(tab);
 
 const MENU_HIDDEN = "The menu bar is hidden. “Toggle Menu Bar” in the command list brings it back.";
 let menuOpener: ((index?: number) => void) | null = null;
@@ -1667,7 +1649,7 @@ async function askCommand() {
 		if (startKey && workspaceKey(curWs) === startKey) return true;
 		return canonical(curWs.root) === canonical(startWs.root);
 	};
-	const { askAbout, codeForQuestion, codeSaid, currentAgentContext } = await agentPiece.load();
+	const { codeForQuestion, codeSaid, currentAgentContext } = await import("./agent/Agent");
 	const code = await codeForQuestion();
 	if (!stillSame()) return;
 	const question = await ask(code ? `Ask the agent about ${codeSaid(code, activePath())}` : `Ask the agent. ${codeSaid(null, null)}.`);

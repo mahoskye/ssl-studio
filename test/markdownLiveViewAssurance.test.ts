@@ -547,8 +547,7 @@ const {
 const { computeMinimalTextChange, cursorsAfter, placeAfter, textChanges } = await import("../src/shared/textChanges");
 const { emitSplitScrollSync, liveEditorAt, onSplitScrollSync, registerLiveEditor, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor, unregisterLiveEditor } = await import("../src/view/editor/liveBridge");
 const { mdOutline, setMdOutline } = await import("../src/view/editor/mdOutline");
-const { keyboardToReader } = await import("../src/view/editor/liveBridge");
-const { MarkdownLiveEditor, selShortcutTitle, shouldOpenReadFind } = await import("../src/view/editor/MarkdownLiveEditor");
+const { keyboardToReader, MarkdownLiveEditor, selShortcutTitle, shouldOpenReadFind } = await import("../src/view/editor/MarkdownLiveEditor");
 const { activeDocIfCurrent, buildTemplaterContext, createWithText, insertCalloutInteractive, insertImageInteractive, newNoteFromTemplate, templatesFolderPath } = await import("../src/view/templater");
 const { applyMinimalModelEdit, Objects, outlineMenuItems } = await import("../src/view/panels/Objects");
 const { recall } = await import("../src/view/graph/canvas");

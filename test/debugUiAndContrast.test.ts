@@ -94,8 +94,7 @@ describe("Debugger & Data Source Runner UI — 27-theme WCAG AA contrast & wirin
 
 		const mainSrc = repoRead("src/view/main.tsx");
 		expect(mainSrc).toContain("syncDebugWorkspace(canonical(workspace.root), workspace.root);");
-		expect(mainSrc.indexOf("void hydrateActiveDebugSession()")).toBeGreaterThan(mainSrc.indexOf("await restoreTabs();"));
-		expect(mainSrc).toContain("\n\tif (workspace) void hydrateActiveDebugSession();");
+		expect(mainSrc).toContain("await restoreTabs();\n\tif (workspace) void hydrateActiveDebugSession();");
 		expect(mainSrc).toContain("flushDebugPersistedState(true)");
 
 		const webSrc = repoRead("src/bun/web.ts");
