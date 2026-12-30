@@ -522,6 +522,8 @@ export class Git {
 	/** Immediate cancel/kill hooks for active spawns so `dispose()` releases hanging stream reads too. */
 	private activeCancels = new Set<() => void>();
 	private disposed = false;
+	/** Whether the folder's path leads out of what is open here (`WorkspaceFiles.astray`): git goes by the path alone, and would work there. */
+	astray: () => boolean = () => false;
 
 	constructor(
 		private readonly root: string,
@@ -584,6 +586,7 @@ export class Git {
 		if (this.disposed) throw new Error("git helper has been disposed.");
 		// Synchronous pre-spawn guard (e.g. read-only / closed-workspace check) runs inside the FIFO queue right before spawning (C3-2).
 		options?.guard?.();
+		if (this.astray()) throw new Error(`“${basename(this.root)}” leads to another place than the folder that was opened. Git does nothing there. Open the project again to work in it.`);
 		const timeoutMs = options?.timeoutMs ?? this.defaultTimeoutMs;
 		const maxStdoutBytes = options?.maxStdoutBytes ?? this.defaultMaxStdoutBytes;
 		const cwd = options?.cwd ?? this.root;

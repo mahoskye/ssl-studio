@@ -619,6 +619,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		let g = gitByRoot.get(key);
 		if (!g) {
 			g = new Git(folder.path);
+			g.astray = () => folder.files.astray;
 			gitByRoot.set(key, g);
 		}
 		return g;

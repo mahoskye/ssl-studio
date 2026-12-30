@@ -3,7 +3,7 @@
 // as soon as the system has room.
 import { afterAll, afterEach, beforeAll, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { createRoot, flush, snapshot } from "solid-js";
@@ -459,6 +459,74 @@ test("[REQ-17] a project folder that was none when it was opened is not followed
 		expect(told()).toEqual([["gauges"], 1]);
 		expect(await read("spring/gauges/Secret.ssl")).toBe("outside the workspace: /spring/gauges/Secret.ssl");
 		expect(await read("spring/Level.ssl")).toBe(':RETURN "spring";\n');
+	} finally {
+		await dispose();
+	}
+});
+
+/** Ways in which a link stands since where a folder stood, on the way that the project's own link leads: how it is opened, and what another program does. */
+const LED_OUT: [string, (at: (name: string) => string, link: (to: string, name: string) => void) => () => void][] = [
+	["the folder that the link leads to", (at, link) => (link("spring", "project"), () => (renameSync(at("spring"), at("was")), link("autumn", "spring")))],
+	["a folder in the middle of the way", (at, link) => (mkdirSync(at("water/deep"), { recursive: true }), cpSync(at("spring"), at("water/deep/spring"), { recursive: true }), link("water/deep/spring", "project"), () => (mkdirSync(at("other")), renameSync(at("autumn"), at("other/spring")), renameSync(at("water/deep"), at("was")), link("other", "water/deep")))],
+	["the folder at the end of two links", (at, link) => (link("spring", "second"), link("second", "project"), () => (renameSync(at("spring"), at("was")), link("autumn", "spring")))],
+	["a folder that another link leads to", (at, link) => (link("spring", "project"), () => (mkdirSync(at("water")), link("autumn", "water/in"), rmSync(at("project"), { force: true }), link("water/in", "project")))],
+	["a folder on the way to where the link leads now", (at, link) => (link("spring", "project"), () => (mkdirSync(at("water")), cpSync(at("autumn"), at("water/spring"), { recursive: true }), link("water", "through"), rmSync(at("project"), { force: true }), link("through/spring", "project")))],
+	["the folder, in other capitals", (at, link) => (link("spring", "project"), () => (renameSync(at("spring"), at("was")), link("autumn", "SPRING"), rmSync(at("project"), { force: true }), link("SPRING", "project")))],
+	["the folder that holds the project's", (at, link) => (mkdirSync(at("water")), renameSync(at("spring"), at("water/project")), link("water", "held"), () => (mkdirSync(at("other")), renameSync(at("autumn"), at("other/project")), renameSync(at("water"), at("was")), link("other", "water")))],
+];
+
+test("[REQ-17] a link that stands since where a real folder was does not lead out of the project, wherever on the way it stands", async () => {
+	for (const [what, opened] of LED_OUT) {
+		const { api, dispose, at, read } = await linked();
+		rmSync(at("project"), { force: true });
+		const then = opened(at, (to, name) => linkFolder(at(to), at(name)));
+		const project = existsSync(at("held")) ? "held/project" : "project";
+		try {
+			await api.openFolder(at(project));
+			expect(await read(`${project}/Level.ssl`)).toBe(':RETURN "spring";\n');
+			expect((await api.gitStatus())?.branch).toBe("spring");
+			then();
+			// It does lead there, or nothing is asked here. A commit would have something to take.
+			expect(readFileSync(at(`${project}/Level.ssl`), "utf8")).toBe(':RETURN "autumn";\n');
+			writeFileSync(at(`${project}/Put.ssl`), "");
+			const git = (...args: string[]) => Bun.spawnSync(["git", "-C", at(project), "-c", "user.name=T", "-c", "user.email=t@example.com", ...args]).stdout.toString().trim();
+			git("add", "Put.ssl");
+			for (let times = 0; times < 2; times++) {
+				await api.watchAgain();
+				expect([what, await read(`${project}/Level.ssl`)]).toEqual([what, `outside the workspace: /${project}/Level.ssl`]);
+				await expect(api.write(at(`${project}/Level.ssl`), "")).rejects.toThrow("outside the workspace");
+				await expect(api.create(at(`${project}/New.ssl`), "file")).rejects.toThrow("outside the workspace");
+				expect(await api.gitCommit("Led out").then(() => "made", () => "refused")).toBe("refused");
+				expect((await api.gitStatus().catch(() => null))?.branch).not.toBe("autumn");
+			}
+			expect([readFileSync(at(`${project}/Level.ssl`), "utf8"), existsSync(at(`${project}/New.ssl`)), git("log", "--format=%s")]).toEqual([':RETURN "autumn";\n', false, "autumn"]);
+		} finally {
+			await dispose();
+		}
+		rmSync(dir, { recursive: true, force: true });
+		mkdirSync(dir);
+	}
+});
+
+test("[REQ-17] each of the links that a project folder was opened by may be turned, also one that another one leads through", async () => {
+	const { api, dispose, at, turn, read } = await linked();
+	try {
+		turn("spring", "second");
+		turn("second");
+		await api.openFolder(at("project"));
+		for (const name of ["autumn", "spring"]) {
+			turn(name, "second");
+			await api.watchAgain();
+			expect(await read("project/Level.ssl")).toBe(`:RETURN "${name}";\n`);
+			expect((await api.gitStatus())?.branch).toBe(name);
+		}
+		// By the first alone, and back to both.
+		turn("autumn");
+		await api.watchAgain();
+		expect(await read("project/Level.ssl")).toBe(':RETURN "autumn";\n');
+		turn("second");
+		await api.watchAgain();
+		expect(await read("project/Level.ssl")).toBe(':RETURN "spring";\n');
 	} finally {
 		await dispose();
 	}
