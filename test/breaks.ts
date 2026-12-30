@@ -31555,6 +31555,17 @@ export const breaks: readonly Break[] = [
 		test: "test/running.tables-shared.test.ts",
 		name: "a long table that comes to the front again shows the rows it showed, also when somebody else added some above them meanwhile",
 	},
+	{
+		task: "write",
+		what: "An embedded picture that is written as code is other text in the page",
+		spec: "working-documents-tickets-and-exports",
+		id: "REQ-20",
+		file: "src/view/projectDocs.ts",
+		find: "const withWikiImgs = replaceOutsideInlineCode(line, (words) =>",
+		replace: "const withWikiImgs = ((all: string, change: (words: string) => string) => change(all))(line, (words) =>",
+		test: "test/running.documents-exports.test.ts",
+		name: "an embedded picture that is written as code is code in the page, and one beside it is a picture",
+	},
 ];
 
 /** A file's text with the break in it. */
