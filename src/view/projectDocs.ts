@@ -35,6 +35,7 @@ import {
 	renderFrontMatterSummaryHtml,
 	SCHEMA_DOC,
 	SQL_DATA,
+	replaceOutsideInlineCode,
 	transformMarkdownFootnotes,
 	type DeploymentManifestRegistry,
 	type DeploymentManifestSql,
@@ -4992,9 +4993,11 @@ export async function renderCleanHtmlForExport(
 			continue;
 		}
 		// Convert Obsidian image embeds `![[diagram.png|400]]` into standard Markdown images so marked + base64 inliner render them cleanly.
-		const withWikiImgs = line.replace(
-			/!\[\[([^[\]|#]+\.(?:png|jpe?g|gif|webp|svg|bmp|ico|avif))(?:\|([^[\]]*))?\]\]/gi,
-			(_, imgPath: string, altOrSize?: string) => `![${altOrSize?.trim() || baseName(imgPath)}](${linkWritten(imgPath.trim())})`,
+		const withWikiImgs = replaceOutsideInlineCode(line, (words) =>
+			words.replace(
+				/!\[\[([^[\]|#]+\.(?:png|jpe?g|gif|webp|svg|bmp|ico|avif))(?:\|([^[\]]*))?\]\]/gi,
+				(_, imgPath: string, altOrSize?: string) => `![${altOrSize?.trim() || baseName(imgPath)}](${linkWritten(imgPath.trim())})`,
+			),
 		);
 		rebuilt.push(withWikiImgs);
 	}

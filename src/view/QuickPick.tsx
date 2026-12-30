@@ -16,7 +16,7 @@ import { Modal } from "./modal";
 import { isPlanPath } from "./plan/model";
 import { fileTier, filterCommands, isScript, matchWords, orderCommands, otherNameFound, rankSymbols } from "./quickRank";
 import { csvColumns, mdSections, planStages, symbols as fileSymbols } from "./panels/Objects";
-import { activeDoc, activePath, canonical, documents, focusEditor, isInsideWorkspace, isPathReadOnly, markdownMode, onWorkspaceFullReset, openAtName, openFile, relativeInWorkspace, revealInFront, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
+import { activeDoc, activePath, canonical, documents, focusEditor, isInsideWorkspace, isPathReadOnly, lspStarts, markdownMode, onWorkspaceFullReset, openAtName, openFile, relativeInWorkspace, revealInFront, setState, state, workspaceFolders, workspaceKey, workspaceResetEpoch } from "./state";
 import { keysWaitFor } from "./typedAhead";
 import { docs, isMarkdown, isTable } from "./project";
 import { csvDelimiterForPath, parseCsv } from "../shared/csv";
@@ -698,7 +698,7 @@ export function createPickerState(getMode: () => PickerOpenMode) {
 			}
 		},
 	);
-	const noServer = () => (state.lsp.state === "starting" ? "The language server is starting." : "The language server is not running.");
+	const noServer = () => (lspStarts() ? "The language server is starting." : "The language server is not running.");
 	/** What the list says when it has no rows: why, and what to do. */
 	const status = () => {
 		if (items().length) return "";

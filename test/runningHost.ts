@@ -42,12 +42,23 @@ async function host() {
 			throw Object.assign(new Error("ENOSPC: no space left on device, watch"), { code: "ENOSPC" });
 		}) as never;
 	// As where it takes long until the language server is started: until the test puts `lsp-may-start` in the base folder.
+	// Once `lsp-dies` is there the one that runs is ended, as by a crash, and the next waits for a new `lsp-may-start`.
 	if (process.env.SSL_STUDIO_HOLDS_LSP) {
 		const { LspProcess } = await import("../src/bun/lsp");
 		const start = LspProcess.prototype.start;
 		LspProcess.prototype.start = async function () {
 			while (!existsSync(join(process.env.SSL_STUDIO_RUNNING!, "lsp-may-start"))) await Bun.sleep(20);
 			start.call(this);
+			const { proc } = this as unknown as { proc?: { kill(signal: string): void } };
+			const dies = join(process.env.SSL_STUDIO_RUNNING!, "lsp-dies");
+			const waits = setInterval(() => {
+				if (!existsSync(dies)) return;
+				clearInterval(waits);
+				rmSync(dies);
+				rmSync(join(process.env.SSL_STUDIO_RUNNING!, "lsp-may-start"));
+				proc?.kill("SIGKILL");
+			}, 20);
+			waits.unref();
 		};
 	}
 	const [port, page, ...folders] = given;

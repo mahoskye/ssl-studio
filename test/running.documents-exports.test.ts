@@ -158,3 +158,14 @@ test("the cells of a registry are in a release as they stand in the file, in the
 		}
 	}
 }));
+
+test("an embedded picture that is written as code is code in the page, and one beside it is a picture", inApp({ ...setUp, files: { ...WELLS, "docs/round.md": lf("# The round", "", "Write `![[mill.png]]` or ``![[mill.png|20]]`` for ![[mill.png|Mill]].", "", "- `a` ![[mill.png|Again]] `b`") } }, async (app) => {
+	await app.open("round.md");
+	await app.command("Export standalone HTML");
+	const file = join(app.base, "downloads", "round.html");
+	await app.until("the browser has written it", () => existsSync(file));
+	const page = readFileSync(file, "utf8");
+	expect(page).toContain("Write <code>![[mill.png]]</code> or <code>![[mill.png|20]]</code> for <img ");
+	expect(page).toMatch(/<code>a<\/code> <img [^>]*alt="Again"[^>]*> <code>b<\/code>/);
+	expect(page.match(/<img /g)).toHaveLength(2);
+}));

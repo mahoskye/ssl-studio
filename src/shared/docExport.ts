@@ -1485,7 +1485,7 @@ export function demoteMarkdownHeadings(markdown: string, minLevel: number): stri
 }
 
 /** Applies `replaceFn` only to segments outside inline backtick code spans of any run length. */
-function replaceOutsideInlineCode(line: string, replaceFn: (segment: string) => string): string {
+export function replaceOutsideInlineCode(line: string, replaceFn: (segment: string) => string): string {
 	let out = "";
 	let plainStart = 0;
 	let i = 0;
