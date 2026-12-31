@@ -652,10 +652,13 @@ export class RunningApp {
 	/** Where to press: the words on a thing (whole, else in part), a selector that begins with `.`, `#`, `[` or `name[`, or a place. */
 	private async at(what: string | Point, dimToo = true): Promise<Point> {
 		if (typeof what !== "string") return what;
+		let number = what;
 		const now = () => this.found<Point>(async () => {
 			const at = await (/^([.#[]|[a-z]+\[)/.test(what)
 				? this.browser.evaluate<any>(`(() => { const all = [...document.querySelectorAll(${JSON.stringify(what)})], el = all.find((it) => it.getClientRects().length); if (!el) return { error: ${JSON.stringify(`Nothing in sight fits ${what}.`)} }; el.scrollIntoView({ block: "nearest" }); const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, dim: el.matches(":disabled") }; })()`)
-				: this.browser.page<any>("find", what));
+				: this.browser.page<any>("find", number));
+			// A list that is drawn anew has other rows with the same words, and a person presses the one that is there.
+			if ("error" in at) number = (await this.lookedUp.get(what)?.()) ?? number;
 			return at.dim && !dimToo ? { error: `Greyed out: ${at.says ?? what}` } : at;
 		});
 		// While the window is still being drawn a thing moves on, and a press would go to what comes to its place.
@@ -688,15 +691,22 @@ export class RunningApp {
 	 * Its words are whole, else it begins with them. Of several, `which` says the one, counted from 1.
 	 */
 	async in(within: string, words: string, which?: number): Promise<string> {
-		const { number } = await this.found<{ number: string }>(async () => {
+		const look = async (): Promise<{ number: string } | { error: string }> => {
 			const things = [...(await this.look(within)).matchAll(/^\[(\d+)\] [\w-]+ "(.*?)"(?: \{(.*?)\})?(?= \(|$)/gm)].map(([, number, name, title]) => ({ number: number!, name: name!, title }));
 			const whole = things.filter(({ name, title }) => [name, title].some((each) => each !== undefined && slashed(each) === slashed(words)));
 			const fit = whole.length ? whole : things.filter(({ name }) => slashed(name).startsWith(slashed(words)));
 			if (which ? fit[which - 1] : fit.length === 1) return fit[(which ?? 1) - 1]!;
 			return { error: `${fit.length} things in ${within} say "${words}"${which ? `, and number ${which} is asked for` : fit.length ? `: ${fit.map(({ name }) => name).join(", ")}. Say which` : ""}.` };
+		};
+		const { number } = await this.found(look);
+		this.lookedUp.set(number, async () => {
+			const found = await look();
+			return "number" in found ? found.number : undefined;
 		});
 		return number;
 	}
+	/** By the number that `in` gave: the same thing looked for again. */
+	private lookedUp = new Map<string, () => Promise<string | undefined>>();
 	/** Where words stand in the text of an open file, a script or a document: to click on them or to rest on them. Only what is in sight. */
 	written(words: string): Promise<Point> {
 		return this.found(() =>

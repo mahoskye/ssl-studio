@@ -20829,14 +20829,14 @@ export const breaks: readonly Break[] = [
 	},
 	{
 		task: "write",
-		what: "Folding a long document asks for its fences anew at every line",
+		what: "Of two notes side by side each is read anew for the fold of every line",
 		spec: "markdown-live-preview-and-inspector",
 		id: "REQ-16",
 		file: "src/view/editor/cmLivePlugin.ts",
 		find: "\tif (entry.fences === undefined) entry.fences = fenced(getDocText(doc));",
 		replace: "\tentry.fences = fenced(getDocText(doc));",
 		test: "test/r4aMarkdownCm6.test.ts",
-		name: "markdownFoldService evaluates all 3,000 lines cleanly without O(N^2) slowdown",
+		name: "two notes side by side are each read once for the folds of all their lines",
 	},
 	{
 		task: "write",
