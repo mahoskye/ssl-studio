@@ -149,7 +149,7 @@ edits the file in the editor, and you save it.
 | Ctrl+O | Open folder |
 | Ctrl+P, Ctrl+T | Go to file, go to symbol |
 | Ctrl+Shift+P, F1 | All commands, the text editor's too |
-| Ctrl+G | Go to a line of the open file |
+| Ctrl+G | Go to a line of the open file (on a Mac Ctrl too: Cmd+G finds the next match) |
 | Ctrl+S, Ctrl+Shift+S, Ctrl+Alt+S | Save (formats the changed procedures), save as, save all |
 | Ctrl+W, Ctrl+Shift+T | Close tab (also Ctrl+F4), reopen the last closed tab |
 | Ctrl+Shift+I | Format the document (also Alt+Shift+F) |
@@ -158,7 +158,7 @@ edits the file in the editor, and you save it.
 | Ctrl+\\ | Split editor |
 | Ctrl+1, Ctrl+0 | Focus the editor, focus the side panel |
 | Ctrl+Shift+B | Blocks view (a plan: its chart; Markdown: rendered) |
-| Ctrl+Shift+G | Call graph |
+| Ctrl+Shift+G | Call graph (on a Mac Ctrl too: Shift+Cmd+G finds the match before) |
 | Ctrl+Shift+F, Ctrl+Shift+E | Show Search, show Explorer |
 | Ctrl+B, Ctrl+J | Side bar, bottom panel |
 | Ctrl+Shift+H | Replace in files |

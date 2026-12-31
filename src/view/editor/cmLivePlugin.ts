@@ -18,7 +18,6 @@ import { headingAnchor } from "../../shared/docTables";
 import { frontMatter } from "../../shared/frontMatter";
 import { closedHtmlCommentSpans, commentBlockHideLines, isStandaloneHtmlComment } from "../../shared/htmlComments";
 import { lineSegments, parseCalloutHeader, parseImageExpression, type ParsedImageSpec } from "../../shared/markdownEdit";
-import { isFenceClose as isMdFenceClose, matchFenceOpen, type FenceOpener } from "../../shared/markdownFences";
 import { parseMarkdownTable, parseTableRaw } from "../../shared/markdownTables";
 import { findInlineMathSpans, HIGHLIGHT, isSentence } from "../../shared/markdownText";
 import { docByName, namedLink } from "../../shared/namedLinks";
@@ -1826,19 +1825,9 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
 		if (/^[ \t]*<details(?:\s[^>]*)?>/i.test(line.text)) {
 			let depth = 0;
 			let endLineNum = -1;
-			let innerFence: FenceOpener | null = null;
 			for (let k = n; k <= state.doc.lines; k++) {
 				const lnText = state.doc.line(k).text;
-				if (!innerFence) {
-					const opened = matchFenceOpen(lnText);
-					if (opened) {
-						innerFence = opened;
-						continue;
-					}
-				} else {
-					if (isMdFenceClose(lnText, innerFence)) innerFence = null;
-					continue;
-				}
+				if (inFence(state.doc.line(k).from)) continue;
 				const opens = lnText.match(/<details(?:\s[^>]*)?>/gi)?.length ?? 0;
 				const closes = lnText.match(/<\/details>/gi)?.length ?? 0;
 				depth += opens - closes;
@@ -2927,19 +2916,10 @@ export const liveInteractionExtension: Extension = [
 				const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 				const defRe = new RegExp(`^[ \\t]{0,3}\\[\\^${escaped}\\]:`);
 				const fmEndLine = frontmatterRange(view.state)?.lines ?? 0;
-				let openFence: FenceOpener | null = null;
+				const fences = getDocFences(view.state.doc);
 				for (let n = fmEndLine + 1; n <= view.state.doc.lines; n++) {
 					const ln = view.state.doc.line(n);
-					if (!openFence) {
-						const opened = matchFenceOpen(ln.text);
-						if (opened) {
-							openFence = opened;
-							continue;
-						}
-					} else {
-						if (isMdFenceClose(ln.text, openFence)) openFence = null;
-						continue;
-					}
+					if (posInRanges(fences, ln.from)) continue;
 					if (defRe.test(ln.text)) {
 						event.preventDefault();
 						const fp = cb?.filePath();
@@ -2960,19 +2940,10 @@ export const liveInteractionExtension: Extension = [
 				const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 				const refRe = new RegExp(`\\[\\^${escaped}\\](?!:)`);
 				const fmEndLine = frontmatterRange(view.state)?.lines ?? 0;
-				let openFence: FenceOpener | null = null;
+				const fences = getDocFences(view.state.doc);
 				for (let n = fmEndLine + 1; n <= view.state.doc.lines; n++) {
 					const ln = view.state.doc.line(n);
-					if (!openFence) {
-						const opened = matchFenceOpen(ln.text);
-						if (opened) {
-							openFence = opened;
-							continue;
-						}
-					} else {
-						if (isMdFenceClose(ln.text, openFence)) openFence = null;
-						continue;
-					}
+					if (posInRanges(fences, ln.from)) continue;
 					const hit = refRe.exec(ln.text);
 					if (hit) {
 						event.preventDefault();

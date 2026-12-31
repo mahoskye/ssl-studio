@@ -6,7 +6,8 @@
 import { csvDelimiterForPath, parseCsv } from "../../shared/csv";
 import { frontMatter, one } from "../../shared/frontMatter";
 import { findHeadingLine } from "../../shared/markdownEdit";
-import { isFenceClose, matchFenceOpen, unclosedFenceIn, type FenceOpener } from "../../shared/markdownFences";
+import { withFenceClosed } from "../../shared/catalog";
+import { codeLines } from "../../shared/markdownCode";
 import { docByName, namedLink } from "../../shared/namedLinks";
 import { baseName, dirName, isInside, relativePath, relativeTo, resolvePath } from "../../shared/paths";
 import { registryTitle, toneOf } from "../../shared/projectDocs";
@@ -144,35 +145,21 @@ function renderCsvPreview(raw: string, path: string, filterTicket?: string): Omi
 	};
 }
 
-/** Closes any unclosed fenced code block left open by slicing a preview to N lines (CommonMark §4.5). */
-function closeDanglingFence(slice: string): string {
-	const open = unclosedFenceIn(slice);
-	return open ? `${slice}\n${open.ch.repeat(open.len)}` : slice;
-}
-
 /** Extracts just the requested heading section (stopping at the next heading of equal or higher level outside fenced code). */
 function sliceHeadingSection(raw: string, startLine: number): string {
 	const lines = raw.split(/\r?\n/);
 	const headingLine = lines[startLine - 1] ?? "";
 	const m = /^\s*(#{1,6})\s+/.exec(headingLine);
 	const level = m ? m[1]!.length : 6;
-	let openFence: FenceOpener | null = null;
+	const inCode = codeLines(raw);
 	let endIdx = lines.length;
 	for (let i = startLine; i < lines.length; i++) {
 		const line = lines[i]!;
-		if (!openFence) {
-			const opened = matchFenceOpen(line);
-			if (opened) {
-				openFence = opened;
-				continue;
-			}
-			const hm = /^#{1,6}(?=\s)/.exec(line.trimStart());
-			if (hm && hm[0].length <= level) {
-				endIdx = i;
-				break;
-			}
-		} else if (isFenceClose(line, openFence)) {
-			openFence = null;
+		if (inCode(i)) continue;
+		const hm = /^#{1,6}(?=\s)/.exec(line.trimStart());
+		if (hm && hm[0].length <= level) {
+			endIdx = i;
+			break;
 		}
 	}
 	return lines.slice(startLine - 1, endIdx).join("\n");
@@ -261,7 +248,7 @@ async function resolveWorkspaceEmbed(inner: string, fromPath: string): Promise<T
 		body = sliceHeadingSection(raw, ln);
 	}
 	const bodyLines = body.split(/\r?\n/);
-	const clipped = closeDanglingFence(bodyLines.slice(0, 40).join("\n"));
+	const clipped = withFenceClosed(bodyLines.slice(0, 40).join("\n"));
 	const fmTitle = one(fm.values.title);
 	const titleBase = fmTitle || baseName(usedPath).replace(/\.(md|markdown)$/i, "");
 	return {
@@ -298,7 +285,7 @@ async function renderMarkdownPreview(
 	const maxLines = options.maxLines ?? 28;
 	const snippetLines = snippet.split(/\r?\n/);
 	const omitted = Math.max(0, snippetLines.length - maxLines);
-	let previewMd = closeDanglingFence(snippetLines.slice(0, maxLines).join("\n"));
+	let previewMd = withFenceClosed(snippetLines.slice(0, maxLines).join("\n"));
 	if (!headingMissing && previewMd.includes("![[")) {
 		const selfKey = options.heading ? `${canonical(path)}#${options.heading.toLowerCase()}` : canonical(path);
 		const visited = new Set(options.visited ?? []);

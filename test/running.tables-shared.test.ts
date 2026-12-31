@@ -199,15 +199,16 @@ test("whoever looks elsewhere in a long table stays there, and in a sorted one t
 	/** The row that is in the middle of what is in sight, by the number in its name. */
 	const inSight = () => app.measure<number>(`(() => { const box = document.querySelector(".table-scroll").getBoundingClientRect(); return Number(document.elementFromPoint(box.left + 100, box.top + box.height / 2).closest("tr")?.querySelector('[data-col="0"]')?.innerText.slice(2)); })()`);
 	let [was, rows] = [0, [...RAIN]];
-	// A little further down, where the row of the cell is drawn still, and far down, where it is not. How high the rows
-	// above are is only guessed there, and guessed anew, which moves what is in sight by some rows.
-	for (const [by, least, off] of [[400, 15, 5], [20000, 300, 40]] as const) {
+	// A little further down, where the row of the cell is drawn still, and far down, where it is not and where how high the
+	// rows above are is only guessed.
+	for (const [by, least] of [[400, 15], [20000, 300]] as const) {
 		await app.measure(`document.querySelector(".table-scroll").scrollTop = ${by}`);
 		await app.until("it is scrolled, and stands still", async () => was === (was = await inSight()) && was > least);
 		rows = [`R-0${by},Snow,0`, ...rows];
 		writeFileSync(app.path("registry/rain.csv"), lines(HEAD, ...rows));
 		await app.sees(`${rows.length} rows`);
-		expect(Math.abs((await inSight()) - was)).toBeLessThan(off);
+		await app.until("it stands still again", async () => was === (await inSight()));
+		expect(await inSight()).toBe(was);
 	}
 	await app.type("Melt");
 	await app.keys("enter", "mod+s");
@@ -221,4 +222,26 @@ test("whoever looks elsewhere in a long table stays there, and in a sorted one t
 	await app.click(cell(4, 2));
 	await writes(app, turned.toSpliced(3, 1), "W-02,W-01,W-05,W-03");
 	await isAt(app, "1 2");
+}));
+
+test("a long table that comes to the front again shows the rows it showed, also when somebody else added some above them meanwhile", inApp({ files: { ...files, "registry/rain.csv": lines(HEAD, ...RAIN) } }, async (app) => {
+	/** The first row that is whole in sight, and how far below the names of the columns it begins. */
+	const inSight = () => app.measure<string>(`(() => { const top = document.querySelector(".table-scroll thead th").getBoundingClientRect().bottom; const row = [...document.querySelectorAll(".table-scroll tbody tr[data-row]")].find((row) => row.getBoundingClientRect().top >= top - 1); return row ? row.querySelector('[data-col="0"]').innerText.trim() + " at " + Math.round(row.getBoundingClientRect().top - top) : ""; })()`);
+	await app.open("rain.csv");
+	await app.click(cell(3, 2));
+	await app.wheel(20000, ".table-scroll");
+	let [was, rows] = ["", [...RAIN]];
+	for (const [by, more] of [[400, 1], [20000, 30], [20000, 0]] as const) {
+		await app.measure(`document.querySelector(".table-scroll").scrollTop = ${by}`);
+		await app.until("it is scrolled, and stands still", async () => was === (was = await inSight()) && !/^(R-1 .*)?$/.test(was));
+		await app.open("wells.csv");
+		await app.sees("5 rows");
+		rows = [...Array.from({ length: more }, (_, i) => `R-0${by}${i},Snow,0`), ...rows];
+		writeFileSync(app.path("registry/rain.csv"), lines(HEAD, ...rows));
+		await app.open("rain.csv");
+		await app.sees(`${rows.length} rows`);
+		let now = "";
+		await app.until("it stands still again", async () => now === (now = await inSight()) && now !== "");
+		expect(now).toBe(was);
+	}
 }));

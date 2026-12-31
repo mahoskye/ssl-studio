@@ -41,6 +41,7 @@ import {
 	READ_MAX_BYTES,
 	resolveRealPath,
 	gitFolderOutside,
+	gitNews,
 	isGitState,
 	shouldIgnoreWatchEvent,
 	WorkspaceFiles,
@@ -325,6 +326,25 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 		expect(shouldIgnoreWatchEvent("change", "src/Visible.ssl")).toBe(false);
 	});
 
+	test("[REQ-01] what the system says twice of a file of git's, or late, is news once: also of the list of stashes, whose own file may be packed away", () => {
+		const at = fresh("git-news");
+		for (const folder of ["refs", "logs/refs"]) mkdirSync(join(at, folder), { recursive: true });
+		const news = gitNews();
+		const says = (name: string) => [news(at, name), news(at, name)];
+		writeFileSync(join(at, "index"), "1");
+		expect(says("index")).toEqual([true, false]);
+		writeFileSync(join(at, "index"), "12");
+		expect(says("index")).toEqual([true, false]);
+		// A list of two, of one, and none.
+		for (const list of ["one\ntwo\n", "one\n"]) {
+			writeFileSync(join(at, "logs/refs/stash"), list);
+			expect(says("refs/stash")).toEqual([true, false]);
+		}
+		rmSync(join(at, "logs/refs/stash"));
+		expect(says("refs/stash")).toEqual([true, false]);
+		expect(says("HEAD.lock")).toEqual([true, true]);
+	});
+
 	test("[REQ-01] what git does in a terminal is told of: in a repository, below its top and in a worktree; its objects and logs are not", async () => {
 		for (const [rel, told] of [[".git/index", true], [".git\\HEAD", true], [".git/refs/tags/v1", true], [".git/MERGE_HEAD", true], ["sub/.git/packed-refs", true], [".git/HEAD.lock", true], [".git/index.lock", false], [".git/objects/aa/bb", false], [".git/logs/HEAD", false], [".git/COMMIT_EDITMSG", false], ["src/HEAD", false], [".git", false]] as const) expect(isGitState(rel)).toBe(told);
 		const top = fresh("git-told");
@@ -358,6 +378,17 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 					git(root, ...args);
 					expect([root, args[0], await wait()]).toEqual([root, args[0], true]);
 				}
+				// A stash is of the whole repository, and dropping one changes nothing but the list of them.
+				for (const text of ["two", "three"]) {
+					writeFileSync(join(root === top ? join(top, "sub") : root, root === tree ? "sub/a.ssl" : "a.ssl"), `${text}\n`);
+					git(root, "stash");
+				}
+				await Bun.sleep(400);
+				for (const which of ["stash@{1}", "stash@{0}"]) {
+					const wait = await heard();
+					git(root, "stash", "drop", "-q", which);
+					expect([root, which, await wait()]).toEqual([root, which, true]);
+				}
 				// To ask git changes nothing: no question leads to the next one.
 				const before = told;
 				await new Git(root).status();
@@ -367,7 +398,7 @@ describe("B5 & B11 [REQ-17][KNOB-08][ERR-12] — watcher own-write suppression, 
 				ws.close();
 			}
 		}
-	});
+	}, 60_000);
 
 	test("watch() emits visible external files while filtering UNLISTED dirs and *.ssl-studio-tmp", async () => {
 		const root = fresh("b5-git-rename");

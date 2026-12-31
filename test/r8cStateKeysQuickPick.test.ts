@@ -310,8 +310,7 @@ mock.module(resolve(import.meta.dir, "../src/view/dialogs.tsx"), () => withBrows
 }));
 
 const { backend, connect, on } = await import("../src/view/backend");
-const { remember } = await import("../src/view/graph/canvas");
-const { packTabs, tabsKey } = await import("../src/view/editor/sessionTabs");
+const { packTabs } = await import("../src/view/editor/sessionTabs");
 const { isInMarkdownTextEditor } = await import("../src/view/editor/liveBridge");
 const { editors } = await import("../src/view/editor/EditorGroup");
 const { session } = await import("../src/view/lsp/session");
@@ -774,18 +773,16 @@ describe("R8C P1 — workspace switch, cancel openFolder, watcher race, recentTa
 		rpcHandler = (method, args) => {
 			if (method === "read" && args[0] === "/ws/deleted.ssl") throw new Error("ENOENT");
 			if (method === "read") return { text: `body:${String(args[0])}`, mtime: 1, encoding: "utf-8" };
+			if (method === "tabsKept" && args[0] === "/ws")
+				return packTabs(
+					[
+						{ tabs: ["/ws/deleted.ssl"], active: "/ws/deleted.ssl" },
+						{ tabs: ["/ws/alive.ssl"], active: "/ws/alive.ssl" },
+					],
+					1,
+				);
 			return null;
 		};
-		remember(
-			tabsKey("/ws"),
-			packTabs(
-				[
-					{ tabs: ["/ws/deleted.ssl"], active: "/ws/deleted.ssl" },
-					{ tabs: ["/ws/alive.ssl"], active: "/ws/alive.ssl" },
-				],
-				1,
-			),
-		);
 		await restoreTabs();
 		expect(state.groups.length).toBe(1);
 		expect(state.groups[0]!.tabs).toEqual(["/ws/alive.ssl"]);

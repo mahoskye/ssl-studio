@@ -9,11 +9,12 @@ import { Git } from "../src/bun/git";
 import { TerminalManager } from "../src/bun/terminal";
 import { handKeyboardToGtkPage, linuxGtk, type Gtk } from "../src/bun/linuxWindow";
 import { macCocoa, titleLater, type Cocoa } from "../src/bun/macWindow";
-import { handKeyboardToPage, type Windowing } from "../src/bun/windowsWindow";
-import { frameAsLeft, rememberWindow } from "../src/bun/window";
+import { handKeyboardToPage, openInColour, type Windowing } from "../src/bun/windowsWindow";
+import { frameAsLeft, keepWindowColour, readWindowColour, rememberWindow } from "../src/bun/window";
 import { WorkspaceFiles } from "../src/bun/workspace";
-import { FIRST_LOOK_SCRIPT, keepFirstLook } from "../src/shared/firstLook";
+import { FIRST_LOOK_SCRIPT, keepFirstLook, tellTrayTo, windowColour } from "../src/shared/firstLook";
 import { lineChanges } from "../src/shared/lineDiff";
+import { allOklchThemes, studioVars } from "../src/shared/oklchTheme";
 import { osWords, shownPath } from "../src/shared/osWords";
 import { plainFileError } from "../src/shared/paths";
 import { menuEntriesFor, OPEN_IN_TERMINAL } from "../src/view/panels/explorerMenu";
@@ -53,6 +54,8 @@ describe("the keyboard goes to the page when the window comes to the front", () 
 	const desk = (state: { front: number; focused: number; page?: number }) => {
 		const given: number[] = [];
 		const on: Windowing = { front: () => state.front, focused: () => state.focused, pageOf: () => state.page ?? 7, give: (page) => void given.push(page), letFront() {},
+		emptyPage() {},
+		under() {},
 			dress() {} };
 		return { given, on };
 	};
@@ -333,6 +336,34 @@ describe("the window's frame before the app is there", () => {
 		// What is no colour is not kept, and what was kept stays.
 		keepFirstLook({ tray: "", panel: "url(x)", line: "#262931", dark: false }, store);
 		expect(open(false)).toEqual(["#15171b", "#1b1d23", "#262931", "dark"]);
+	});
+	test("the window has the tray's colour before there is a page, and is made whatever becomes of that", async () => {
+		const done: unknown[] = [];
+		const windows = { emptyPage: (colour: string) => void done.push(colour), under: (colour: number) => void done.push(colour) };
+		const make = () => (done.push("window"), 7);
+		expect(openInColour(windows, "#15171b", make)).toBe(7);
+		// The browser part is asked before its page is made; Windows has blue first.
+		expect(done.splice(0)).toEqual(["0xff15171b", "window", 0x1b1715]);
+		for (const none of [null, "", "red", "url(x)"]) expect(openInColour(windows, none, make)).toBe(7);
+		expect(openInColour(null, "#15171b", make)).toBe(7);
+		expect(done.splice(0)).toEqual(Array(5).fill("window"));
+		const fails = () => { throw new Error("no such call"); };
+		expect(openInColour({ emptyPage: fails, under: fails }, "#15171b", make)).toBe(7);
+	});
+	test("that colour is told once for each theme, and is there at the next start", async () => {
+		const told: string[] = [];
+		tellTrayTo((tray) => void told.push(tray));
+		try {
+			for (const tray of ["#15171b", "#15171b", "", "#e9ebef"]) keepFirstLook({ tray, panel: "#1b1d23", line: "#262931", dark: true }, store);
+		} finally {
+			tellTrayTo(undefined);
+		}
+		expect(told).toEqual(["#15171b", "#e9ebef"]);
+		expect(allOklchThemes().filter(({ studio }) => !windowColour(studioVars(studio)["--tray-bg"]))).toEqual([]);
+		expect(readWindowColour()).toBeNull();
+		await keepWindowColour("#15171b");
+		await keepWindowColour("url(x)");
+		expect(readWindowColour()).toBe("#15171b");
 	});
 	test("the page draws it without waiting for a style sheet", () => {
 		const page = readFileSync(join(import.meta.dir, "../src/view/index.html"), "utf8");

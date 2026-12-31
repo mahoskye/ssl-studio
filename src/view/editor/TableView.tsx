@@ -899,6 +899,9 @@ function menuPoint(e: MouseEvent, fallbackEl: Element | null): { x: number; y: n
 /** Where a selection of several cells began: it goes from there to the active cell. With `all` it is the whole table as it is shown, whatever cell is the active one. */
 type CellAnchor = { row: number; column: number; all?: boolean };
 
+/** A row that is in sight, and how far below the top of the table's box it stands. */
+type RowInSight = { row: number; top: number };
+
 /** Where one was in a table, and which of its rows and columns one had made it show. Its cell and its scroll are of the text it had. */
 type TablePlace = {
 	columns: string;
@@ -913,6 +916,9 @@ type TablePlace = {
 	anchor: CellAnchor | null;
 	top: number;
 	left: number;
+	/** The rows that were in sight, and how high its rows were. */
+	inSight: RowInSight[];
+	heights: Map<number, number>;
 	/** What it said then, by which its rows are found again. */
 	text: string;
 	was: Cell[][];
@@ -1010,7 +1016,7 @@ export function TableView(props: { path: string; group?: number }) {
 		const curAlt = model.getAlternativeVersionId();
 		lastAltVersion = curAlt;
 		const before = table().rows;
-		const others = isOfSomebodyElse(model, change) ? { names: keyColumns(), shown: shownRows() } : null;
+		const others = isOfSomebodyElse(model, change) ? { names: keyColumns(), shown: shownRows(), inSight: rowsInSight() } : null;
 		const next = model.getValue();
 		setText(next);
 		// The text changed under an open cell editor, and not by that editor's own commit: the file was reloaded from
@@ -1040,8 +1046,12 @@ export function TableView(props: { path: string; group?: number }) {
 		if (columnsMoved) moveCheckedColumn(columnsMoved);
 		const after = parseCurrentCsv(next).rows;
 		const count = after.length;
+		if (others) {
+			const now = rowsAfter(before, after, others.names);
+			keepInSight(others.inSight, now.nowAt);
+			return goAlong(now, others.shown);
+		}
 		if (count !== before.length) clearRowHeights();
-		if (others) return goAlong(rowsAfter(before, after, others.names), others.shown);
 		const cur = current();
 		if (cur !== null && cur >= count) setCurrent(count > 0 ? count - 1 : null);
 	});
@@ -1205,6 +1215,44 @@ export function TableView(props: { path: string; group?: number }) {
 			}
 		} else wasThere ??= { row: cell.row, column: cell.column };
 		setActiveCell({ ...cell, row });
+	};
+	/** The rows in sight and how far down each stands, or none in a table that is at its top: there it stays. */
+	const rowsInSight = (): RowInSight[] => {
+		if (!scrollEl?.scrollTop || !body) return [];
+		const box = scrollEl.getBoundingClientRect().top;
+		const from = box + (headRow?.offsetHeight ?? 0);
+		return [...body.querySelectorAll<HTMLElement>("tr[data-row]")]
+			.map((row) => ({ row: Number(row.dataset.row), top: row.getBoundingClientRect().top, bottom: row.getBoundingClientRect().bottom }))
+			.filter(({ top, bottom }) => bottom > from && top < from + scrollEl!.clientHeight)
+			.map(({ row, top }) => ({ row, top: top - box }));
+	};
+	/**
+	 * Somebody else wrote the file: what is in sight stays where it is, whatever came or went above it. The heights that were
+	 * measured go along with their rows. Without them the rows above were guessed anew, and the table moved by a dozen rows.
+	 */
+	const keepInSight = (inSight: readonly RowInSight[], nowAt: (row: number) => number | null) => {
+		const heights = [...rowHeights].map(([row, height]) => [row < 0 ? null : nowAt(row), height] as const);
+		rowHeights.clear();
+		for (const [row, height] of heights) if (row !== null) rowHeights.set(row, height);
+		setRowHeightVer((v) => v + 1);
+		const kept = inSight.find(({ row }) => nowAt(row) !== null);
+		if (!kept) return;
+		const row = nowAt(kept.row)!;
+		queueMicrotask(() => {
+			if (disposed || !scrollEl) return;
+			flush();
+			const to = (top: number) => {
+				scrollEl!.scrollTop = top;
+				setScrollTop(scrollEl!.scrollTop);
+				flush();
+			};
+			const drawn = () => body?.querySelector<HTMLElement>(`tr[data-row="${row}"]`);
+			const at = visEntryIdxForRow(row);
+			if (at < 0) return;
+			if (!drawn()) to(virtualWindow().offsets[at] ?? 0);
+			const tr = drawn();
+			if (tr) to(scrollEl.scrollTop + tr.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top - kept.top);
+		});
 	};
 	const shownRows = () => displayRows().map(({ index }) => index);
 	const isCellSelected = (row: number, col: number) => {
@@ -1480,6 +1528,8 @@ export function TableView(props: { path: string; group?: number }) {
 			anchor: cellAnchor(),
 			top: scrollEl?.scrollTop ?? 0,
 			left: scrollEl?.scrollLeft ?? 0,
+			inSight: rowsInSight(),
+			heights: new Map(rowHeights),
 			text: text(),
 			was: table().rows,
 			names: keyColumns(),
@@ -1567,10 +1617,14 @@ export function TableView(props: { path: string; group?: number }) {
 		setActiveCell(place.cell);
 		setCellAnchor(place.anchor);
 		flush();
-		if (text() !== place.text) goAlong(rowsAfter(place.was, table().rows, place.names), place.shown);
+		const now = text() === place.text ? null : rowsAfter(place.was, table().rows, place.names);
+		if (now) goAlong(now, place.shown);
+		for (const [row, height] of place.heights) rowHeights.set(row, height);
 		flush();
 		scrollEl?.scrollTo({ top: place.top, left: place.left });
 		setScrollTop(place.top);
+		// By its rows and not by how far it was scrolled: others may have come above them meanwhile.
+		keepInSight(place.inSight, now?.nowAt ?? ((row) => row));
 		// The same table in the other half was there first, and this one goes on from it.
 		queueMicrotask(keyboardToCell);
 	};

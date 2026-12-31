@@ -132,3 +132,40 @@ test("a document is exported as one page that needs nothing beside it, and its t
 	expect(app.disk("docs/round.md")).toBe(round);
 	expect(existsSync(app.path("docs/exports"))).toBe(false);
 }));
+
+test("the cells of a registry are in a release as they stand in the file, in the page and in Word", inApp({ files: { ...WELLS, "docs/registries/settings.csv": 'setting,value,default,ticket,note\nFILE_PATTERN,*.csv,*.*,WL-7,"use <site> then ==*-01==, see `x`"\nSHARE,\\\\gauges\\in,&lt;,WL-7,"$x$ and #tag, [[WL-7]], http://a.example/x_y_z"\n<none>,[ ] OPEN,~~old~~,WL-7,<b>\n' } }, async (app) => {
+	const cells = [
+		"FILE_PATTERN — value: *.csv; default: *.*; ticket: WL-7; note: use <site> then ==*-01==, see `x`",
+		"SHARE — value: \\\\gauges\\in; default: &lt;; ticket: WL-7; note: $x$ and #tag, [[WL-7]], http://a.example/x_y_z",
+		"<none> — value: [ ] OPEN; default: ~~old~~; ticket: WL-7; note: <b>",
+	];
+	const words = (html: string) => html.replace(/<[^>]*>/g, "").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&apos;", "'").replaceAll("&amp;", "&").trim();
+	for (const [command, name] of [["Export ticket release packet", "release-packet"], ["Export deployment / transport manifest", "deployment-manifest"]] as const) {
+		for (const [format, ending] of [["HTML", "html"], ["Word", "docx"]] as const) {
+			await app.open("WL-7.md");
+			await app.command(command);
+			await app.sees(/option/, "[role=dialog]");
+			await app.type(format);
+			await app.keys("enter");
+			if (format === "Word") {
+				await app.sees('combobox "File name"');
+				await app.keys("enter");
+			}
+			const file = format === "Word" ? app.path(`docs/exports/WL-7-${name}.docx`) : join(app.base, "downloads", `WL-7-${name}.html`);
+			await app.until(`${name}.${ending} is written`, () => existsSync(file));
+			const said = ending === "docx" ? paragraphs(unpacked(file).get("word/document.xml")!.toString()).map((each) => words(each).replace(/^•\s*/, "")) : [...readFileSync(file, "utf8").matchAll(/<li[^>]*>(.*?)<\/li>/gs)].map(([, one]) => words(one!));
+			for (const cell of cells) expect(said).toContain(cell);
+		}
+	}
+}));
+
+test("an embedded picture that is written as code is code in the page, and one beside it is a picture", inApp({ ...setUp, files: { ...WELLS, "docs/round.md": lf("# The round", "", "Write `![[mill.png]]` or ``![[mill.png|20]]`` for ![[mill.png|Mill]].", "", "- `a` ![[mill.png|Again]] `b`") } }, async (app) => {
+	await app.open("round.md");
+	await app.command("Export standalone HTML");
+	const file = join(app.base, "downloads", "round.html");
+	await app.until("the browser has written it", () => existsSync(file));
+	const page = readFileSync(file, "utf8");
+	expect(page).toContain("Write <code>![[mill.png]]</code> or <code>![[mill.png|20]]</code> for <img ");
+	expect(page).toMatch(/<code>a<\/code> <img [^>]*alt="Again"[^>]*> <code>b<\/code>/);
+	expect(page.match(/<img /g)).toHaveLength(2);
+}));

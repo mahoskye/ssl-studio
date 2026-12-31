@@ -7,7 +7,19 @@ export type FirstLook = { tray: string; panel: string; line: string; dark: boole
 
 const colour = (v: unknown): v is string => typeof v === "string" && /^(#[0-9a-f]{3,8}|(rgba?|oklch|oklab|color)\([\w\s.,%/-]+\))$/i.test(v);
 
+let toldTray = "";
+let tell: ((tray: string) => void) | undefined;
+/** Who else is told the colour of the tray: the desktop app, whose window is there before any page is (ADR 0136). */
+export const tellTrayTo = (hear: ((tray: string) => void) | undefined) => ((toldTray = ""), (tell = hear));
+
+/** A colour as Windows takes it for a window, red first, or null for what is none. It has no use for an opacity. */
+export function windowColour(value: unknown): [red: number, green: number, blue: number] | null {
+	const hex = typeof value === "string" && /^#([0-9a-f]{6})([0-9a-f]{2})?$/i.exec(value)?.[1];
+	return hex ? [0, 2, 4].map((at) => Number.parseInt(hex.slice(at, at + 2), 16)) as [number, number, number] : null;
+}
+
 export function keepFirstLook(look: FirstLook, store: Pick<Storage, "setItem"> | undefined = globalThis.localStorage): void {
+	if (tell && look.tray !== toldTray && windowColour(look.tray)) tell((toldTray = look.tray));
 	try {
 		if ([look.tray, look.panel, look.line].every(colour)) store?.setItem(KEY, JSON.stringify(look));
 	} catch {

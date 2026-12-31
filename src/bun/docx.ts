@@ -15,7 +15,7 @@ import { localDay } from "../shared/dates";
 import { imageType } from "../shared/fileKind";
 import { frontMatter, one } from "../shared/frontMatter";
 import { linkAddress } from "../shared/htmlToMarkdown";
-import { exportedFence } from "../shared/markdownFences";
+import { codeLines, linesAndCode, linesFrom, quoteAt, type WrittenLines } from "../shared/markdownCode";
 import { formulaFromWord } from "../shared/wordFormula";
 import { isGitMetadataPath, isPathInsideRoot, resolveRealPath } from "./workspace";
 
@@ -1232,7 +1232,7 @@ const boxStyle = (ctx: DocxContext, box: "Code" | "Callout", of: string, fold: k
 	return boxStyleId(name);
 };
 
-function calloutBox(kind: string, fold: keyof typeof FOLDS, title: string, bodyLines: string[], ctx: DocxContext): string {
+function calloutBox(kind: string, fold: keyof typeof FOLDS, title: string, bodyLines: WrittenLines, ctx: DocxContext): string {
 	const k = kind.toLowerCase();
 	let border = "2563EB";
 	let fill = "EFF6FF";
@@ -1252,7 +1252,7 @@ function calloutBox(kind: string, fold: keyof typeof FOLDS, title: string, bodyL
 }
 
 /** Ordinary `> blockquote`: clean left-bordered muted paragraphs (never a blue "Note" callout). */
-function blockquoteXml(bodyLines: string[], ctx: DocxContext): string {
+function blockquoteXml(bodyLines: WrittenLines, ctx: DocxContext): string {
 	const quotePPr = `<w:pBdr><w:left w:val="single" w:sz="18" w:space="12" w:color="94A3B8"/></w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="F8FAFC"/><w:ind w:left="360" w:right="180"/>`;
 	const inner = renderMarkdownBlocks(bodyLines, ctx, {
 		compact: true,
@@ -1366,23 +1366,10 @@ function tableXml(headers: string[], rows: string[][], ctx: DocxContext, compact
 function extractFootnoteDefs(lines: string[]): { bodyLines: string[]; footnotes: Map<string, string> } {
 	const footnotes = new Map<string, string>();
 	const bodyLines: string[] = [];
-	let fenceChar = "";
-	let fenceLen = 0;
+	const inCode = codeLines(lines.join("\n"));
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i]!;
-		const f = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
-		if (f) {
-			if (!fenceChar) {
-				fenceChar = f[1]![0]!;
-				fenceLen = f[1]!.length;
-			} else if (f[1]![0] === fenceChar && f[1]!.length >= fenceLen && /^[ \t]*$/.test(line.slice(f[0].length))) {
-				fenceChar = "";
-				fenceLen = 0;
-			}
-			bodyLines.push(line);
-			continue;
-		}
-		if (fenceChar) {
+		if (inCode(i)) {
 			bodyLines.push(line);
 			continue;
 		}
@@ -1416,7 +1403,8 @@ const MAX_LIST_START = 32767;
  */
 const MAX_ORDERED_LISTS = 2000;
 
-function renderMarkdownBlocks(lines: string[], ctx: DocxContext, opts: RenderBlockOptions = {}): string[] {
+function renderMarkdownBlocks(written: WrittenLines, ctx: DocxContext, opts: RenderBlockOptions = {}): string[] {
+	const { lines, code: codeAt } = written;
 	const blocks: string[] = [];
 	const quotePPr = opts.quotePPr ?? "";
 	const quotePPrNoInd = quotePPr.replace(/<w:ind\b[^>]*\/>/g, "");
@@ -1501,20 +1489,20 @@ function renderMarkdownBlocks(lines: string[], ctx: DocxContext, opts: RenderBlo
 			blocks.push(mathDisplayBlock(mathLines));
 			continue;
 		}
+		// Callout block `> [!type] Title`, or an ordinary quote (muted left-bordered, NEVER a blue "Note" callout)
+		const quote = quoteAt(written, i);
+		if (quote) {
+			const callout = /^[ \t]*\[!([A-Za-z0-9_-]+)\]([+-]?)[ \t]*(.*)$/.exec(quote.lines[0]!);
+			if (callout) blocks.push(calloutBox(callout[1]!, callout[2] as keyof typeof FOLDS, callout[3]!.trim() || callout[1]!, linesFrom(quote, 1), ctx));
+			else blocks.push(blockquoteXml(quote, ctx));
+			i = quote.next;
+			continue;
+		}
 		// Fenced code block (including Mermaid PNG embedding!)
-		const fence = exportedFence(line);
-		if (fence) {
-			const { delim, len, lang } = fence;
-			i++;
-			const code: string[] = [];
-			while (i < lines.length) {
-				if (new RegExp(`^[ \\t]{0,3}${delim}{${len},}[ \\t]*$`).test(lines[i]!)) {
-					i++;
-					break;
-				}
-				code.push(lines[i]!);
-				i++;
-			}
+		const block = codeAt.get(i);
+		if (block) {
+			const { code, lang } = block;
+			i = block.last + 1;
 			if (lang === "mermaid" || lang === "mmd") {
 				const drawing = ctx.embedMermaid(code.join("\n"));
 				if (drawing) {
@@ -1523,31 +1511,6 @@ function renderMarkdownBlocks(lines: string[], ctx: DocxContext, opts: RenderBlo
 				}
 			}
 			blocks.push(codeBox(code, ctx, lang, opts.compact ? 8800 : 9360));
-			continue;
-		}
-		// Callout block `> [!type] Title`
-		const callout = /^[ \t]{0,3}>[ \t]*\[!([A-Za-z0-9_-]+)\]([+-]?)[ \t]*(.*)$/.exec(line);
-		if (callout) {
-			const kind = callout[1]!;
-			const title = callout[3]!.trim() || kind;
-			i++;
-			const body: string[] = [];
-			while (i < lines.length && /^[ \t]{0,3}>/.test(lines[i]!)) {
-				body.push(lines[i]!.replace(/^[ \t]{0,3}>[ \t]?/, ""));
-				i++;
-			}
-			blocks.push(calloutBox(kind, callout[2] as keyof typeof FOLDS, title, body, ctx));
-			continue;
-		}
-		// Ordinary blockquote `> ...` (muted left-bordered, NEVER a blue "Note" callout)
-		if (/^[ \t]{0,3}>/.test(line)) {
-			const body: string[] = [line.replace(/^[ \t]{0,3}>[ \t]?/, "")];
-			i++;
-			while (i < lines.length && /^[ \t]{0,3}>/.test(lines[i]!)) {
-				body.push(lines[i]!.replace(/^[ \t]{0,3}>[ \t]?/, ""));
-				i++;
-			}
-			blocks.push(blockquoteXml(body, ctx));
 			continue;
 		}
 		// Pipe table
@@ -1707,7 +1670,8 @@ function renderMarkdownBlocks(lines: string[], ctx: DocxContext, opts: RenderBlo
 		while (
 			i < lines.length &&
 			lines[i]!.trim() &&
-			!/^[ \t]{0,3}(?:#{1,6}\s|>|`{3,}|~{3,}|\$\$|[-*+]\s|\d+\.\s|<!--)/.test(lines[i]!) &&
+			!codeAt.has(i) &&
+			!/^[ \t]{0,3}(?:#{1,6}\s|>|\$\$|[-*+]\s|\d+\.\s|<!--)/.test(lines[i]!) &&
 			!/^[ \t]*(?:!\[[^\]]*\]\([^)]+\)|!\[\[[^[\]]+\]\])[ \t]*$/.test(lines[i]!) &&
 			!(lines[i]!.includes("|") && i + 1 < lines.length && /^[ \t]*\|?[ \t:|-]+\|[ \t:|-]*$/.test(lines[i + 1]!))
 		) {
@@ -1917,7 +1881,7 @@ export function markdownToDocx(options: DocxBuildOptions): Uint8Array {
 		blocks.push(buildTocBlockXml());
 	}
 
-	blocks.push(...renderMarkdownBlocks(bodyLines, ctx));
+	blocks.push(...renderMarkdownBlocks(linesAndCode(bodyLines.join("\n")), ctx));
 
 	// Render GFM footnote definitions at the bottom when present.
 	if (ctx.footnotes.size > 0) {

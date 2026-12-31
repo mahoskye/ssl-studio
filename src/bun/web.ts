@@ -8,10 +8,11 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import type { ServerWebSocket } from "bun";
-import type { BackendEvents, Call, LspState, Push, Reply } from "../shared/protocol";
+import { IN_SETTINGS, type BackendEvents, type Call, type KeptText, type LspState, type Push, type Reply } from "../shared/protocol";
 import { redactSecrets } from "../shared/redact";
 import { createBackend, dispatch } from "./backend";
 import { fileKey } from "./workspace";
+import { TabTexts } from "./tabTexts";
 
 const MAX_WS_PAYLOAD = 32 * 1024 * 1024;
 export const HTML_CSP =
@@ -399,6 +400,14 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 		if (only) return void post(only, text);
 		for (const outbox of sockets.values()) outbox.send(text);
 	};
+	/** The unsaved text of each tab. One that was copied by hand has the same documents, and the app keeps one text for each. */
+	const texts = new TabTexts<ServerWebSocket<unknown>>(
+		(path, tabs) => {
+			const text = `${path.split(/[\\/:]/).at(-1)} has unsaved text in two tabs of the browser. Only the text typed in last is kept if SSL Studio closes: save it in one tab, and the other's is kept from then on.`;
+			for (const tab of tabs) push("notice", { kind: "error", text }, tab);
+		},
+		(path) => (/^(untitled|settings):/.test(path) ? path : fileKey(path)),
+	);
 	let stopFn: (() => void) | undefined;
 
 	const backend = createBackend(
@@ -558,6 +567,7 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 				lspRoutes.forget(ws);
 				forgetOwner(ws);
 				reapTabTerminals(ws);
+				texts.closed(ws);
 				// Give a reloading browser tab a fresh LSP process and stop any orphaned debug/terminal subprocesses.
 				if (sockets.size === 0) {
 					terminalOwner.clear();
@@ -603,6 +613,10 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 					if (text === null) reply = { id: call.id };
 					else args = [text, ...args.slice(1)];
 				}
+				if (call.method === "unsavedKeep" && Array.isArray(args[1]) && Array.isArray(args[2])) {
+					const { keep, drop } = texts.keep(ws, args[1], args[2]);
+					args = [args[0], keep, drop];
+				}
 				const callCtx: CallContext = { ws, token: Symbol("call"), sessionId: null };
 				let trackedSession: string | null = null;
 				if (call.method === "agent" && args[0] === "ask") {
@@ -645,6 +659,9 @@ export function startWebHost(options?: { port?: number; dist?: string; folder?: 
 				}
 				try {
 					reply ??= { id: call.id, result: await calling.run(callCtx, () => dispatch(backend.api, call.method, args)) };
+					if (call.method === "unsavedKept" && !reply.error) texts.given(ws, reply.result as KeptText[]);
+					// Another folder has documents of its own, and an "Untitled-1" there is another. What is typed in Settings stays.
+					if (isFullWsSwitch && !reply.error) texts.forget((path) => path.startsWith(IN_SETTINGS));
 					if (call.method === "terminalList" && !reply.error && Array.isArray(reply.result)) {
 						reply = {
 							id: call.id,

@@ -201,3 +201,11 @@ export function findInlineMathSpans(text: string): InlineMathSpan[] {
 	}
 	return spans;
 }
+
+/** Text between backticks enough to hold it: one more than its longest run of them, and room where it begins or ends with one. */
+export function codeSpan(text: string): string {
+	if (!text) return "";
+	const fence = "`".repeat(1 + Array.from(text.matchAll(/`+/g)).reduce((most, m) => Math.max(most, m[0].length), 0));
+	const room = /^`|`$/.test(text) ? " " : "";
+	return `${fence}${room}${text}${room}${fence}`;
+}

@@ -22,6 +22,7 @@ import { clearRecent, foldersKeptWith, keepFoldersWith, recent, removeRecent, Se
 import { CustomizationsStore } from "./customizations";
 import { findLsp, findOpencode, sslFunctions, strictFindings } from "./tools";
 import { dirs } from "./paths";
+import { keepWindowColour } from "./window";
 import { browse, leadsTo, newFolderOutside, places, thereAlready, writeOutside } from "./places";
 import { foldersToHold, OpenFolders, openElsewhere, servedElsewhere } from "./openFolders";
 import { Unsaved, UnsavedPathError, unsavedNotKept } from "./unsaved";
@@ -312,6 +313,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 	const restricted = () => host.kind === "browser" || Boolean(host.restrictPaths) || Boolean(host.isWebHost);
 
 	const emitLspState = (state: LspState) => {
+		if (state.state === "starting" && lspState.state === "starting") return;
 		lspState = state;
 		host.emit("lspState", state);
 	};
@@ -617,6 +619,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		let g = gitByRoot.get(key);
 		if (!g) {
 			g = new Git(folder.path);
+			g.astray = () => folder.files.astray;
 			gitByRoot.set(key, g);
 		}
 		return g;
@@ -954,6 +957,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			wasOpenRoots.set(fileKey(realOrResolved(r)), rEntry);
 		}
 	};
+	const wasOpen = (root: unknown) =>
+		typeof root === "string" && root ? (wasOpenRoots.get(root) ?? wasOpenRoots.get(fileKey(root)) ?? wasOpenRoots.get(fileKey(realOrResolved(root)))) : undefined;
 	/**
 	 * What keeping unsaved text last failed with; null while it works. While it fails, the window is not let go
 	 * over a view that does not answer, and the person is told once for a cause, not at every key.
@@ -1019,19 +1024,25 @@ export function createBackend(host: Host, initial?: string | string[]) {
 		prevDebugStore?.close();
 		prevLsp?.stop();
 		if (prevLsp || lspState.state !== "stopped") emitLspState({ state: "stopped" });
+		// From here on it is on its way: it is only looked for first, which takes a second on a slow machine.
+		emitLspState({ state: "starting" });
 		if (prevWs) {
 			terminals.disposeAll();
 		}
 
 		const isStale = () => disposed || seq !== openSeq;
-		nextWs.watch((changed) => {
-			if (!isStale()) host.emit("fileChanged", { path: changed });
+		nextWs.watch((changed, folder) => {
+			if (!isStale()) host.emit("fileChanged", { path: changed, ...(folder ? { folder } : {}) });
 		}, () => {
 			if (!isStale()) host.emit("gitChanged", { outside: true });
 		}, () => {
 			if (!isStale()) host.emit("unwatched", { folders: nextWs.unwatched });
 		}, (folders) => {
 			if (isStale()) return;
+			// One that is a link may be another folder of the disk now, with a history and unsaved text of its own.
+			reconcileFolderMaps(nextWs);
+			holdOnly(nextWs);
+			void haveOwn(foldersToHold(nextWs.folders, nextWs.root));
 			for (const path of folders) host.emit("folderReplaced", { path });
 			// Told to forget the folder and to read it again, the language server forgets the open scripts in it, and while it reads
 			// it renames in the files that it has read so far. One that starts knows all afterwards, and until then it refuses.
@@ -2341,6 +2352,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			askedToClose = 0;
 			typing = held === true;
 		},
+		windowColour: (tray) => keepWindowColour(tray),
 		closeWindow: async () => {
 			closing = true;
 			unsaved = 0;
@@ -2352,9 +2364,7 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			const allowed =
 				root === IN_SETTINGS
 					? { primary: dirs.config, roots: [dirs.config] }
-					: typeof root === "string" && root
-						? (wasOpenRoots.get(root) ?? wasOpenRoots.get(fileKey(root)) ?? wasOpenRoots.get(fileKey(realOrResolved(root))))
-						: undefined;
+					: wasOpen(root);
 			if (!allowed?.roots.length) {
 				throw new Error(`unsaved text is kept only for a folder that was opened here: ${String(root)}`);
 			}
@@ -2479,6 +2489,15 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				}
 			}
 			return out;
+		},
+		tabsKeep: async (key, tabs) => {
+			if (!wasOpen(key)) throw new Error(`tabs are kept only for a workspace that was opened here: ${String(key)}`);
+			if (typeof tabs !== "string") throw new Error("the tabs to be kept are not text");
+			await kept.keepTabs(key, tabs);
+		},
+		tabsKept: async (key) => {
+			if (!wasOpen(key)) throw new Error(`tabs are kept only for a workspace that was opened here: ${String(key)}`);
+			return kept.tabs(key);
 		},
 		docs: async (options) => {
 			const ws = need();
@@ -3101,7 +3120,11 @@ export function createBackend(host: Host, initial?: string | string[]) {
 				prev.stop();
 				emitLspState({ state: "stopped" });
 			}
-			const { lsp: status } = await loadInfo();
+			if (workspace) emitLspState({ state: "starting" });
+			const { lsp: status } = await loadInfo().catch((e) => {
+				if (!isStale()) emitLspState({ state: "stopped" });
+				throw e;
+			});
 			if (isStale() || !workspace) return;
 			if (!status.ok || !status.path) {
 				emitLspState({ state: "failed", message: status.message });

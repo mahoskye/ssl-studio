@@ -144,7 +144,7 @@ describe("Debugger & Data Source Runner UI — 27-theme WCAG AA contrast & wirin
 		expect(debugPanelSrc).not.toContain("onCleanup(");
 		expect(debugPanelSrc).toContain("untrack");
 		expect(debugPanelSrc).toContain("const prevRows = untrack(params);");
-		expect(debugPanelSrc).toContain("() => [targetPath(), targetKind(), symbolsReady(), procedures(), topLevelParams()] as const,");
+		expect(debugPanelSrc).toContain("() => [targetPath(), targetKind(), symbolsReady() && codeKnown(), procedures(), runsWhole()] as const,");
 		expect(debugPanelSrc).toContain("const revision = isInactivePinnedSsl ? (isOpen ? docEditTick() : state.treeVersion) : 0;");
 		expect(debugPanelSrc).toContain("await session.scratchSymbols(res.text)");
 		expect(debugPanelSrc).toContain("symbolsReadyPath");

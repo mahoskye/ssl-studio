@@ -16,7 +16,7 @@ if (process.argv.includes("--local-sql-worker")) {
 	process.exit(0);
 }
 
-const [{ default: Electrobun, BrowserView, BrowserWindow, Screen, Utils }, { broughtToFront, createBackend, dispatch }, { MultiWindowCoordinator }, { fitWindow, frameAsLeft, readLeftWindow, rememberWindow }, { recent }, { handKeyboardToPage, windowsWindowing }, { handKeyboardToGtkPage, linuxGtk }, { macCocoa, titleLater }] = await Promise.all([
+const [{ default: Electrobun, BrowserView, BrowserWindow, Screen, Utils }, { broughtToFront, createBackend, dispatch }, { MultiWindowCoordinator }, { fitWindow, frameAsLeft, readLeftWindow, readWindowColour, rememberWindow }, { recent }, { handKeyboardToPage, openInColour, windowsWindowing }, { handKeyboardToGtkPage, linuxGtk }, { macCocoa, titleLater }] = await Promise.all([
 	import("electrobun/main"),
 	import("./backend"),
 	import("./multiWindow"),
@@ -173,13 +173,13 @@ function spawnWindow(target?: string | string[]) {
 				y: Math.min(baseFrame.y + cascade, Math.max(workArea.y, workArea.y + workArea.height - baseFrame.height)),
 			};
 
-	const window = new BrowserWindow({
+	const window = openInColour(windowing, readWindowColour(), () => new BrowserWindow({
 		title: "SSL Studio",
 		url: "views://main/index.html",
 		preload: FIRST_LOOK_SCRIPT,
 		rpc,
 		frame,
-	});
+	}));
 	windowRef = window;
 	rpcReady = true;
 	// A second window is given its own place, and only the first is put back full screen.

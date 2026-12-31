@@ -50,6 +50,7 @@ import { lineChanges } from "../shared/lineDiff";
 import { localDay } from "../shared/dates";
 import { baseName, dirName, hasDotGitSegment, isInside, joinPath, relativePath, relativeTo } from "../shared/paths";
 import { defaultLayout, type DocFile, type GitBranchesResult, type GitGraphCommit, type GitMergeHow, type GitStashResult, type Settings, type SettingsPatch } from "../shared/protocol";
+import { codeBlocks } from "../shared/markdownCode";
 import { EDITOR_CHORD_WAIT, formatRecentFileItem, formatRecentFolderItem, menuForLetter, ON_THE_TEXT, replaceErDiagramBlock, shouldLetEditorHandleKey, startsEditorChord } from "../shared/menuBar";
 import { byName } from "../shared/nameOrder";
 import { isWorkspaceFilePath } from "../shared/workspaceFile";
@@ -97,6 +98,7 @@ import { activeBlocksView } from "./blocks/blocksBridge";
 import { insertCalloutInteractive, insertImageInteractive, insertMarkdownTemplate, manageTemplates, newNoteFromTemplate } from "./templater";
 import { defaultKeysForPlatform, displayKeyForPlatform, editorKeyLeft, effectiveKeys, isMacPlatform, isModifierKey, keyNamesByLetter, keyNamesForPlatform, keysOf, type KeyPress } from "./keys";
 import { anyMenuOpen, modalOpen, setFocusFallback, setPaletteKeys } from "./modal";
+import { keysWaitForList, keysWaitForOpened, keysWaitOn, setTypedAhead } from "./typedAhead";
 import { noteUsed } from "./quickRank";
 import { clampScale, stepScale, UI_SCALE } from "./uiScale";
 import {
@@ -135,6 +137,7 @@ import {
 	nextTab,
 	mentionDone,
 	notify,
+	lspStarts,
 	notifyServerDown,
 	openFile,
 	openFolder,
@@ -195,7 +198,7 @@ const activePathNow = () => {
  * the quieter second line that explains it. `names` are other names it is looked for under: VS Code's, where ours is
  * called something else, and the one it had here before. The command list finds it by them.
  */
-export type Command = { id: string; label: string; detail?: string; names?: string[]; run: () => void };
+export type Command = { id: string; label: string; detail?: string; names?: string[]; /** Gives a promise where it takes its time. */ run: () => unknown };
 
 const toggle = (key: "bottom") => {
 	const cur = snapshot(state);
@@ -285,7 +288,8 @@ const goToBelow = (view: keyof typeof BELOW) => {
 	const cur = snapshot(state);
 	if (cur.workspace && cur.settings.layout.bottom && cur.bottomView === view && document.activeElement?.closest?.("section.bottom")) {
 		setState((s) => { s.settings.layout.bottom = false; });
-		return queueMicrotask(() => focusEditor());
+		queueMicrotask(() => focusEditor());
+		return true;
 	}
 	showBottom(view);
 	// Once it is drawn.
@@ -309,10 +313,18 @@ const toggleTerminal = () => {
 	if (cur.settings.layout.bottom && cur.bottomView === "terminal" && document.activeElement?.closest?.('[data-panel="terminal"]')) {
 		setState((s) => { s.settings.layout.bottom = false; });
 		queueMicrotask(() => focusEditor());
-		return;
+		// What is typed next is for the text again.
+		return true;
 	}
 	showBottom("terminal");
+	return untilTerminalIsThere();
 };
+/** The first one starts only when the panel is opened, and has the keyboard once its shell is there. */
+const untilTerminalIsThere = async () => {
+	for (let tries = 0; tries < 200 && !isInTerminal(); tries++) await new Promise((next) => setTimeout(next, 25));
+	return isInTerminal() ? undefined : false;
+};
+const isInTerminal = () => Boolean(document.activeElement?.closest?.('[data-panel="terminal"] textarea'));
 const showWorkspacePanel = (id: PanelId) => {
 	if (!snapshot(state).workspace) return notify("Open a folder first.");
 	showPanel(id);
@@ -573,62 +585,62 @@ const newCode = async (kind: Parameters<typeof newCodeFile>[0]) => {
 
 export const commands: Command[] = [
 	// Files and tabs
-	{ id: "new-window", label: "File: New Window", detail: "Open a new SSL Studio window", run: () => void openNewWindow() },
-	{ id: "open-folder", label: "File: Open Folder…", run: () => void openFolderAsked() },
-	{ id: "open-workspace", label: "File: Open Workspace from File…", detail: "Open a .ssl-workspace or .code-workspace file", run: () => void openWorkspaceFileAsked() },
-	{ id: "add-workspace-folder", label: "Workspaces: Add Folder to Workspace…", detail: "Add another folder to the current workspace", run: () => void addWorkspaceFolderCommand() },
-	{ id: "remove-workspace-folder", label: "Workspaces: Remove Folder from Workspace…", detail: "Remove a folder from the current workspace without deleting files on disk", run: () => void removeWorkspaceFolderCommand() },
-	{ id: "save-workspace-as", label: "Workspaces: Save Workspace As…", detail: "Save the open folders, Primary/Read-Only flags, and workspace settings to a .ssl-workspace file", run: () => void saveWorkspaceAsCommand() },
-	{ id: "manage-workspace-folders", label: "Workspaces: Manage Workspace Folders…", detail: "Set Primary folder, toggle Read-Only, rename labels, reorder, or remove folders", run: () => void manageWorkspaceFoldersCommand() },
-	{ id: "toggle-primary-readonly", label: "Workspaces: Toggle Primary Folder Read-Only", detail: "Lock or unlock edits in the Primary workspace folder", run: () => void togglePrimaryReadOnlyCommand() },
-	{ id: "close-workspace", label: "Workspaces: Close Workspace", detail: "Close the current folder or multi-root workspace and return to Welcome", names: ["File: Close Workspace", "File: Close Folder"], run: () => void closeWorkspace() },
-	{ id: "open-recent", label: "File: Open Recent…", detail: "Switch to a recently opened folder, workspace, or recent file", run: () => void openRecentCommand() },
-	{ id: "clear-recent", label: "File: Clear Recently Opened…", detail: "Clear recently opened folders, recent workspace files, and closed-tab history", run: () => void clearRecentCommand() },
+	{ id: "new-window", label: "File: New Window", detail: "Open a new SSL Studio window", run: () => openNewWindow() },
+	{ id: "open-folder", label: "File: Open Folder…", run: () => openFolderAsked() },
+	{ id: "open-workspace", label: "File: Open Workspace from File…", detail: "Open a .ssl-workspace or .code-workspace file", run: () => openWorkspaceFileAsked() },
+	{ id: "add-workspace-folder", label: "Workspaces: Add Folder to Workspace…", detail: "Add another folder to the current workspace", run: () => addWorkspaceFolderCommand() },
+	{ id: "remove-workspace-folder", label: "Workspaces: Remove Folder from Workspace…", detail: "Remove a folder from the current workspace without deleting files on disk", run: () => removeWorkspaceFolderCommand() },
+	{ id: "save-workspace-as", label: "Workspaces: Save Workspace As…", detail: "Save the open folders, Primary/Read-Only flags, and workspace settings to a .ssl-workspace file", run: () => saveWorkspaceAsCommand() },
+	{ id: "manage-workspace-folders", label: "Workspaces: Manage Workspace Folders…", detail: "Set Primary folder, toggle Read-Only, rename labels, reorder, or remove folders", run: () => manageWorkspaceFoldersCommand() },
+	{ id: "toggle-primary-readonly", label: "Workspaces: Toggle Primary Folder Read-Only", detail: "Lock or unlock edits in the Primary workspace folder", run: () => togglePrimaryReadOnlyCommand() },
+	{ id: "close-workspace", label: "Workspaces: Close Workspace", detail: "Close the current folder or multi-root workspace and return to Welcome", names: ["File: Close Workspace", "File: Close Folder"], run: () => closeWorkspace() },
+	{ id: "open-recent", label: "File: Open Recent…", detail: "Switch to a recently opened folder, workspace, or recent file", run: () => openRecentCommand() },
+	{ id: "clear-recent", label: "File: Clear Recently Opened…", detail: "Clear recently opened folders, recent workspace files, and closed-tab history", run: () => clearRecentCommand() },
 	{ id: "quick-open", label: "Go to file…", names: ["File: Open File…"], run: () => setState((s) => { s.quickPick = "files"; }) },
 	{ id: "quick-outline", label: "Go to Symbol in Editor…", detail: "Procedures, regions, headings, or sections in the active file", names: ["Go to symbol in file…"], run: () => (activePathNow() ? setState((s) => { s.quickPick = "outline"; }) : notify("Open a file first.")) },
 	{ id: "symbols", label: "Go to Symbol in Workspace…", detail: "Anywhere in the workspace", names: ["Go to symbol…"], run: () => setState((s) => { s.quickPick = "symbols"; }) },
 	{ id: "command-palette", label: "Show all commands", detail: "The app's, and the open text editor's", run: () => setState((s) => { s.quickPick = "commands"; }) },
 	{ id: "go-to-line", label: "Go to Line/Column…", detail: "In the open file", names: ["Go to line…"], run: () => openLinePicker() },
 	{ id: "show-notifications", label: "Notifications: Show Notifications", detail: "Notifications you have not cleared", run: () => showNotices(true) },
-	{ id: "new-untitled", label: "File: New Untitled Text File", detail: "A floating buffer that stays in memory until saved", names: ["New untitled file"], run: () => void newUntitled() },
-	{ id: "new-file", label: "File: New File…", detail: "In the Explorer's folder, or beside the open file", names: ["Create: New File…"], run: () => void explorerNewFile() },
-	{ id: "new-script", label: "New script…", detail: "With the house banner, beside the open script or in the code folder", run: () => void newCode("script") },
-	{ id: "new-data-source", label: "New data source…", detail: "With the house template, beside the open script or in the code folder", run: () => void newCode("datasource") },
-	{ id: "new-class", label: "New class…", detail: "With the house template, beside the open script or in the code folder", run: () => void newCode("class") },
-	{ id: "new-folder", label: "File: New Folder…", detail: "In the Explorer's folder, or beside the open file", run: () => void explorerNewFolder() },
-	{ id: "rename-file", label: "Rename…", detail: "The Explorer's file, or the open one", run: () => void explorerRename() },
-	{ id: "move-file", label: "Move file to folder…", detail: "The Explorer's file or folder, or the open file", run: () => void explorerMove() },
-	{ id: "trash-file", label: `${OS.moveToBin}…`, detail: "The Explorer's file, or the open one", names: ["File: Delete File…"], run: () => void explorerDelete() },
-	{ id: "reveal-in-file-manager", label: `Reveal in ${OS.fileManager}`, detail: "Highlight the Explorer's entry or active file in the system file manager", names: ["File: Open Containing Folder"], run: () => void explorerRevealInFileManager() },
-	{ id: "save", label: "File: Save", run: () => void save() },
-	{ id: "save-as", label: "File: Save As…", detail: "The open text under another name, or in another folder. The file it came from stays as it was saved last", run: () => void save(undefined, { as: true }) },
-	{ id: "save-all", label: "File: Save All", names: ["File: Save All Files"], run: () => void saveAll() },
+	{ id: "new-untitled", label: "File: New Untitled Text File", detail: "A floating buffer that stays in memory until saved", names: ["New untitled file"], run: () => newUntitled() },
+	{ id: "new-file", label: "File: New File…", detail: "In the Explorer's folder, or beside the open file", names: ["Create: New File…"], run: () => explorerNewFile() },
+	{ id: "new-script", label: "New script…", detail: "With the house banner, beside the open script or in the code folder", run: () => newCode("script") },
+	{ id: "new-data-source", label: "New data source…", detail: "With the house template, beside the open script or in the code folder", run: () => newCode("datasource") },
+	{ id: "new-class", label: "New class…", detail: "With the house template, beside the open script or in the code folder", run: () => newCode("class") },
+	{ id: "new-folder", label: "File: New Folder…", detail: "In the Explorer's folder, or beside the open file", run: () => explorerNewFolder() },
+	{ id: "rename-file", label: "Rename…", detail: "The Explorer's file, or the open one", run: () => explorerRename() },
+	{ id: "move-file", label: "Move file to folder…", detail: "The Explorer's file or folder, or the open file", run: () => explorerMove() },
+	{ id: "trash-file", label: `${OS.moveToBin}…`, detail: "The Explorer's file, or the open one", names: ["File: Delete File…"], run: () => explorerDelete() },
+	{ id: "reveal-in-file-manager", label: `Reveal in ${OS.fileManager}`, detail: "Highlight the Explorer's entry or active file in the system file manager", names: ["File: Open Containing Folder"], run: () => explorerRevealInFileManager() },
+	{ id: "save", label: "File: Save", run: () => save() },
+	{ id: "save-as", label: "File: Save As…", detail: "The open text under another name, or in another folder. The file it came from stays as it was saved last", run: () => save(undefined, { as: true }) },
+	{ id: "save-all", label: "File: Save All", names: ["File: Save All Files"], run: () => saveAll() },
 	{ id: "revert", label: "File: Revert File", detail: "Back to what is on disk", run: () => { const p = activePathNow(); if (p) void revert(p); } },
 	{ id: "close", label: "View: Close Editor", detail: "What is in front: the file, or the call graph or Settings before it", names: ["Close tab"], run: closeFront },
-	{ id: "close-others", label: "View: Close Other Editors in Group", detail: "The pinned ones stay", names: ["Close other tabs"], run: () => void closeOtherTabs() },
-	{ id: "close-right", label: "View: Close Editors to the Right in Group", names: ["Close tabs to the right"], run: () => void closeTabsToRight() },
-	{ id: "close-all", label: "View: Close All Editors", detail: "The pinned ones stay", names: ["Close all tabs"], run: () => void closeAllTabs() },
+	{ id: "close-others", label: "View: Close Other Editors in Group", detail: "The pinned ones stay", names: ["Close other tabs"], run: () => closeOtherTabs() },
+	{ id: "close-right", label: "View: Close Editors to the Right in Group", names: ["Close tabs to the right"], run: () => closeTabsToRight() },
+	{ id: "close-all", label: "View: Close All Editors", detail: "The pinned ones stay", names: ["Close all tabs"], run: () => closeAllTabs() },
 	{ id: "keep-tab", label: "View: Keep Editor", detail: "A tab opened for a look by one click, in italics: it stays when the next file is clicked", names: ["Keep tab open"], run: () => { const cur = snapshot(state); const p = cur.groups[cur.activeGroup]?.active; if (p) keepTab(p, cur.activeGroup); } },
 	{ id: "pin-tab", label: "Pin or unpin tab", detail: "A pinned tab stays first, and is not closed with the others", names: ["View: Pin Editor", "View: Unpin Editor"], run: () => togglePin() },
-	{ id: "reopen-tab", label: "View: Reopen Closed Editor", names: ["Reopen closed tab"], run: () => void reopenClosedTab() },
+	{ id: "reopen-tab", label: "View: Reopen Closed Editor", names: ["Reopen closed tab"], run: () => reopenClosedTab() },
 	{ id: "recent-tab", label: "View: Open Previous Recently Used Editor", detail: "And with Ctrl held, on through the ones before that", names: ["Go to the tab used before"], run: () => stepRecent(1) },
 	{ id: "recent-tab-back", label: "View: Open Next Recently Used Editor", names: ["Go back through the tabs used"], run: () => stepRecent(-1) },
-	{ id: "go-back", label: "Go back", detail: "To where the cursor was before: another file, or far off in this one", run: () => void goAlong(-1) },
-	{ id: "go-forward", label: "Go forward", detail: "Again to where “Go back” came from", run: () => void goAlong(1) },
+	{ id: "go-back", label: "Go back", detail: "To where the cursor was before: another file, or far off in this one", run: () => goAlong(-1) },
+	{ id: "go-forward", label: "Go forward", detail: "Again to where “Go back” came from", run: () => goAlong(1) },
 	{ id: "next-tab", label: "View: Open Next Editor", names: ["Next tab"], run: nextTab },
 	{ id: "previous-tab", label: "View: Open Previous Editor", names: ["Previous tab"], run: previousTab },
 	{ id: "move-tab-left", label: "View: Move Editor Left", detail: "One place along its row; the pinned stay first", names: ["Move tab left"], run: () => shiftTab(-1) },
 	{ id: "move-tab-right", label: "View: Move Editor Right", names: ["Move tab right"], run: () => shiftTab(1) },
 	{ id: "move-tab-across", label: "Move tab to the other group", detail: "Out of this group and into the one beside it, which is made if there is none", names: ["View: Move Editor into Next Group", "View: Move Editor into Previous Group"], run: sendTabAcross },
 	{ id: "split", label: "View: Split Editor", run: split },
-	{ id: "copy-path", label: "File: Copy Path of Active File", detail: "The open file's whole path", names: ["Copy path"], run: () => void copyPath("whole") },
-	{ id: "copy-relative-path", label: "File: Copy Relative Path of Active File", detail: "The open file's relative path, from the project's folder", names: ["Copy path in the project"], run: () => void copyPath("relative") },
-	{ id: "copy-file-name", label: "Copy file name", detail: "The open file's name, without its folder", run: () => void copyPath("name") },
-	{ id: "word-wrap", label: "View: Toggle Word Wrap", detail: "Long lines wrapped at the editor's edge, or not", run: () => (isMarkdown(otherFileInFront() ?? activePath()) ? notify("The lines of a document are always wrapped.") : void switchSetting("wordWrap", !state.settings.wordWrap, (settings) => Boolean(settings.wordWrap))) },
+	{ id: "copy-path", label: "File: Copy Path of Active File", detail: "The open file's whole path", names: ["Copy path"], run: () => copyPath("whole") },
+	{ id: "copy-relative-path", label: "File: Copy Relative Path of Active File", detail: "The open file's relative path, from the project's folder", names: ["Copy path in the project"], run: () => copyPath("relative") },
+	{ id: "copy-file-name", label: "Copy file name", detail: "The open file's name, without its folder", run: () => copyPath("name") },
+	{ id: "word-wrap", label: "View: Toggle Word Wrap", detail: "Long lines wrapped at the editor's edge, or not", run: () => (isMarkdown(otherFileInFront() ?? activePath()) ? notify("The lines of a document are always wrapped.") : switchSetting("wordWrap", !state.settings.wordWrap, (settings) => Boolean(settings.wordWrap))) },
 	{ id: "live-preview", label: "Toggle Markdown live preview", detail: "A document drawn as it is written, or as its plain text", run: () => { const next = snapshot(state).settings.livePreview === false; syncLivePreviewMode(next); void switchSetting("livePreview", next, (settings) => settings.livePreview !== false).then((ok) => { if (!ok) syncLivePreviewMode(snapshot(state).settings.livePreview !== false); }); } },
-	{ id: "toggle-markdown-reading-highlight", label: "Toggle Markdown reading highlight", detail: "Subtly dim lines below the active cursor or mouse pointer in Markdown Live and Read views", run: () => void switchSetting("markdownReadingHighlight", state.settings.markdownReadingHighlight === false, (settings) => settings.markdownReadingHighlight !== false) },
+	{ id: "toggle-markdown-reading-highlight", label: "Toggle Markdown reading highlight", detail: "Subtly dim lines below the active cursor or mouse pointer in Markdown Live and Read views", run: () => switchSetting("markdownReadingHighlight", state.settings.markdownReadingHighlight === false, (settings) => settings.markdownReadingHighlight !== false) },
 	{ id: "toggle-markdown-mode", label: "Toggle Markdown Live / Read view", detail: "Switch a Markdown note between Live Preview editing and Reading view", names: ["Markdown: Open Preview", "Markdown: Toggle Preview"], run: toggleMarkdownMode },
-	{ id: "split-markdown-read", label: "Markdown: Split Read preview to side", detail: "Keep editing in this group while previewing Read view side-by-side", names: ["Markdown: Open Preview to the Side"], run: () => void splitMarkdownRead() },
+	{ id: "split-markdown-read", label: "Markdown: Split Read preview to side", detail: "Keep editing in this group while previewing Read view side-by-side", names: ["Markdown: Open Preview to the Side"], run: () => splitMarkdownRead() },
 	{ id: "md-insert-footnote", label: "Markdown: Insert footnote", detail: "Insert the next numbered [^N] footnote reference and definition", run: () => runMarkdownEdit("md-insert-footnote") },
 	{ id: "md-bold", label: "Markdown: Toggle bold", detail: "Wrap or unwrap selection with **", run: () => runMarkdownEdit("md-bold") },
 	{ id: "md-italic", label: "Markdown: Toggle italic", detail: "Wrap or unwrap selection with *", run: () => runMarkdownEdit("md-italic") },
@@ -637,59 +649,59 @@ export const commands: Command[] = [
 	{ id: "md-highlight", label: "Markdown: Toggle highlight", detail: "Wrap or unwrap selection with ==", run: () => runMarkdownEdit("md-highlight") },
 	{ id: "md-link", label: "Markdown: Insert link", detail: "Insert [label](url) at selection", run: () => runMarkdownEdit("md-link") },
 	{ id: "md-checkbox", label: "Markdown: Toggle checkbox", detail: "Cycle task checkbox on the current line(s)", run: () => runMarkdownEdit("md-checkbox") },
-	{ id: "md-insert-template", label: "Markdown: Insert template…", detail: "Expand a workspace or built-in Templater template at the cursor", run: () => void insertMarkdownTemplate() },
-	{ id: "md-new-from-template", label: "Markdown: New note from template…", detail: "Create a new note from a customizable Templater template", run: () => void newNoteFromTemplate() },
-	{ id: "md-manage-templates", label: "Markdown: Customize or create template…", detail: "Copy a built-in template or create a custom one in docs/templates/", run: () => void manageTemplates() },
-	{ id: "md-insert-callout", label: "Markdown: Insert callout…", detail: "Insert or wrap selection in > [!important], [!note], [!warning], …", run: () => void insertCalloutInteractive() },
-	{ id: "md-insert-table", label: "Markdown: Insert table", detail: "Insert a formatted 3×2 table with Tab/Enter cell navigation", run: () => void insertTableInMd() },
+	{ id: "md-insert-template", label: "Markdown: Insert template…", detail: "Expand a workspace or built-in Templater template at the cursor", run: () => insertMarkdownTemplate() },
+	{ id: "md-new-from-template", label: "Markdown: New note from template…", detail: "Create a new note from a customizable Templater template", run: () => newNoteFromTemplate() },
+	{ id: "md-manage-templates", label: "Markdown: Customize or create template…", detail: "Copy a built-in template or create a custom one in docs/templates/", run: () => manageTemplates() },
+	{ id: "md-insert-callout", label: "Markdown: Insert callout…", detail: "Insert or wrap selection in > [!important], [!note], [!warning], …", run: () => insertCalloutInteractive() },
+	{ id: "md-insert-table", label: "Markdown: Insert table", detail: "Insert a formatted 3×2 table with Tab/Enter cell navigation", run: () => insertTableInMd() },
 	{ id: "md-format-table", label: "Markdown: Format table", detail: "Align pipes and pad columns on the table at the cursor", run: () => runMarkdownEdit("md-table-format") },
 	...TABLE_COMMANDS.map(([id, label, detail, ...names]): Command => ({ id, label: `Table: ${label}`, detail, names, run: () => runMarkdownEdit(id) })),
-	{ id: "md-format-code-block", label: "Markdown: Format code block", detail: "Format the fenced code block at the cursor (SSL, SQL, JS/TS, XML/XFD, JSON, HTML, CSS, YAML)", run: () => void formatActiveCodeBlock() },
-	{ id: "md-insert-image", label: "Markdown: Insert image…", detail: "Pick a workspace image or enter a URL (or paste/drop directly)", run: () => void insertImageInteractive() },
-	{ id: "md-toc", label: "Markdown: Insert / update table of contents", detail: "Insert or refresh a <!-- toc --> section list from the document's headings", run: () => void upsertMarkdownToc() },
+	{ id: "md-format-code-block", label: "Markdown: Format code block", detail: "Format the fenced code block at the cursor (SSL, SQL, JS/TS, XML/XFD, JSON, HTML, CSS, YAML)", run: () => formatActiveCodeBlock() },
+	{ id: "md-insert-image", label: "Markdown: Insert image…", detail: "Pick a workspace image or enter a URL (or paste/drop directly)", run: () => insertImageInteractive() },
+	{ id: "md-toc", label: "Markdown: Insert / update table of contents", detail: "Insert or refresh a <!-- toc --> section list from the document's headings", run: () => upsertMarkdownToc() },
 	{ id: "md-fold-all", label: "Markdown: Fold all headings", detail: "Collapse all foldable Markdown headings in the active editor", run: () => foldMarkdownHeadings(true) },
 	{ id: "md-unfold-all", label: "Markdown: Unfold all headings", detail: "Expand all folded Markdown headings in the active editor", run: () => foldMarkdownHeadings(false) },
-	{ id: "md-copy-heading-link", label: "Markdown: Copy link to current heading", detail: "Copy a [[doc#Heading]] wikilink for the heading at or above the cursor", run: () => void copyCurrentHeadingLink() },
-	{ id: "rename-heading", label: "Markdown: Rename heading across workspace…", detail: "Rename a heading and rewrite #anchor / [[Doc#Heading]] links across the project", run: () => void renameHeadingAcrossWorkspace() },
+	{ id: "md-copy-heading-link", label: "Markdown: Copy link to current heading", detail: "Copy a [[doc#Heading]] wikilink for the heading at or above the cursor", run: () => copyCurrentHeadingLink() },
+	{ id: "rename-heading", label: "Markdown: Rename heading across workspace…", detail: "Rename a heading and rewrite #anchor / [[Doc#Heading]] links across the project", run: () => renameHeadingAcrossWorkspace() },
 	{ id: "open-link", label: "Open the link at the cursor", detail: "In a document's text: the file, heading or page its link leads to", run: openLinkAtCursor },
 	{ id: "focus-editor", label: "View: Focus Active Editor Group", names: ["Focus editor"], run: focusEditor },
 	{ id: "focus-side-panel", label: "View: Focus into Primary Side Bar", names: ["Focus side panel"], run: focusSidePanel },
 	// The code
 	{ id: "blocks", label: "Toggle blocks view", detail: "A plan shows its chart; Markdown shows rendered", run: toggleVisual },
-	{ id: "change-language-mode", label: "Change Language Mode…", detail: "Select syntax highlighting and language mode for the active code editor", run: () => void pickLanguageMode() },
+	{ id: "change-language-mode", label: "Change Language Mode…", detail: "Select syntax highlighting and language mode for the active code editor", run: () => pickLanguageMode() },
 	// The status bar has these too, but a narrow window leaves its items out. Loaded when asked for: the status bar loads this file.
-	{ id: "change-indentation", label: "Change Indentation…", detail: "Tabs or spaces, the tab size, converting the file's indentation, or detecting it from the content", names: ["Select Indentation"], run: () => void import("./StatusBar").then((m) => m.chooseIndentation()) },
-	{ id: "change-line-ends", label: "Change End of Line Sequence…", detail: "LF or CRLF for every line of the active file", run: () => void import("./StatusBar").then((m) => m.chooseLineEnds()) },
-	{ id: "format-modified", label: "Format modified lines", detail: "Only those that differ from what git has of the file", run: () => void formatModifiedLines() },
-	{ id: "format", label: "Format document", detail: "SSL via language server; SQL, JS/TS, XML/XFD, HTML, CSS, JSON, YAML & Markdown", run: () => void formatActiveDocument() },
-	{ id: "ssl-fix-all", label: "SSL: Fix All Auto-Fixable Issues", detail: "Apply all safe preferred starlims-lsp quick fixes in the active SSL file", names: ["Fix All"], run: () => void fixAllActiveSslDocument() },
-	{ id: "copy-designer", label: "Copy for Designer", detail: "Selection, procedure or file, formatted", run: () => void copyForDesigner() },
-	{ id: "copy-code-citation", label: "Copy Markdown code citation", detail: "Copy a [file#L10-L25](path#L10-L25) link for the active file and selection", run: () => void copyCodeCitation(false) },
-	{ id: "copy-code-citation-excerpt", label: "Copy Markdown code citation + excerpt", detail: "Copy a Markdown code citation followed by a fenced excerpt of the selected lines", run: () => void copyCodeCitation(true) },
-	{ id: "find-in-docs", label: "Find references in Docs", detail: "Search for the selected text, word at cursor, or file stem across docs/", run: () => void findReferencesInDocs() },
+	{ id: "change-indentation", label: "Change Indentation…", detail: "Tabs or spaces, the tab size, converting the file's indentation, or detecting it from the content", names: ["Select Indentation"], run: () => import("./StatusBar").then((m) => m.chooseIndentation()) },
+	{ id: "change-line-ends", label: "Change End of Line Sequence…", detail: "LF or CRLF for every line of the active file", run: () => import("./StatusBar").then((m) => m.chooseLineEnds()) },
+	{ id: "format-modified", label: "Format modified lines", detail: "Only those that differ from what git has of the file", run: () => formatModifiedLines() },
+	{ id: "format", label: "Format document", detail: "SSL via language server; SQL, JS/TS, XML/XFD, HTML, CSS, JSON, YAML & Markdown", run: () => formatActiveDocument() },
+	{ id: "ssl-fix-all", label: "SSL: Fix All Auto-Fixable Issues", detail: "Apply all safe preferred starlims-lsp quick fixes in the active SSL file", names: ["Fix All"], run: () => fixAllActiveSslDocument() },
+	{ id: "copy-designer", label: "Copy for Designer", detail: "Selection, procedure or file, formatted", run: () => copyForDesigner() },
+	{ id: "copy-code-citation", label: "Copy Markdown code citation", detail: "Copy a [file#L10-L25](path#L10-L25) link for the active file and selection", run: () => copyCodeCitation(false) },
+	{ id: "copy-code-citation-excerpt", label: "Copy Markdown code citation + excerpt", detail: "Copy a Markdown code citation followed by a fenced excerpt of the selected lines", run: () => copyCodeCitation(true) },
+	{ id: "find-in-docs", label: "Find references in Docs", detail: "Search for the selected text, word at cursor, or file stem across docs/", run: () => findReferencesInDocs() },
 	{ id: "wrap-region", label: "Wrap in region…", detail: "The selected lines, or in Blocks what is chosen", run: () => (activeBlocksView()?.wrapInRegion ?? wrapInRegion)() },
 	{ id: "blocks-move-to-region", label: "Move to region…", detail: "The chosen procedures of the Blocks view, into a region or out of one", names: ["Blocks: Move to region"], run: moveToRegion },
 	{ id: "insert-procedure", label: "Insert procedure", run: () => insertTemplate(TEMPLATES.find((t) => t.id === "procedure")!) },
 	// The project
-	{ id: "setup-project", label: "Set up project", detail: "Settings, README, AGENTS", run: () => void setUpProject() },
-	{ id: "undo-setup-project", label: "Undo set up project", detail: "Removes what it created and nobody has changed since", run: () => void undoSetUp() },
-	{ id: "project-settings", label: "Open project settings", detail: "project.toml", run: () => void openProjectSettings() },
-	{ id: "new-doc", label: "New document…", run: () => void newDoc() },
-	{ id: "new-plan", label: "New plan…", detail: "Draw a flow chart of what a script or a process does, step by step", run: () => void newPlanCommand() },
-	{ id: "new-ticket", label: "New ticket…", detail: "The work as it was asked for", run: () => void newTicket() },
-	{ id: "import-tickets", label: "Import tickets…", detail: "From a ticket system's export: a CSV table or its API's JSON", run: () => void importTickets() },
-	{ id: "new-spec", label: "New spec…", detail: "What is to be built, for a ticket", run: () => void newSpec() },
-	{ id: "new-decision", label: "New decision…", detail: "Where the project keeps its decisions; about the selected code, when there is some", run: () => void newKnowledge("decisions") },
-	{ id: "new-question", label: "New question…", detail: "In the knowledge base; about the selected code, when there is some", run: () => void newKnowledge("questions") },
-	{ id: "new-snippet", label: "New snippet…", detail: "SQL or SSL kept for use", run: () => void newKnowledge("snippets") },
-	{ id: "new-prompt", label: "New prompt…", detail: "A question or an instruction for the agent, kept to be put to it again", run: () => void newKnowledge("prompts") },
-	{ id: "new-reference", label: "New reference note…", detail: "How something works", run: () => void newKnowledge("reference") },
-	{ id: "new-registry", label: "New registry…", detail: "Settings, files, database objects", run: () => void newRegistry() },
-	{ id: "new-table", label: "New table…", detail: "A table the project reads or writes, described in the schema folder", run: () => void newSchema("database") },
-	{ id: "new-message", label: "New interface message…", detail: "What is exchanged with an instrument or another system, described in the schema folder", run: () => void newSchema("interfaces") },
-	{ id: "new-layout", label: "New file layout…", detail: "A file the project reads or writes, described in the schema folder", run: () => void newSchema("files") },
-	{ id: "generate-schema-doc", label: "Generate table doc from SQL…", detail: "Turn CREATE TABLE DDL under schema/ into a Markdown column reference", run: () => void generateSchemaDocFromSql() },
-	{ id: "generate-er-diagram", label: "Schema: Generate Mermaid ER Diagram…", detail: "Parse workspace SQL DDL into a Mermaid erDiagram block", run: () => void generateErDiagramCommand() },
+	{ id: "setup-project", label: "Set up project", detail: "Settings, README, AGENTS", run: () => setUpProject() },
+	{ id: "undo-setup-project", label: "Undo set up project", detail: "Removes what it created and nobody has changed since", run: () => undoSetUp() },
+	{ id: "project-settings", label: "Open project settings", detail: "project.toml", run: () => openProjectSettings() },
+	{ id: "new-doc", label: "New document…", run: () => newDoc() },
+	{ id: "new-plan", label: "New plan…", detail: "Draw a flow chart of what a script or a process does, step by step", run: () => newPlanCommand() },
+	{ id: "new-ticket", label: "New ticket…", detail: "The work as it was asked for", run: () => newTicket() },
+	{ id: "import-tickets", label: "Import tickets…", detail: "From a ticket system's export: a CSV table or its API's JSON", run: () => importTickets() },
+	{ id: "new-spec", label: "New spec…", detail: "What is to be built, for a ticket", run: () => newSpec() },
+	{ id: "new-decision", label: "New decision…", detail: "Where the project keeps its decisions; about the selected code, when there is some", run: () => newKnowledge("decisions") },
+	{ id: "new-question", label: "New question…", detail: "In the knowledge base; about the selected code, when there is some", run: () => newKnowledge("questions") },
+	{ id: "new-snippet", label: "New snippet…", detail: "SQL or SSL kept for use", run: () => newKnowledge("snippets") },
+	{ id: "new-prompt", label: "New prompt…", detail: "A question or an instruction for the agent, kept to be put to it again", run: () => newKnowledge("prompts") },
+	{ id: "new-reference", label: "New reference note…", detail: "How something works", run: () => newKnowledge("reference") },
+	{ id: "new-registry", label: "New registry…", detail: "Settings, files, database objects", run: () => newRegistry() },
+	{ id: "new-table", label: "New table…", detail: "A table the project reads or writes, described in the schema folder", run: () => newSchema("database") },
+	{ id: "new-message", label: "New interface message…", detail: "What is exchanged with an instrument or another system, described in the schema folder", run: () => newSchema("interfaces") },
+	{ id: "new-layout", label: "New file layout…", detail: "A file the project reads or writes, described in the schema folder", run: () => newSchema("files") },
+	{ id: "generate-schema-doc", label: "Generate table doc from SQL…", detail: "Turn CREATE TABLE DDL under schema/ into a Markdown column reference", run: () => generateSchemaDocFromSql() },
+	{ id: "generate-er-diagram", label: "Schema: Generate Mermaid ER Diagram…", detail: "Parse workspace SQL DDL into a Mermaid erDiagram block", run: () => generateErDiagramCommand() },
 	{
 		id: "open-schema-at-cursor",
 		label: "Schema: Open schema doc for table at cursor…",
@@ -698,7 +710,7 @@ export const commands: Command[] = [
 			const startRoot = state.workspace?.root;
 			const startWsKey = workspaceKey(state.workspace);
 			const startEpoch = workspaceResetEpoch();
-			void import("./editor/schemaHover").then((m) => {
+			return import("./editor/schemaHover").then((m) => {
 				if (sameCmdWorkspace(startRoot, startWsKey, startEpoch)) return m.openSchemaAtCursor();
 			});
 		},
@@ -711,69 +723,69 @@ export const commands: Command[] = [
 			const startRoot = state.workspace?.root;
 			const startWsKey = workspaceKey(state.workspace);
 			const startEpoch = workspaceResetEpoch();
-			void import("./editor/schemaHover").then((m) => {
+			return import("./editor/schemaHover").then((m) => {
 				if (sameCmdWorkspace(startRoot, startWsKey, startEpoch)) return m.addSelectionToRegistry();
 			});
 		},
 	},
-	{ id: "switch-active-ticket", label: "Ticket: Switch active working ticket…", detail: "Set or clear the workspace active ticket coordinating Agent, Git, Search, Docs & Graph", run: () => void pickActiveTicket() },
-	{ id: "open-active-ticket-side", label: "Ticket: Open active ticket to side", detail: "Pin the active working ticket beside your code in a split editor", run: () => void openActiveTicketToSide() },
-	{ id: "open-governing-doc", label: "Docs: Open governing doc for active file…", detail: "Jump from the active code or SQL file to a governing plan, spec, ticket, decision, or schema doc", run: () => void openGoverningDocCommand() },
-	{ id: "rename-tag", label: "Docs: Rename tag across workspace…", detail: "Rename a #tag across YAML frontmatter and Markdown prose", run: () => void renameTagCommand() },
-	{ id: "promote-question", label: "Docs: Promote answered question to decision…", detail: "Turn an answered knowledge/questions note into a numbered ADR decision", run: () => void promoteQuestionCommand() },
-	{ id: "link-doc-to-ticket", label: "Docs: Link current document to ticket…", detail: "Link the open document to a ticket, or link a document to the open ticket", run: () => void linkDocToTicketCommand() },
-	{ id: "archive-ticket", label: "Docs: Archive active ticket…", detail: "Move the active ticket (and its folder, if any) into tickets/archive/", run: () => void archiveActiveTicketCommand() },
-	{ id: "unarchive-ticket", label: "Docs: Unarchive ticket…", detail: "Restore an archived ticket from tickets/archive/ back into active tickets/", run: () => void unarchiveTicketCommand() },
-	{ id: "set-doc-status", label: "Docs: Change status of active document…", detail: "Set the status of the open ticket, spec or decision: in progress, done, reopen it", run: () => void setDocStatusCommand() },
-	{ id: "create-ticket-folder", label: "Docs: Create / add file to ticket folder…", detail: "Promote a ticket into a bundle folder or add a companion file inside it", run: () => void createOrAddTicketFolderCommand() },
-	{ id: "import-legacy-doc", label: "Docs: Import Word (.docx) or HTML Document…", detail: "Import a Word (.docx), HTML, or Markdown file into workspace Markdown with images", run: () => void importLegacyDoc() },
-	{ id: "onboard-workspace", label: "Project: Onboard Existing Workspace…", detail: "Scan existing scripts, SQL DDL, and docs to seed project setup and registries", run: () => void onboardBrownfieldWorkspace() },
-	{ id: "export-release-bundle", label: "Docs: Export Multi-Ticket Release Bundle…", detail: "Bundle multiple tickets by release, status, or key into a Release Bundle or Release Notes", run: () => void exportReleaseBundle() },
-	{ id: "export-rtm", label: "Docs: Export Requirements Traceability Matrix (RTM)…", detail: "Export CSV, Markdown, HTML, or Word traceability matrix linking tickets, specs, plans, code & tests", run: () => void exportRtm() },
-	{ id: "record-doc-approval", label: "Docs: Record Approval / Bump Version…", detail: "Record reviewer approval, bump semantic version, and stamp approval date on a governing doc", run: () => void runProjectDocAction("recordDocApproval") },
-	{ id: "generate-test-protocol", label: "Docs: Generate Test Execution Protocol (IQ/OQ/PQ)…", detail: "Generate a structured validation test execution protocol from ticket specs and plan tests", run: () => void runProjectDocAction("generateTestExecutionProtocol") },
-	{ id: "release-readiness", label: "Docs: Release Readiness Overview…", detail: "Review ticket completion, approvals, test runs, and deployment readiness across the project", run: () => void runProjectDocAction("openReleaseReadiness") },
-	{ id: "clone-ticket", label: "Ticket: Clone Ticket…", detail: "Clone an existing ticket's template, checklist, and metadata under a new key", run: () => void runProjectDocAction("cloneTicket") },
-	{ id: "split-ticket", label: "Ticket: Split Checklist into Sub-Ticket…", detail: "Extract checked or selected checklist items from a ticket into a linked child sub-ticket", run: () => void runProjectDocAction("splitTicketSubticket") },
-	{ id: "import-mermaid-plan", label: "Plan: Import Mermaid Flowchart as Plan…", detail: "Convert a Mermaid flowchart from the open document, the clipboard or a file into a .plan.json chart", run: () => void importMermaidPlanCommand() },
+	{ id: "switch-active-ticket", label: "Ticket: Switch active working ticket…", detail: "Set or clear the workspace active ticket coordinating Agent, Git, Search, Docs & Graph", run: () => pickActiveTicket() },
+	{ id: "open-active-ticket-side", label: "Ticket: Open active ticket to side", detail: "Pin the active working ticket beside your code in a split editor", run: () => openActiveTicketToSide() },
+	{ id: "open-governing-doc", label: "Docs: Open governing doc for active file…", detail: "Jump from the active code or SQL file to a governing plan, spec, ticket, decision, or schema doc", run: () => openGoverningDocCommand() },
+	{ id: "rename-tag", label: "Docs: Rename tag across workspace…", detail: "Rename a #tag across YAML frontmatter and Markdown prose", run: () => renameTagCommand() },
+	{ id: "promote-question", label: "Docs: Promote answered question to decision…", detail: "Turn an answered knowledge/questions note into a numbered ADR decision", run: () => promoteQuestionCommand() },
+	{ id: "link-doc-to-ticket", label: "Docs: Link current document to ticket…", detail: "Link the open document to a ticket, or link a document to the open ticket", run: () => linkDocToTicketCommand() },
+	{ id: "archive-ticket", label: "Docs: Archive active ticket…", detail: "Move the active ticket (and its folder, if any) into tickets/archive/", run: () => archiveActiveTicketCommand() },
+	{ id: "unarchive-ticket", label: "Docs: Unarchive ticket…", detail: "Restore an archived ticket from tickets/archive/ back into active tickets/", run: () => unarchiveTicketCommand() },
+	{ id: "set-doc-status", label: "Docs: Change status of active document…", detail: "Set the status of the open ticket, spec or decision: in progress, done, reopen it", run: () => setDocStatusCommand() },
+	{ id: "create-ticket-folder", label: "Docs: Create / add file to ticket folder…", detail: "Promote a ticket into a bundle folder or add a companion file inside it", run: () => createOrAddTicketFolderCommand() },
+	{ id: "import-legacy-doc", label: "Docs: Import Word (.docx) or HTML Document…", detail: "Import a Word (.docx), HTML, or Markdown file into workspace Markdown with images", run: () => importLegacyDoc() },
+	{ id: "onboard-workspace", label: "Project: Onboard Existing Workspace…", detail: "Scan existing scripts, SQL DDL, and docs to seed project setup and registries", run: () => onboardBrownfieldWorkspace() },
+	{ id: "export-release-bundle", label: "Docs: Export Multi-Ticket Release Bundle…", detail: "Bundle multiple tickets by release, status, or key into a Release Bundle or Release Notes", run: () => exportReleaseBundle() },
+	{ id: "export-rtm", label: "Docs: Export Requirements Traceability Matrix (RTM)…", detail: "Export CSV, Markdown, HTML, or Word traceability matrix linking tickets, specs, plans, code & tests", run: () => exportRtm() },
+	{ id: "record-doc-approval", label: "Docs: Record Approval / Bump Version…", detail: "Record reviewer approval, bump semantic version, and stamp approval date on a governing doc", run: () => runProjectDocAction("recordDocApproval") },
+	{ id: "generate-test-protocol", label: "Docs: Generate Test Execution Protocol (IQ/OQ/PQ)…", detail: "Generate a structured validation test execution protocol from ticket specs and plan tests", run: () => runProjectDocAction("generateTestExecutionProtocol") },
+	{ id: "release-readiness", label: "Docs: Release Readiness Overview…", detail: "Review ticket completion, approvals, test runs, and deployment readiness across the project", run: () => runProjectDocAction("openReleaseReadiness") },
+	{ id: "clone-ticket", label: "Ticket: Clone Ticket…", detail: "Clone an existing ticket's template, checklist, and metadata under a new key", run: () => runProjectDocAction("cloneTicket") },
+	{ id: "split-ticket", label: "Ticket: Split Checklist into Sub-Ticket…", detail: "Extract checked or selected checklist items from a ticket into a linked child sub-ticket", run: () => runProjectDocAction("splitTicketSubticket") },
+	{ id: "import-mermaid-plan", label: "Plan: Import Mermaid Flowchart as Plan…", detail: "Convert a Mermaid flowchart from the open document, the clipboard or a file into a .plan.json chart", run: () => importMermaidPlanCommand() },
 	{ id: "plan-link-code", label: "Plan: Link Step to Code…", detail: "Pick the procedure, script or data source behind the step that is chosen in the flow chart", run: () => void (linkStepToCode() || notify("Open a flow chart and choose a step first.")) },
-	{ id: "git-blame-line", label: "Git: Show Line Commit & Ticket (Blame)", detail: "Show the commit, author, date, and ticket that last modified the current line", run: () => void gitBlameLineCommand() },
-	{ id: "git-switch-branch", label: "Git: Switch Branch…", detail: "Switch to another local Git branch", names: ["Git: Checkout to…"], run: () => void gitSwitchBranchCommand() },
-	{ id: "git-checkout-at", label: "Git: Switch to Tag or Commit…", detail: "Set the folder to a tag or a commit, on no branch: to try what was delivered", names: ["Git: Checkout to (Detached)…"], run: () => void gitCheckoutAtForRepo() },
-	{ id: "git-create-branch", label: "Git: Create Branch…", detail: "Make a branch where the folder stands now, and switch to it", run: () => void gitCreateBranchForRepo() },
-	{ id: "git-create-branch-from", label: "Git: Create Branch From…", detail: "Make a branch at a tag, another branch or a commit: the maintenance branch of a release begins at its tag", run: () => void gitCreateBranchFromForRepo() },
-	{ id: "git-cherry-pick", label: "Git: Cherry-Pick…", detail: "Bring one commit of another branch over to this one, such as a bug mended in a maintenance branch", names: ["Git: Cherry Pick…"], run: () => void gitCherryPickForRepo() },
-	{ id: "git-revert", label: "Git: Revert Commit…", detail: "Take back what one commit did, with a commit of its own: the history stays as it is", run: () => void gitRevertForRepo() },
-	{ id: "git-create-tag", label: "Git: Create Tag…", detail: "Name the last commit, such as release-5.1.1", run: () => void gitCreateTagForRepo() },
-	{ id: "git-delete-tag", label: "Git: Delete Tag…", detail: "Take a tag away on this machine", run: () => void gitDeleteTagForRepo() },
-	{ id: "git-push-tag", label: "Git: Push Tag…", detail: "Send a tag to the remote: a push of the branch does not take it along", names: ["Git: Push Tags"], run: () => void gitPushTagForRepo() },
-	{ id: "git-review-branch", label: "Git: Review Branch…", detail: "Show all that a branch brings, a colleague's too, file by file and without going to it", run: () => void gitReviewBranchForRepo() },
-	{ id: "git-merge-branch", label: "Git: Merge Branch…", detail: "Bring another branch into this one, one of here or one of the remote's", names: ["Git: Merge…"], run: () => void gitMergeBranchForRepo() },
-	{ id: "git-files-since", label: "Git: Files Changed Since…", detail: "List what changed since a tag, branch or commit, with the tickets of its commits: to compare, for a turnover or a changelog", run: () => void gitFilesSinceCommand() },
-	{ id: "git-abort-merge", label: "Git: Abort Merge, Cherry-Pick or Revert…", detail: "Give up a merge, or a commit that is being brought over or taken back, before it is committed, and put the files back", names: ["Git: Abort Cherry Pick"], run: () => void gitAbortMergeForRepo() },
-	{ id: "git-commit", label: "Git: Commit", detail: "Commit what is staged with the message in Source control, or go there to write it", names: ["Git: Commit Staged"], run: () => void gitPanelCommand("commit") },
-	{ id: "git-stage-all", label: "Git: Stage All Changes", detail: "Put every changed file into the next commit", run: () => void gitPanelCommand("stage-all") },
-	{ id: "git-unstage-all", label: "Git: Unstage All Changes", detail: "Take every staged file out of the next commit; its changes stay", run: () => void gitPanelCommand("unstage-all") },
-	{ id: "git-stage-selected", label: "Git: Stage Selected Ranges", detail: "Put the selected lines, or the change the cursor is in, into the next commit", run: () => void stagePartCommand(false) },
-	{ id: "git-unstage-selected", label: "Git: Unstage Selected Ranges", detail: "Take the selected lines of a staged change, or the one the cursor is in, out of the next commit", run: () => void stagePartCommand(true) },
-	{ id: "next-change", label: "Go to Next Change", detail: "In a comparison, or in this file: the next lines that differ from what git has", run: () => void goToChangeCommand() },
-	{ id: "previous-change", label: "Go to Previous Change", detail: "Go to the one before", run: () => void goToChangeCommand(true) },
-	{ id: "git-next-conflict", label: "Merge Conflict: Next Conflict", detail: "Go to the next place in this file where a merge left both sides", names: ["Git: Next Conflict"], run: () => void goToConflictCommand() },
-	{ id: "git-previous-conflict", label: "Merge Conflict: Previous Conflict", detail: "Go to the one before", names: ["Git: Previous Conflict"], run: () => void goToConflictCommand(true) },
-	{ id: "git-accept-all-current", label: "Merge Conflict: Accept All Current", detail: "In every conflict of this file, keep what is here", names: ["Git: Accept All Current"], run: () => void acceptAllCommand("current") },
-	{ id: "git-accept-all-incoming", label: "Merge Conflict: Accept All Incoming", detail: "In every conflict of this file, take what comes in", names: ["Git: Accept All Incoming"], run: () => void acceptAllCommand("incoming") },
-	{ id: "git-accept-all-both", label: "Merge Conflict: Accept All Both", detail: "In every conflict of this file, keep both, what is here first", names: ["Git: Accept All Both"], run: () => void acceptAllCommand("both") },
-	{ id: "git-fetch", label: "Git: Fetch", detail: "Ask the remote what is new, without changing any file", run: () => void gitRemoteForRepo("fetch") },
-	{ id: "git-pull", label: "Git: Pull", detail: "Bring in what the branch on the remote has", run: () => void gitRemoteForRepo("pull") },
-	{ id: "git-push", label: "Git: Push", detail: "Send this branch's commits to the remote, or publish a branch that is new", names: ["Git: Publish Branch…"], run: () => void gitRemoteForRepo("push") },
-	{ id: "git-amend", label: "Git: Amend Last Commit…", detail: "Add what is staged to the last commit, or change its message, while no remote has it", names: ["Git: Commit (Amend)", "Git: Commit Staged (Amend)"], run: () => void gitLastCommitCommand("amend") },
-	{ id: "git-undo-commit", label: "Git: Undo Last Commit", detail: "Take the last commit back and leave its changes staged, while no remote has it", run: () => void gitLastCommitCommand("undo") },
-	{ id: "git-stash-pop", label: "Git: Pop Latest Stash", detail: "Bring back what was put aside last, and take it off the list", run: () => void gitPopLatestCommand() },
-	{ id: "git-stash", label: "Git: Stash…", detail: "Put the changes aside, or bring back, look at or drop what was", names: ["Git: Stash (Include Untracked)", "Git: Pop Stash…", "Git: Apply Stash…", "Git: Drop Stash…", "Git: View Stash…"], run: () => void gitStashCommand() },
-	{ id: "project-state", label: "Project state…", detail: "Where the project stands, in plain words", run: () => void newState() },
-	{ id: "update-catalogs", label: "Update catalogs", detail: "Write each INDEX.md's list afresh", run: () => void updateCatalogs() },
-	{ id: "start-catalogs", label: "Start folder catalogs", detail: "An INDEX.md for the docs, code and tests folders, where one has none", run: () => void startFolderCatalogs() },
-	{ id: "update-manifest", label: "Update file manifest", detail: "Sizes and checksums of the project's files", run: () => void updateManifest() },
+	{ id: "git-blame-line", label: "Git: Show Line Commit & Ticket (Blame)", detail: "Show the commit, author, date, and ticket that last modified the current line", run: () => gitBlameLineCommand() },
+	{ id: "git-switch-branch", label: "Git: Switch Branch…", detail: "Switch to another local Git branch", names: ["Git: Checkout to…"], run: () => gitSwitchBranchCommand() },
+	{ id: "git-checkout-at", label: "Git: Switch to Tag or Commit…", detail: "Set the folder to a tag or a commit, on no branch: to try what was delivered", names: ["Git: Checkout to (Detached)…"], run: () => gitCheckoutAtForRepo() },
+	{ id: "git-create-branch", label: "Git: Create Branch…", detail: "Make a branch where the folder stands now, and switch to it", run: () => gitCreateBranchForRepo() },
+	{ id: "git-create-branch-from", label: "Git: Create Branch From…", detail: "Make a branch at a tag, another branch or a commit: the maintenance branch of a release begins at its tag", run: () => keysWaitForList(() => gitCreateBranchFromForRepo()) },
+	{ id: "git-cherry-pick", label: "Git: Cherry-Pick…", detail: "Bring one commit of another branch over to this one, such as a bug mended in a maintenance branch", names: ["Git: Cherry Pick…"], run: () => keysWaitForList(() => gitCherryPickForRepo()) },
+	{ id: "git-revert", label: "Git: Revert Commit…", detail: "Take back what one commit did, with a commit of its own: the history stays as it is", run: () => keysWaitForList(() => gitRevertForRepo()) },
+	{ id: "git-create-tag", label: "Git: Create Tag…", detail: "Name the last commit, such as release-5.1.1", run: () => gitCreateTagForRepo() },
+	{ id: "git-delete-tag", label: "Git: Delete Tag…", detail: "Take a tag away on this machine", run: () => keysWaitForList(() => gitDeleteTagForRepo()) },
+	{ id: "git-push-tag", label: "Git: Push Tag…", detail: "Send a tag to the remote: a push of the branch does not take it along", names: ["Git: Push Tags"], run: () => keysWaitForList(() => gitPushTagForRepo()) },
+	{ id: "git-review-branch", label: "Git: Review Branch…", detail: "Show all that a branch brings, a colleague's too, file by file and without going to it", run: () => gitReviewBranchForRepo() },
+	{ id: "git-merge-branch", label: "Git: Merge Branch…", detail: "Bring another branch into this one, one of here or one of the remote's", names: ["Git: Merge…"], run: () => gitMergeBranchForRepo() },
+	{ id: "git-files-since", label: "Git: Files Changed Since…", detail: "List what changed since a tag, branch or commit, with the tickets of its commits: to compare, for a turnover or a changelog", run: () => keysWaitForList(() => gitFilesSinceCommand()) },
+	{ id: "git-abort-merge", label: "Git: Abort Merge, Cherry-Pick or Revert…", detail: "Give up a merge, or a commit that is being brought over or taken back, before it is committed, and put the files back", names: ["Git: Abort Cherry Pick"], run: () => gitAbortMergeForRepo() },
+	{ id: "git-commit", label: "Git: Commit", detail: "Commit what is staged with the message in Source control, or go there to write it", names: ["Git: Commit Staged"], run: () => keysWaitForOpened(() => gitPanelCommand("commit")) },
+	{ id: "git-stage-all", label: "Git: Stage All Changes", detail: "Put every changed file into the next commit", run: () => gitPanelCommand("stage-all") },
+	{ id: "git-unstage-all", label: "Git: Unstage All Changes", detail: "Take every staged file out of the next commit; its changes stay", run: () => gitPanelCommand("unstage-all") },
+	{ id: "git-stage-selected", label: "Git: Stage Selected Ranges", detail: "Put the selected lines, or the change the cursor is in, into the next commit", run: () => stagePartCommand(false) },
+	{ id: "git-unstage-selected", label: "Git: Unstage Selected Ranges", detail: "Take the selected lines of a staged change, or the one the cursor is in, out of the next commit", run: () => stagePartCommand(true) },
+	{ id: "next-change", label: "Go to Next Change", detail: "In a comparison, or in this file: the next lines that differ from what git has", run: () => goToChangeCommand() },
+	{ id: "previous-change", label: "Go to Previous Change", detail: "Go to the one before", run: () => goToChangeCommand(true) },
+	{ id: "git-next-conflict", label: "Merge Conflict: Next Conflict", detail: "Go to the next place in this file where a merge left both sides", names: ["Git: Next Conflict"], run: () => goToConflictCommand() },
+	{ id: "git-previous-conflict", label: "Merge Conflict: Previous Conflict", detail: "Go to the one before", names: ["Git: Previous Conflict"], run: () => goToConflictCommand(true) },
+	{ id: "git-accept-all-current", label: "Merge Conflict: Accept All Current", detail: "In every conflict of this file, keep what is here", names: ["Git: Accept All Current"], run: () => acceptAllCommand("current") },
+	{ id: "git-accept-all-incoming", label: "Merge Conflict: Accept All Incoming", detail: "In every conflict of this file, take what comes in", names: ["Git: Accept All Incoming"], run: () => acceptAllCommand("incoming") },
+	{ id: "git-accept-all-both", label: "Merge Conflict: Accept All Both", detail: "In every conflict of this file, keep both, what is here first", names: ["Git: Accept All Both"], run: () => acceptAllCommand("both") },
+	{ id: "git-fetch", label: "Git: Fetch", detail: "Ask the remote what is new, without changing any file", run: () => gitRemoteForRepo("fetch") },
+	{ id: "git-pull", label: "Git: Pull", detail: "Bring in what the branch on the remote has", run: () => gitRemoteForRepo("pull") },
+	{ id: "git-push", label: "Git: Push", detail: "Send this branch's commits to the remote, or publish a branch that is new", names: ["Git: Publish Branch…"], run: () => gitRemoteForRepo("push") },
+	{ id: "git-amend", label: "Git: Amend Last Commit…", detail: "Add what is staged to the last commit, or change its message, while no remote has it", names: ["Git: Commit (Amend)", "Git: Commit Staged (Amend)"], run: () => keysWaitForOpened(() => gitLastCommitCommand("amend")) },
+	{ id: "git-undo-commit", label: "Git: Undo Last Commit", detail: "Take the last commit back and leave its changes staged, while no remote has it", run: () => gitLastCommitCommand("undo") },
+	{ id: "git-stash-pop", label: "Git: Pop Latest Stash", detail: "Bring back what was put aside last, and take it off the list", run: () => gitPopLatestCommand() },
+	{ id: "git-stash", label: "Git: Stash…", detail: "Put the changes aside, or bring back, look at or drop what was", names: ["Git: Stash (Include Untracked)", "Git: Pop Stash…", "Git: Apply Stash…", "Git: Drop Stash…", "Git: View Stash…"], run: () => gitStashCommand() },
+	{ id: "project-state", label: "Project state…", detail: "Where the project stands, in plain words", run: () => newState() },
+	{ id: "update-catalogs", label: "Update catalogs", detail: "Write each INDEX.md's list afresh", run: () => updateCatalogs() },
+	{ id: "start-catalogs", label: "Start folder catalogs", detail: "An INDEX.md for the docs, code and tests folders, where one has none", run: () => startFolderCatalogs() },
+	{ id: "update-manifest", label: "Update file manifest", detail: "Sizes and checksums of the project's files", run: () => updateManifest() },
 	{ id: "copy-doc-html", label: "Copy document as HTML", detail: "Copy the open Markdown document as clean rich HTML", run: () => { const p = activePath(); if (!p || !isMarkdown(p)) return notify("Open a Markdown document first."); void exportDocAs(p, "html-copy"); } },
 	{ id: "copy-doc-jira", label: "Copy document as Jira / Confluence markup", detail: "Convert the open Markdown document to Jira wiki syntax", run: () => { const p = activePath(); if (!p || !isMarkdown(p)) return notify("Open a Markdown document first."); void exportDocAs(p, "jira-copy"); } },
 	{ id: "export-doc-html", label: "Export document as standalone HTML…", detail: "Download a print-ready HTML version of the open Markdown document", run: () => { const p = activePath(); if (!p || !isMarkdown(p)) return notify("Open a Markdown document first."); void exportDocAs(p, "html-download"); } },
@@ -838,7 +850,7 @@ export const commands: Command[] = [
 		const startEpoch = workspaceResetEpoch();
 		const startWs = workspaceKey(snapshot(state).workspace);
 		const seed = selectedSearchSeed();
-		void import("./panels/Search").then((search) => {
+		return import("./panels/Search").then((search) => {
 			const ws = snapshot(state).workspace;
 			if (!ws || workspaceResetEpoch() !== startEpoch || workspaceKey(ws) !== startWs) return;
 			search.focusSearch(seed);
@@ -849,7 +861,7 @@ export const commands: Command[] = [
 		const startEpoch = workspaceResetEpoch();
 		const startWs = workspaceKey(snapshot(state).workspace);
 		const seed = selectedSearchSeed();
-		void import("./panels/Search").then((search) => {
+		return import("./panels/Search").then((search) => {
 			const ws = snapshot(state).workspace;
 			if (!ws || workspaceResetEpoch() !== startEpoch || workspaceKey(ws) !== startWs) return;
 			search.showReplace(seed);
@@ -859,7 +871,7 @@ export const commands: Command[] = [
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
 		const startEpoch = workspaceResetEpoch();
 		const startWs = workspaceKey(snapshot(state).workspace);
-		void import("./panels/Search").then((search) => {
+		return import("./panels/Search").then((search) => {
 			const ws = snapshot(state).workspace;
 			if (!ws || workspaceResetEpoch() !== startEpoch || workspaceKey(ws) !== startWs) return;
 			if (!search.stepSearchResult(1)) notify("No search results to navigate.");
@@ -869,7 +881,7 @@ export const commands: Command[] = [
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
 		const startEpoch = workspaceResetEpoch();
 		const startWs = workspaceKey(snapshot(state).workspace);
-		void import("./panels/Search").then((search) => {
+		return import("./panels/Search").then((search) => {
 			const ws = snapshot(state).workspace;
 			if (!ws || workspaceResetEpoch() !== startEpoch || workspaceKey(ws) !== startWs) return;
 			if (!search.stepSearchResult(-1)) notify("No search results to navigate.");
@@ -885,7 +897,7 @@ export const commands: Command[] = [
 	{ id: "debug-console", label: "View: Show Debug Console", detail: "REPL, Data Source Result Grid, SQL Trace and DB Diff", names: ["Debug: Focus on Debug Console View"], run: () => goToBelow("debug") },
 	{ id: "debug-run", label: "Debug: Run / Debug current file", detail: "Run the active SSL script, Data Source (.ds), or SQL file", names: ["Debug: Start Debugging", "Debug: Start Without Debugging"], run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
-		void Promise.all([import("./editor/debugMarks"), import("./debug/store")]).then(([marks, m]) => {
+		return Promise.all([import("./editor/debugMarks"), import("./debug/store")]).then(([marks, m]) => {
 			marks.flushActiveDebugMarks();
 			return m.runActiveFileInDebugger();
 		});
@@ -895,7 +907,7 @@ export const commands: Command[] = [
 		const p = activePathNow();
 		const line = cur.cursor.line;
 		if (cur.centerView !== "editors" || !p || line < 1) return;
-		void Promise.all([import("./editor/debugMarks"), import("./debug/store")]).then(([marks, m]) => {
+		return Promise.all([import("./editor/debugMarks"), import("./debug/store")]).then(([marks, m]) => {
 			marks.flushActiveDebugMarks();
 			if (!m.isDebuggableFile(p)) return notify("Breakpoints are supported in SSL scripts, Data Sources (.ds), and SQL files.");
 			return m.toggleBreakpoint(p, line);
@@ -906,7 +918,7 @@ export const commands: Command[] = [
 		const p = activePathNow();
 		const line = cur.cursor.line;
 		if (cur.centerView !== "editors" || !p || line < 1) return;
-		void Promise.all([import("./editor/debugMarks"), import("./debug/store")]).then(([marks, m]) => {
+		return Promise.all([import("./editor/debugMarks"), import("./debug/store")]).then(([marks, m]) => {
 			marks.flushActiveDebugMarks();
 			if (!m.isDebuggableFile(p)) return notify("Breakpoints are supported in SSL scripts, Data Sources (.ds), and SQL files.");
 			return m.editBreakpointDetails(p, line, "condition");
@@ -917,7 +929,7 @@ export const commands: Command[] = [
 		const p = activePathNow();
 		const line = cur.cursor.line;
 		if (cur.centerView !== "editors" || !p || line < 1) return;
-		void Promise.all([import("./editor/debugMarks"), import("./debug/store")]).then(([marks, m]) => {
+		return Promise.all([import("./editor/debugMarks"), import("./debug/store")]).then(([marks, m]) => {
 			marks.flushActiveDebugMarks();
 			if (!m.isDebuggableFile(p)) return notify("Breakpoints are supported in SSL scripts, Data Sources (.ds), and SQL files.");
 			return m.editBreakpointDetails(p, line, "logMessage");
@@ -925,39 +937,39 @@ export const commands: Command[] = [
 	} },
 	{ id: "debug-clear-breakpoints", label: "Debug: Remove All Breakpoints", detail: "Remove every breakpoint saved in this workspace", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
-		void import("./debug/store").then((m) => m.confirmClearAllBreakpoints());
+		return import("./debug/store").then((m) => m.confirmClearAllBreakpoints());
 	} },
 	{ id: "debug-settings", label: "Debug: Open Debugger Settings…", detail: "Configure STARLIMS Dev Bridge, default backend, and offline DAP adapter", run: () => openSettings("debug") },
-	{ id: "debug-continue", label: "Debug: Continue", detail: "Resume a paused debug session or jump to next trace breakpoint", run: () => void import("./debug/store").then((m) => m.continueDebug()) },
-	{ id: "debug-step-over", label: "Debug: Step Over", detail: "Step to the next statement", run: () => void import("./debug/store").then((m) => m.stepOverDebug()) },
-	{ id: "debug-step-into", label: "Debug: Step Into", detail: "Step into a procedure, method, or data source call", run: () => void import("./debug/store").then((m) => m.stepIntoDebug()) },
-	{ id: "debug-step-out", label: "Debug: Step Out", detail: "Step out of the current frame", run: () => void import("./debug/store").then((m) => m.stepOutDebug()) },
-	{ id: "debug-step-back", label: "Debug: Step Back", detail: "Step backward in Trace Replay or a capable DAP session", run: () => void import("./debug/store").then((m) => m.stepBackDebug()) },
-	{ id: "debug-pause", label: "Debug: Pause", detail: "Pause a running DAP session", run: () => void import("./debug/store").then((m) => m.pauseDebug()) },
-	{ id: "debug-stop", label: "Debug: Stop", detail: "Stop the active debug session", names: ["Debug: Stop Debugging"], run: () => void import("./debug/store").then((m) => m.stopDebug()) },
-	{ id: "terminal", label: "View: Toggle Terminal", detail: "Open the terminal in the bottom panel or go to it, and hide it from there", run: toggleTerminal },
-	{ id: "terminal-new", label: "Terminal: Create New Terminal", detail: "Spawn a new interactive shell session in the workspace folder", run: () => {
+	{ id: "debug-continue", label: "Debug: Continue", detail: "Resume a paused debug session or jump to next trace breakpoint", run: () => import("./debug/store").then((m) => m.continueDebug()) },
+	{ id: "debug-step-over", label: "Debug: Step Over", detail: "Step to the next statement", run: () => import("./debug/store").then((m) => m.stepOverDebug()) },
+	{ id: "debug-step-into", label: "Debug: Step Into", detail: "Step into a procedure, method, or data source call", run: () => import("./debug/store").then((m) => m.stepIntoDebug()) },
+	{ id: "debug-step-out", label: "Debug: Step Out", detail: "Step out of the current frame", run: () => import("./debug/store").then((m) => m.stepOutDebug()) },
+	{ id: "debug-step-back", label: "Debug: Step Back", detail: "Step backward in Trace Replay or a capable DAP session", run: () => import("./debug/store").then((m) => m.stepBackDebug()) },
+	{ id: "debug-pause", label: "Debug: Pause", detail: "Pause a running DAP session", run: () => import("./debug/store").then((m) => m.pauseDebug()) },
+	{ id: "debug-stop", label: "Debug: Stop", detail: "Stop the active debug session", names: ["Debug: Stop Debugging"], run: () => import("./debug/store").then((m) => m.stopDebug()) },
+	{ id: "terminal", label: "View: Toggle Terminal", detail: "Open the terminal in the bottom panel or go to it, and hide it from there", run: () => keysWaitForOpened(toggleTerminal) },
+	{ id: "terminal-new", label: "Terminal: Create New Terminal", detail: "Spawn a new interactive shell session in the workspace folder", run: () => keysWaitForOpened(() => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
-		void import("./panels/Terminal").then((t) => {
+		return import("./panels/Terminal").then((t) => {
 			// Start spawn before mounting `<Terminal />` so mount auto-spawn sees the pending creation and never double-spawns (B6).
 			const pending = t.createTerminal();
 			showBottom("terminal");
-			void pending;
+			return pending.then(untilTerminalIsThere);
 		});
-	} },
+	}) },
 	{ id: "terminal-clear", label: "Terminal: Clear", detail: "Clear the active terminal screen and scrollback", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
-		void import("./panels/Terminal").then((t) => t.clearActiveTerminal());
+		return import("./panels/Terminal").then((t) => t.clearActiveTerminal());
 	} },
 	{ id: "terminal-kill", label: "Terminal: Kill the Active Terminal Instance", detail: "Terminate the active shell session", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
-		void import("./panels/Terminal").then((t) => t.killActiveTerminal());
+		return import("./panels/Terminal").then((t) => t.killActiveTerminal());
 	} },
 	{ id: "terminal-find", label: "Terminal: Find", detail: "Search inside the active terminal output", names: ["Terminal: Focus Find"], run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
 		requestTerminalFind();
 		showBottom("terminal", { focus: false });
-		void import("./panels/Terminal").then((t) => t.openTerminalFind());
+		return import("./panels/Terminal").then((t) => t.openTerminalFind());
 	} },
 	{ id: "graph", label: "View: Show Call graph", detail: "Again to go back to the editors", run: () => {
 		if (!snapshot(state).workspace) return notify("Open a folder first.");
@@ -972,17 +984,17 @@ export const commands: Command[] = [
 	{ id: "toggle-right-panel", label: "View: Toggle Secondary Side Bar Visibility", detail: "The panel docked on the right: the Agent, unless another was moved there", names: ["Toggle right panel"], run: () => toggleSideOf("right") },
 	{ id: "reset-layout", label: "Reset the layout", detail: "Every panel back on its own side and at its first size", names: ["View: Reset View Locations"], run: resetLayout },
 	{ id: "menu-bar", label: "Focus the menu bar", detail: "Then the arrow keys. Alt and a menu's first letter opens that menu", names: ["Focus Application Menu"], run: () => void (openMenu() || notify(MENU_HIDDEN)) },
-	{ id: "toggle-menu-bar", label: "View: Toggle Menu Bar", detail: "File, Edit, Selection, View, Go, Run and Help across the top of the window", run: () => void toggleMenuBar() },
+	{ id: "toggle-menu-bar", label: "View: Toggle Menu Bar", detail: "File, Edit, Selection, View, Go, Run and Help across the top of the window", run: () => toggleMenuBar() },
 	{ id: "move-panel", label: "Move left panel to the right", detail: "The one that is open", run: () => moveActiveSidePanel("left") },
 	{ id: "move-panel-back", label: "Move right panel to the left", detail: "The one that is open", run: () => moveActiveSidePanel("right") },
 	// The agent
-	{ id: "agent-ask", label: "Ask the agent…", detail: "About the selection, or the procedure the cursor is in", run: () => void askCommand() },
+	{ id: "agent-ask", label: "Ask the agent…", detail: "About the selection, or the procedure the cursor is in", run: () => askCommand() },
 	{ id: "attach-file-to-agent", label: "Agent: Attach active file to Agent", detail: "Attach the open workspace file to the next Agent turn context", names: ["Chat: Add File to Chat"], run: () => { const p = activePathNow(); if (!p) return notify("Open a file first."); attachFileToAgent(p); } },
 	{ id: "show-in-explorer", label: "File: Reveal Active File in Explorer View", detail: "Highlight and scroll to the open file in the Explorer tree", names: ["Explorer: Reveal active file in Explorer"], run: () => { const p = activePathNow(); if (!p) return notify("Open a file first."); showInExplorer(p); } },
 	{ id: "tidy", label: "Tidy file with the agent", run: () => (!snapshot(state).workspace ? notify("Open a folder first.") : (startTidy(), showPanel("agent"))) },
 	// The IDE
 	{ id: "style-profile", label: "Edit style profile…", detail: "How the language server formats and checks", run: () => openStyleProfile() },
-	{ id: "lsp-restart", label: "Restart language server", run: () => (!snapshot(state).workspace ? notify("Open a folder first.") : void restartLsp()) },
+	{ id: "lsp-restart", label: "Restart language server", run: () => (!snapshot(state).workspace ? notify("Open a folder first.") : restartLsp()) },
 	{ id: "zoom-in", label: "View: Zoom In", detail: "A larger interface", run: () => zoom(1) },
 	{ id: "zoom-out", label: "View: Zoom Out", detail: "A smaller interface", run: () => zoom(-1) },
 	{ id: "zoom-reset", label: "View: Reset Zoom", run: () => zoom(0) },
@@ -990,7 +1002,7 @@ export const commands: Command[] = [
 	{ id: "settings-json", label: "Preferences: Open Settings (JSON)", detail: "Edit raw User or Workspace settings.json", names: ["Preferences: Open User Settings (JSON)", "Preferences: Open Workspace Settings (JSON)"], run: () => openSettings("__json__") },
 	{ id: "agent-customizations", label: "Agent: Configure Customizations", detail: "Manage Instructions, Skills, Custom Agents, Prompts, and MCP Servers", run: () => openCustomizations() },
 	{ id: "agent-mcp", label: "Agent: Manage MCP Servers", detail: "Configure and trust local stdio or remote MCP servers", names: ["MCP: List Servers"], run: () => openCustomizations("mcp") },
-	{ id: "color-theme", label: "Preferences: Color Theme…", detail: "Choose light, dark or another theme for the window and the code", run: () => void chooseThemeCommand() },
+	{ id: "color-theme", label: "Preferences: Color Theme…", detail: "Choose light, dark or another theme for the window and the code", run: () => chooseThemeCommand() },
 	{ id: "keyboard-shortcuts", label: "Preferences: Open Keyboard Shortcuts", detail: "Every command's keys, to look up and to change", names: ["Show keyboard shortcuts…"], run: () => openSettings("keyboard") },
 	{ id: "about", label: "About SSL Studio", detail: "Its version, and the language server's and the agent's", names: ["Help: About"], run: about },
 ];
@@ -1134,7 +1146,7 @@ async function formatActiveDocument() {
 	const languageId = doc.model.getLanguageId();
 	if (languageId === "ssl") {
 		if (state.lsp.state !== "running") {
-			return notifyServerDown("The language server is not running; restart it to format SSL files.");
+			return notifyServerDown("format SSL files");
 		}
 		const editor = activeEditor();
 		if (!editor) return;
@@ -1195,7 +1207,7 @@ export async function fixAllActiveSslDocument() {
 	if (isPathReadOnly(path)) return notify("Cannot edit a file inside a read-only workspace folder.", "error");
 	if (doc.model.getLanguageId() !== "ssl") return notify("SSL: Fix All applies only to SSL files.");
 	if (state.lsp.state !== "running") {
-		return notifyServerDown("The language server is not running; restart it to run SSL Quick Fixes.");
+		return notifyServerDown("run SSL Quick Fixes");
 	}
 	const model = doc.model;
 	const version = model.getVersionId();
@@ -1478,15 +1490,14 @@ async function copyForDesigner() {
 		notify("Could not reach the clipboard.", "error");
 		return;
 	}
-	if (formatted) {
-		notify(`Copied the ${what}, formatted, for Designer.`);
-	} else if (isSslModel && !lspRunning) {
-		notify(`Copied the ${what} for Designer (unformatted — language server is not running).`);
-	} else if (isSslModel) {
-		notify(`Copied the ${what} for Designer (unformatted — formatter did not answer).`);
-	} else {
-		notify(`Copied the ${what} for Designer (unformatted).`);
-	}
+	notify(copiedForDesigner(what, formatted, !isSslModel || lspRunning, isSslModel));
+}
+
+/** What a copy for Designer says of itself: whether it is formatted, and if not why. `asked`: the server ran, and was asked. */
+export function copiedForDesigner(what: string, formatted: boolean, asked: boolean, isSsl = true): string {
+	if (formatted) return `Copied the ${what}, formatted, for Designer.`;
+	const why = !isSsl ? "" : asked ? " — formatter did not answer" : lspStarts() ? " — the language server is starting; copy again when it runs" : " — language server is not running";
+	return `Copied the ${what} for Designer (unformatted${why}).`;
 }
 
 async function upsertMarkdownToc() {
@@ -2473,39 +2484,11 @@ async function runProjectDocAction(name: keyof R6ProjectDocsApi) {
 
 /** Extracts fenced Mermaid flowchart blocks from Markdown text with 1-based start/end lines. */
 function findMermaidBlocks(markdown: string): { code: string; startLine: number; /** The line its code begins on. */ firstLine: number; endLine: number }[] {
-	const lines = markdown.split(/\r?\n/);
-	const out: ReturnType<typeof findMermaidBlocks> = [];
-	let i = 0;
-	while (i < lines.length) {
-		const open = /^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$/.exec(lines[i]!);
-		if (!open) {
-			i++;
-			continue;
-		}
-		const ch = open[1]![0]!;
-		const len = open[1]!.length;
-		const info = open[2]!.trim();
-		if (ch === "`" && info.includes("`")) {
-			i++;
-			continue;
-		}
-		const lang = (info.split(/\s+/)[0] ?? "").toLowerCase();
-		const closeRe = new RegExp(`^[ \\t]{0,3}${ch}{${len},}[ \\t]*$`);
-		let closeIdx = -1;
-		for (let j = i + 1; j < lines.length; j++) {
-			if (closeRe.test(lines[j]!)) {
-				closeIdx = j;
-				break;
-			}
-		}
-		if (closeIdx < 0) break;
-		if (lang === "mermaid" || lang === "mmd") {
-			const code = lines.slice(i + 1, closeIdx).join("\n").trim();
-			if (code) out.push({ code, startLine: i + 1, firstLine: lines.findIndex((line, at) => at > i && line.trim() !== "") + 1, endLine: closeIdx + 1 });
-		}
-		i = closeIdx + 1;
-	}
-	return out;
+	return codeBlocks(markdown).flatMap((block) => {
+		const code = block.code.join("\n").trim();
+		if (!block.closed || !code || (block.lang !== "mermaid" && block.lang !== "mmd")) return [];
+		return [{ code, startLine: block.first + 1, firstLine: block.first + 2 + block.code.findIndex((line) => line.trim() !== ""), endLine: block.last + 1 }];
+	});
 }
 
 /** The line that the flowchart in a text begins with, by which it is known in a list, or null where the parser finds none. */
@@ -2991,6 +2974,7 @@ async function resolveGitCommandRepo(
 			})),
 		});
 		if (!chosen || isStale()) return null;
+		keysWaitOn();
 		const hit = ordered.find((r) => canonical(r.root) === canonical(chosen));
 		return { root: chosen, name: hit?.name, readOnly: Boolean(hit && locked(hit)) };
 	}
@@ -3120,8 +3104,10 @@ const otherBranches = (info: GitBranchesResult, icon: "git-branch" | "git-merge"
 	...remoteBranches({ ...info, further: info.further.filter((each) => each.of !== info.current || !info.branches.find((branch) => branch.current)?.upstream) }),
 ];
 
+export const gitReviewBranchForRepo = (explicitRepoRoot?: string) => keysWaitForList(() => reviewOneBranch(explicitRepoRoot));
+
 /** Shows in Source control all that a branch brings, against the main one: how a colleague's work is read before it is merged. */
-export async function gitReviewBranchForRepo(explicitRepoRoot?: string) {
+async function reviewOneBranch(explicitRepoRoot?: string) {
 	const target = await gitCommandAt("Review Branch", explicitRepoRoot, undefined, true);
 	if (!target) return;
 	const { isStale } = target;
@@ -3187,8 +3173,10 @@ async function mayChangeLocked(target: { root?: string; name?: string }, what: s
 
 const gitFailed = (e: any) => ({ ok: false, message: String(e?.message ?? e) });
 
+export const gitCreateTagForRepo = (explicitRepoRoot?: string, at?: GitPlace) => keysWaitForList(() => createTag(explicitRepoRoot, at));
+
 /** Names a commit, the last one unless another is given. With a remote, the notice offers to send the tag: a push of the branch leaves it here. */
-export async function gitCreateTagForRepo(explicitRepoRoot?: string, at?: GitPlace) {
+async function createTag(explicitRepoRoot?: string, at?: GitPlace) {
 	const git = await gitCommandAt("Create Tag", explicitRepoRoot);
 	if (!git) return;
 	const typed = await ask(at ? `Name of the new tag at ${at.name}` : "Name of the new tag, at the last commit", "");
@@ -3320,7 +3308,10 @@ async function leavesCommitsAlone(root: string | undefined, known?: GitBranchesR
 }
 
 /** Checks out a tag or a commit by itself, on no branch: to look at what was delivered, or to try something against it. `typed` is what its list looks for when it opens. */
-export async function gitCheckoutAtForRepo(explicitRepoRoot?: string, place?: GitPlace, typed = "") {
+export const gitCheckoutAtForRepo = (explicitRepoRoot?: string, place?: GitPlace, typed = "") =>
+	place ? checkoutAt(explicitRepoRoot, place) : keysWaitForList(() => checkoutAt(explicitRepoRoot, undefined, typed));
+
+async function checkoutAt(explicitRepoRoot?: string, place?: GitPlace, typed = "") {
 	const git = await gitCommandAt("Switch to a Commit", explicitRepoRoot, undefined, true);
 	if (!git) return;
 	const items = place ? [] : await gitPlaces(git.root, false);
@@ -3334,11 +3325,13 @@ export async function gitCheckoutAtForRepo(explicitRepoRoot?: string, place?: Gi
 	await doneByGit(git, () => backend.gitCheckoutAt(at.ref, git.root, may === "locked"));
 }
 
+export const gitCreateBranchForRepo = (explicitRepoRoot?: string, at?: GitPlace, name = ""): Promise<boolean> => keysWaitForList(() => createBranch(explicitRepoRoot, at, name));
+
 /**
  * Makes a branch where the folder stands, or at another place, for a name that is typed, and switches to it. What is not
  * committed comes along, as with git itself. True when it is there. `name` is the one that the box begins with.
  */
-export async function gitCreateBranchForRepo(explicitRepoRoot?: string, at?: GitPlace, name = ""): Promise<boolean> {
+async function createBranch(explicitRepoRoot?: string, at?: GitPlace, name = ""): Promise<boolean> {
 	const target = await gitCommandAt("Create Branch", explicitRepoRoot);
 	if (!target) return false;
 	const { isStale } = target;
@@ -3353,8 +3346,10 @@ export async function gitCreateBranchForRepo(explicitRepoRoot?: string, at?: Git
 	return Boolean((await doneByGit(target, () => backend.gitCreateBranch(asRefName(typed), target.root, from?.ref)))?.ok);
 }
 
+export const gitMergeBranchForRepo = (explicitRepoRoot?: string) => keysWaitForList(() => mergeBranch(explicitRepoRoot));
+
 /** Merges a branch that is chosen into the one that is checked out. Files both sides changed are left to settle, and the first of them opens. */
-export async function gitMergeBranchForRepo(explicitRepoRoot?: string) {
+async function mergeBranch(explicitRepoRoot?: string) {
 	const target = await gitCommandAt("Merge Branch", explicitRepoRoot);
 	if (!target) return;
 	const { isStale } = target;
@@ -3541,7 +3536,10 @@ export async function gitStashFiles(paths: string[], repoRoot?: string) {
 /** What a stash is called, when something was said: a ticket's key that was left standing as it was put there is that alone. */
 const stashMessage = (said: string) => said.trim().replace(/:$/, "") || undefined;
 
-export async function gitSwitchBranchForRepo(explicitRepoRoot?: string) {
+/** The list opens once git has named the branches: the letters of one that are typed before are for the list (ADR 0130). */
+export const gitSwitchBranchForRepo = (explicitRepoRoot?: string) => keysWaitForList(() => switchBranch(explicitRepoRoot));
+
+async function switchBranch(explicitRepoRoot?: string) {
 	const target = await gitCommandAt("Switch Branch", explicitRepoRoot, undefined, true);
 	if (!target) return;
 	const { isStale } = target;
@@ -3653,7 +3651,9 @@ export async function gitLastCommitCommand(step: "amend" | "undo") {
 	await (step === "amend" ? startAmend(target.root) : undoLastCommit(target.root));
 }
 
-export async function gitStashForRepo(explicitRepoRoot?: string) {
+export const gitStashForRepo = (explicitRepoRoot?: string) => keysWaitForList(() => stashOrBringBack(explicitRepoRoot));
+
+async function stashOrBringBack(explicitRepoRoot?: string) {
 	const target = await gitCommandAt("Git Stash", explicitRepoRoot, STASHES_OR_CHANGES, true);
 	if (!target) return;
 	const { isStale } = target;
@@ -3915,6 +3915,14 @@ let stopEnterGuard: (() => void) | null = null;
 
 export function installKeys() {
 	setFocusFallback(focusEditor);
+	setTypedAhead(
+		(at, text) => {
+			const editor = monaco.editor.getEditors().find((each) => each.getDomNode()?.contains(at));
+			editor?.trigger("keyboard", "type", { text });
+			return Boolean(editor);
+		},
+		(why) => notify(why === "late" ? "That took too long to wait for: what was typed meanwhile was let go of, and is written nowhere." : "What was pasted was let go of before there was a place for it. Paste it again where it is to be."),
+	);
 	setPaletteKeys((e) => {
 		if (e.getModifierState?.("AltGraph")) return null;
 		const { id } = resolveCommandKey(e, keymap(), undefined, state.settings.keys ?? {});

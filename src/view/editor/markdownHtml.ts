@@ -5,6 +5,7 @@ import { appMade } from "./appMade";
 import DOMPurify from "dompurify";
 import { csvRow } from "../../shared/csv";
 import { MAX_SHORT, headingAnchor } from "../../shared/docTables";
+import { codeLines } from "../../shared/markdownCode";
 import { frontMatter } from "../../shared/frontMatter";
 import { documentHeadings, parseCalloutHeader } from "../../shared/markdownEdit";
 import { findInlineMathSpans, HIGHLIGHT, isSentence } from "../../shared/markdownText";
@@ -1056,25 +1057,10 @@ export function extractFootnoteDefinition(markdown: string, id: string): { text:
 	const defRe = new RegExp(`^[ \\t]{0,3}\\[\\^${escaped}\\]:[ \\t]*(.*)$`);
 	const fm = frontMatter(markdown);
 	const lines = markdown.split(/\r?\n/);
-	let openFence: { ch: string; len: number } | null = null;
+	const inCode = codeLines(markdown);
 	for (let i = fm.lines; i < lines.length; i++) {
 		const raw = lines[i]!;
-		const fenceMatch = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(raw);
-		if (fenceMatch) {
-			const ch = fenceMatch[1]![0]!;
-			const len = fenceMatch[1]!.length;
-			const info = fenceMatch[2]!;
-			if (!openFence) {
-				if (ch !== "`" || !info.includes("`")) {
-					openFence = { ch, len };
-					continue;
-				}
-			} else if (ch === openFence.ch && len >= openFence.len && info.trim() === "") {
-				openFence = null;
-				continue;
-			}
-		}
-		if (openFence) continue;
+		if (inCode(i)) continue;
 		const m = defRe.exec(raw);
 		if (!m) continue;
 		const bodyLines: string[] = [m[1]!.trim()];
@@ -1417,27 +1403,10 @@ export async function expandTransclusionsMarkdown(
 	const visited = options.visited ?? new Set<string>();
 	const lines = md.split(/\r?\n/);
 	const out: string[] = [];
-	let openFence: { ch: string; len: number } | null = null;
+	const inCode = codeLines(md);
 
-	for (const line of lines) {
-		const fm = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-		if (fm) {
-			const ch = fm[1]![0]!;
-			const len = fm[1]!.length;
-			const info = fm[2]!;
-			if (!openFence) {
-				if (ch !== "`" || !info.includes("`")) {
-					openFence = { ch, len };
-					out.push(line);
-					continue;
-				}
-			} else if (ch === openFence.ch && len >= openFence.len && info.trim() === "") {
-				openFence = null;
-				out.push(line);
-				continue;
-			}
-		}
-		if (openFence) {
+	for (const [i, line] of lines.entries()) {
+		if (inCode(i)) {
 			out.push(line);
 			continue;
 		}

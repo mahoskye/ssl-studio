@@ -3,7 +3,7 @@
 // (ADR 0002).
 import { OS } from "../shared/osWords";
 import { createSignal, createStore, flush, onFlush, reconcile, snapshot, untrack } from "solid-js";
-import { DEFAULT_SETTINGS, type Info, type KeptText, type LspState, type Project, type Settings, type SettingsPatch, type SettingsScope, type ThemeFile, type Workspace, type WorkspaceFolder } from "../shared/protocol";
+import { DEFAULT_SETTINGS, type FolderMoved, type Info, type KeptText, type LspState, type Project, type Settings, type SettingsPatch, type SettingsScope, type ThemeFile, type Workspace, type WorkspaceFolder } from "../shared/protocol";
 import {
 	folderForPath as findWorkspaceFolder,
 	isInsideAnyRoot,
@@ -61,8 +61,9 @@ import { recheckPlans, trackPlan } from "./plan/check";
 import { trackColumns } from "./columnCheck";
 import { trackDoc, trackJson, trackToml, trackXml } from "./docCheck";
 import { recall, remember } from "./graph/canvas";
-import { packPlaces, packTabs, packViews, placesKey, tabsKey, unpackPlaces, unpackTabs, unpackViews, viewsKey, type FilePlace } from "./editor/sessionTabs";
+import { packPlaces, packTabs, packViews, placesKey, unpackPlaces, unpackTabs, unpackViews, viewsKey, type FilePlace } from "./editor/sessionTabs";
 import { writeAnew } from "./editor/writeAnew";
+import { textToSave } from "./editor/undoStops";
 import { movedAcross, othersOf, placed, previewed, rightOf, withPin } from "../shared/tabOrder";
 import { applyRecentPathDelete, applyRecentPathRename, mergeRecentPath } from "../shared/menuBar";
 import {
@@ -284,9 +285,14 @@ function notifyMarked(as: "changed" | "gone", paths: readonly string[], text: st
 	if (as === "changed") leavesInTime(nextMessage - 1);
 }
 
-/** For a notice that the language server is not running: so until it runs. */
-export function notifyServerDown(text: string) {
-	notify(text, "error", undefined, () => (state.lsp.state === "running" ? null : text));
+/** The language server is on its way: it needs a wait, and no restart. */
+export const lspStarts = () => state.lsp.state === "starting" || state.lsp.state === "restarting";
+
+/** That the language server is needed `to` do something and does not run, or is on its way: said until it runs. */
+export function notifyServerDown(to: string) {
+	const text = () => (lspStarts() ? `The language server is starting. When it runs, ask again to ${to}.` : `The language server is not running; restart it to ${to}.`);
+	const [first, kind] = untrack(() => [text(), lspStarts() ? "info" : "error"] as const);
+	notify(first, kind, undefined, () => (state.lsp.state === "running" ? null : text()));
 }
 
 /** The number of the notice just given, for whoever may have to take it back. */
@@ -797,6 +803,20 @@ export function keepUnsavedSoon(after = KEEP_AFTER) {
 		keepTimer = undefined;
 		void keepUnsaved();
 	}, after);
+}
+
+/**
+ * Another folder stands in the place of one of the project. Unsaved text and the open tabs are kept with the folder itself,
+ * wherever a link leads to: the next start looks with the one that is there now. So all is kept once more, whole. After a
+ * keep that is under way, which may have been of the folder before. What was kept is still known, to be forgotten when it is saved.
+ */
+function keepAnew() {
+	keeping = keeping.then(() => {
+		for (const [path, was] of keptVersions) keptVersions.set(path, { ...was, version: -1 });
+		keptBases.clear();
+	});
+	keepUnsavedSoon(0);
+	rememberTabs();
 }
 
 /**
@@ -1598,7 +1618,7 @@ export function rememberTabs() {
 	if (!key || !tabsReadyNow) return;
 	// A document with no file yet has its place among the tabs too: it comes back there if it has text that was
 	// kept (ADR 0042), and one left empty has nothing to come back with and is passed over (restoreTabs).
-	remember(tabsKey(key), packTabs(cur.groups, cur.activeGroup));
+	backend.tabsKeep(key, packTabs(cur.groups, cur.activeGroup)).catch((e) => log(`which files are open could not be kept: ${e instanceof Error ? e.message : String(e)}`));
 }
 
 // --- the place each file was left at ------------------------------------------------------
@@ -1738,7 +1758,9 @@ export async function restoreTabs() {
 	try {
 		// What was unsaved when the folder was left, before any of its files is read: a file that is opened below
 		// opens with the text it was left with.
+		const wereOpen = root && !skipTabs ? recallTabs(root) : null;
 		if (root && !(await recallUnsaved(root, isCurrent))) return;
+		const saved = unpackTabs(await wereOpen);
 		if (!isCurrent()) return;
 		// The panels first: they are there at once, and the files take a moment to read.
 		const views = root ? unpackViews(recall(viewsKey(root)), LEFT_VIEWS, BOTTOM_VIEWS) : {};
@@ -1760,7 +1782,6 @@ export async function restoreTabs() {
 				run: () => void openKeptPending(root, () => workspaceResetEpoch() === btnEpoch && workspaceKey(snapshot(state).workspace) === root),
 			});
 		}
-		const saved = root && !skipTabs ? unpackTabs(recall(tabsKey(root))) : null;
 		if (root && !saved && !skipTabs) await openKeptPending(root, isCurrent);
 		if (!root || !saved || !isCurrent()) return;
 		const read: string[][] = [];
@@ -1823,8 +1844,8 @@ export async function restoreTabs() {
 			s.groups = used.length ? used : groups.slice(0, 1);
 			s.activeGroup = Math.max(0, used.findIndex((group) => group === inUse));
 		});
-		// Unsaved text of a file that had no tab among those (the tabs are remembered by the window, the text by the
-		// app: one may be there without the other) gets a tab of its own.
+		// Unsaved text of a file that had no tab among those (a crash may have come between the two, and a list of
+		// tabs may not read: one may be there without the other) gets a tab of its own.
 		await openKeptPending(root, isCurrent);
 	} finally {
 		if (isCurrent()) {
@@ -1854,6 +1875,13 @@ export async function restoreTabs() {
 		}
 	}
 }
+
+/** Which files were open there. Where it cannot be read the folder opens with none, but for those with unsaved text. */
+const recallTabs = (root: string) =>
+	backend.tabsKept(root).catch((e) => {
+		log(`which files were open in ${baseName(root)} could not be read: ${e instanceof Error ? e.message : String(e)}`);
+		return null;
+	});
 
 /**
  * Asks the backend for the unsaved text it kept for this folder, and puts it where a file that is opened finds it
@@ -2935,7 +2963,8 @@ setFormattingHost({
 	},
 	formatSsl: async (code, path) => {
 		if (snapshot(state).lsp.state !== "running") {
-			return { ok: false, error: "Start or restart the language server to format SSL code.", lspOffline: true };
+			if (untrack(lspStarts)) return { ok: false, error: "The language server is starting. When it runs, ask again to format SSL code.", lspOffline: "starting" };
+			return { ok: false, error: "Start or restart the language server to format SSL code.", lspOffline: "not running" };
 		}
 		try {
 			const ws = snapshot(state).workspace;
@@ -4102,7 +4131,7 @@ export async function save(
 			return false;
 		}
 		const version = doc.model.getAlternativeVersionId();
-		const text = named ? tableTextToWrite(path, doc.model.getValue(), doc.savedText) : doc.model.getValue();
+		const text = named ? tableTextToWrite(path, textToSave(doc.model), doc.savedText) : textToSave(doc.model);
 		// What is written over is kept as any other overwriting here keeps it.
 		if (onDisk) await backend.historyKeep(target).catch(() => {});
 		if (docs.get(path) !== doc || doc.model.isDisposed()) return false;
@@ -4216,7 +4245,7 @@ export async function save(
 	doc.model.pushStackElement();
 	const version = doc.model.getAlternativeVersionId();
 	// A table Excel wrote keeps its bare LF inside cells: the model made every line end of it CRLF when it was opened.
-	const text = tableTextToWrite(path, doc.model.getValue(), doc.savedText);
+	const text = tableTextToWrite(path, textToSave(doc.model), doc.savedText);
 	options.writes?.(text);
 	// "It was read as text": a file that holds a zero byte the user typed is still theirs to save.
 	let result: { mtime: number; encoding?: string };
@@ -4297,21 +4326,22 @@ export const historyChanged = (() => {
 /**
  * Notifies Call Graph when a workspace SSL/DS script changes on disk via local save,
  * move/copy, removal, or WebSocket peer/watcher `fileChanged` (`C3-BG-Q1` Option A), and
- * with the folder's own path when a folder of the project was replaced, with all scripts in it.
+ * with the folder's own path when a folder of the project was replaced, with all scripts in it. With
+ * `folder` it is a path within the project that may have been a folder: who listens knows whether it had scripts.
  * Filters out `.ssl-studio/` scratch files, non-script docs/configs, external paths,
  * and stale events from earlier workspace epochs.
  */
 export const scriptsChanged = (() => {
-	const listeners = new Set<(info: { path: string; epoch: number }) => void>();
+	const listeners = new Set<(info: { path: string; epoch: number; folder?: FolderMoved }) => void>();
 	return {
-		fire: (path: string, epoch = workspaceResetEpoch()) => {
+		fire: (path: string, epoch = workspaceResetEpoch(), folder?: FolderMoved) => {
 			const ws = snapshot(state).workspace;
-			if (!path || !(isCallGraphScriptPath(path) || workspaceFolders(ws).some((folder) => canonical(folder.path) === canonical(path)))) return;
+			if (!path || !(folder || isCallGraphScriptPath(path) || workspaceFolders(ws).some((folder) => canonical(folder.path) === canonical(path)))) return;
 			if (!ws || epoch !== workspaceResetEpoch() || !isInsideWorkspace(path, ws)) return;
-			const payload = { path: canonical(path), epoch };
+			const payload = { path: canonical(path), epoch, ...(folder ? { folder } : {}) };
 			for (const l of listeners) l(payload);
 		},
-		listen: (l: (info: { path: string; epoch: number }) => void) => (listeners.add(l), () => listeners.delete(l)),
+		listen: (l: (info: { path: string; epoch: number; folder?: FolderMoved }) => void) => (listeners.add(l), () => listeners.delete(l)),
 	};
 })();
 
@@ -4597,13 +4627,24 @@ function scheduleWatcherTreeRefresh(root: string | undefined, epoch = workspaceR
 	}, WATCHER_TREE_DEBOUNCE_MS);
 }
 
-on("fileChanged", ({ path }) => fileChangedOnDisk(path, { deferTree: true }));
+on("fileChanged", ({ path, folder }) => {
+	// Told before the open files in it are read, which the server then hears of one by one.
+	if (folder && !awaited.has(canonical(path))) folderMovedOnDisk(canonical(path), folder);
+	return fileChangedOnDisk(path, { deferTree: true });
+});
+/** A folder within the project came, went or is another one: what was read of the files in it is read again. No file that is gone with it is told of by itself. */
+function folderMovedOnDisk(path: string, folder: FolderMoved) {
+	bumpPlanDocVersion();
+	session.folderMoved(path, folder.here);
+	scriptsChanged.fire(path, workspaceResetEpoch(), folder);
+	recheckPlans();
+}
 /**
  * Another folder stands in the place of one of the project, or none. Of what is in it no file is told of by itself: what was
  * read of one is read again, as it is wanted. The language server is started anew by who tells this, and knows it from there.
  */
 on("folderReplaced", ({ path }) => {
-	invalidateImageCache();
+	keepAnew();
 	bumpPlanDocVersion();
 	scriptsChanged.fire(path);
 	void fileChangedOnDisk(path, { deferTree: true });

@@ -20,9 +20,19 @@ None open.
   log ends at "GlobalShortcut event loop failed to initialize", before there
   was a window: the framework could not open its second connection to the
   display, as when a program holds the display for itself. Which one did is not
-  known. Some 190 starts in a nested display did not bring it back. A way out
-  is another console (`Ctrl+Alt+F3`) and stopping the app there.
+  known. Some 190 starts in a nested display did not bring it back. The
+  framework opens that connection at every start, for shortcuts that work
+  outside the app; the app has none and cannot turn it off. To be asked of
+  Electrobun. A way out is another console (`Ctrl+Alt+F3`) and stopping the
+  app there.
   *Seen by: app on Linux (X11), 2026-12-23.*
+- **Unsaved text seems to be gone after a link to the project was turned and the window
+  did not notice before it closed.** The link is turned in the app's own terminal, while
+  the app is closed, or a moment before it closes, and it is opened again: no tabs, no
+  unsaved text, and nothing is said. The text is still kept with the folder the link led to
+  before, and comes back when the link leads there again. Coming back to the window once
+  after the turn is enough for all to be well (ADR 0131). It should be said, at least.
+  *Seen by: app, 2026-12-29.*
 
 ## P3
 
@@ -32,19 +42,6 @@ None open.
   typed into the document, after a click that had missed. It was decided so, and is
   for the user to change.
   *Seen by: app, 2026-12-24.*
-- **The window is white for some 0.7 s as it opens on Windows,** also in a dark
-  theme, while the system's browser part starts. After that the app draws its
-  frame in the last colours. The framework has no setting for the colour.
-  *Seen by: app on Windows, 2026-12-23.*
-- **The start on Windows takes about 3 s.** One second of it is the page's files
-  (8.6 MB) handed over one after another by the framework, some 65 ms for each
-  MB. What is left to take out of them is the panels that are not open.
-  *Seen by: app on Windows, 2026-12-23.*
-- **After a crash the tabs may be those of some minutes before.** Which files are
-  open is kept in the page's own store, which the system's browser part writes
-  to the disk at a limited rate. Unsaved text is kept apart and at once, and
-  comes back with its file.
-  *Seen by: app on Windows, stopped from outside, 2026-12-27.*
 - **A short script scrolled the line being written out of sight** once: 16
   lines, scrolled to the end under the sticky line. Three tries to repeat it
   failed: typing brought the line back below the sticky line each time.
@@ -52,89 +49,67 @@ None open.
 - **`ExecFunction(sName: …, aParameters: …)` stands on almost every line** as
   parameter hints, always the same two words, and `DoProc` has two of its own.
   `starlims-lsp` 0.39.0 gives them whatever the least number of parameters is
-  set to. To be asked of the server: hint the target's own parameters, not
-  the dispatcher's.
+  set to. Asked of the server (mahoskye/starlims-lsp#422): hint the target's own
+  parameters, not the dispatcher's.
   *Seen by: app, 2026-12-25, and the server's code.*
-- **A release's list of scripts breaks the table rule** when a script's name is
-  longer than 20 characters (`Reports.CalibrationSheet`), and a name cannot be
-  made shorter. The rule is [ADR 0008](../adr/0008-a-table-in-documentation-has-at-most-four-columns.md)'s,
-  and is for the user to change.
-  *Seen by: app, 2026-12-25.*
 - **A test script with more than 12 small procedures is told to check what it is
   responsible for.** The note is the style guide's, by way of the server, and
   has no exception for tests.
   *Seen by: app, 2026-12-25.*
-- **A tab stays on an empty line that is saved with the cursor on it.** Enter indents the
-  next line, and leaving the line takes the indent away again, but saving before
-  leaving it writes the tab. VS Code does the same unless told to trim.
-  *Seen by: app, 2026-12-25.*
 - **A call to a procedure that no longer exists is told of only in an open file.** After
   a split or a rename by hand, callers in closed scripts are in Problems nowhere, and
-  neither is a class field that is gone. To be asked of `starlims-lsp`: diagnostics for the
-  workspace's closed files, and for undeclared fields.
+  neither is a class field that is gone. Asked of `starlims-lsp`: diagnostics for the
+  workspace's closed files (mahoskye/starlims-lsp#423). Unknown fields it leaves out on
+  purpose, since assigning one makes it.
   *Seen by: app, 2026-12-25.*
-- **About forty places look for code in Markdown by a scan of their own**, and most know
-  no code that begins on a list item's own line (`1.` and the fence after it). The document
-  editor, making tasks, the outline and formatting do. The exports to Word and PDF, the
-  checks of documents and the wrapping of a selection may take what comes after such code
-  for code. It is rarely written so; the mend is one reader for all of them.
-  *Seen by: the code, 2026-12-26.*
 - **Health is silent about a renamed category whose only call is a script's own.** A script
   that calls itself by the name its category had before looks the same as one that covers a
   vendor's script of its name, and a wrong hint is worse than none. As soon as another script
   of that category is called by the old name, both are listed.
   *Seen by: report, 2026-12-27.*
-- **Two tabs of a browser that show the same project share one place for unsaved text.**
-  The application opens no second one itself (it says that the browser has one window), but
-  a tab copied by hand is one: of a file that is unsaved in both, the text of the tab that was
-  typed in last is there after a restart.
-  *Seen by: app, 2026-12-27.*
-- **On a Mac, Cmd+G asks for a line.** Sublime Text and VS Code find the next match with it
-  there and ask for a line with Ctrl+G. The window's keys are written once for every
-  system, with Ctrl where a Mac holds Cmd, and Ctrl with a letter is left to the Mac's
-  own cursor keys. F3 finds the next match.
-  *Seen by: test in the app that says it is a Mac, 2026-12-28.*
-- **The names of procedures push search results down.** They come a quarter of a second
-  after the results, one row above the lines of each, and move what is below them by 36
-  pixels. Somebody who clicks in that moment folds the file above the one that was meant.
-  *Seen by: test in the app, 2026-12-28.*
-- **A stash dropped in a terminal shows late in a worktree or a folder below the
-  repository's top.** Git's own files lie outside the open folder there, so the row of
-  stashes is right again when the window has the focus back.
-  *Seen by: the code, 2026-12-27.*
-- **A project folder that is a link cannot be read after another program turns the
-  link to another folder.** The app notices it and the language server starts anew, but
-  each file in it is refused with "outside the workspace" until the folder is taken out
-  of the project and added again. Where the link leads is asked once, when the folder is
-  opened, and the local history, the read-only checks and git go by it.
-  *Seen by: the backend, 2026-12-28.*
-- **An ordinary folder within a project that another program swaps whole is not
-  noticed.** The call graph goes on showing a script that is gone, and not the one that
-  came, until the language server is started again. A project folder is noticed
-  (ADR 0127). *Seen by: the running app, 2026-12-28.*
-- **A name typed before the box for it is drawn goes into the script.** The box has the
-  keyboard as soon as it is there, but first the language server is asked. At 10 ms
-  after F2 nothing went wrong, with no time at all it did. With Ctrl+A in between, the
-  whole script is replaced by the name; undo brings it back.
-  *Seen by: test in the app, also on a slow Mac, 2026-12-28.*
-- **What is typed right after Enter in "Go to file" goes into the file one was in,** when
-  no time at all lies between the keys. At 40 ms nothing goes wrong. The same holds for
-  the lists of branches and of colour themes (ADR 0121).
-  *Seen by: test in the app, 2026-12-28.*
-- **A long table that is scrolled far down moves by about a dozen rows when another
-  program adds a row.** The heights of the rows above are guessed anew. The chosen cell
-  stays on its row. *Seen by: test in the app, 2026-12-28.*
-- **A search result in a plan that is written on one line is listed under "End › End",**
-  whichever step it is in. It leads to the right step.
-  *Seen by: test in the app, 2026-12-28.*
-- **"Debug: Run / Debug current file" runs the whole script while Run and Debug was never
-  open.** The panel chooses the first procedure of a script that has nothing outside its
-  procedures, and the command only takes over what the panel chose.
+- **The start on Windows takes three to five seconds.** The page begins only 2 to 3 s
+  after the start, once the system's browser part is there. Reading 2 MB less before the
+  first drawing gained nothing that could be measured, and was taken out again
+  ([ADR 0136](../adr/0136-the-window-has-its-colour-before-its-page.md)). The very first
+  start is white until then.
+  *Seen by: app on Windows, ten starts each by turns, 2026-12-29.*
+- **Of a document that is unsaved in two tabs of a browser one text is kept,** the one
+  typed in last. The notice says so. Text that came back after a start and is given up in
+  one tab is forgotten, though the other tab still shows it
+  ([ADR 0132](../adr/0132-the-open-tabs-are-kept-with-the-unsaved-text.md)).
+  *Seen by: app and code, 2026-12-29.*
+- **A run within 0.3 s of typing can go by the text before it.** With Run and Debug open,
+  which procedure is run is decided from what the language server said last.
   *Seen by: the code, 2026-12-29.*
-- **Letters typed before the list of branches is there are lost.** The list opens once git has
-  named the branches, a few tenths of a second on a slow Windows machine. Enter then takes the
-  branch one is on, and nothing is switched.
-  *Seen by: test in the app on Windows, 2026-12-29.*
-- **While the app starts, the outline says that the language server is not running** and how to
-  restart it, on a slow Windows machine for a second or more. It is about to start by itself.
-  *Seen by: test in the app on Windows, 2026-12-29.*
+- **What is typed right behind most commands goes where the keyboard is** until their box
+  is there: Settings from the command list, say. The lists of git, the terminal, a rename and
+  "Go to file" hold the keys. A rule for all commands was tried and lost letters in Search,
+  since a command cannot say beforehand whether it opens something
+  ([ADR 0130](../adr/0130-keys-wait-for-what-they-are-meant-for.md)).
+  *Seen by: the code, 2026-12-29.*
+- **A name typed ahead with an input method or a dead key is not held** until its box is
+  there ([ADR 0130](../adr/0130-keys-wait-for-what-they-are-meant-for.md)): only the
+  browser can put such letters together.
+  *Seen by: the code, 2026-12-29.*
+- **A branch or a tag made in a terminal shows late in a worktree or below the
+  repository's top,** when the window has the focus back. Switching, committing and
+  stashes are noticed at once.
+  *Seen by: the code, 2026-12-29.*
+- **After a crash, which panels were open and where the cursor stood may be minutes
+  old.** Tabs and unsaved text are kept at once; the rest is in the page's own store.
+  *Seen by: the code, 2026-12-29.*
+- **A note of 300 KB with a block of code every few lines answers a key after half a
+  second or more.** One with a usual share of code takes some 50 ms and more on a busy machine.
+  *Seen by: report, 2026-12-29.*
+- **In a ticket's release packet as Markdown a cell that reads `![x](y)` has its address
+  changed,** also in the code font. The packet's Word and HTML and the manifest are right.
+  *Seen by: report, 2026-12-29.*
+- **Code that is fenced four spaces in under an item has two spaces too many** before each
+  line in Word and Jira.
+  *Seen by: report, 2026-12-29.*
+- **A picture pasted into a script or a JSON file writes `image.png` there,** and into a
+  table it does nothing and says nothing.
+  *Seen by: report, 2026-12-29.*
+- **A copied tab that only shows a document says "unsaved changes" of it** after the
+  other tab has saved. Nothing of it is kept.
+  *Seen by: report, 2026-12-29.*

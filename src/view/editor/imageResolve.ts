@@ -111,7 +111,10 @@ export function imageCacheStats(): { entries: number; chars: number } {
 	return { entries: dataUrlCache.size, chars: dataUrlCacheChars };
 }
 
-/** Clears cached image data URL (e.g. if an image file changes on disk or a new folder opens). */
+/**
+ * Drops what was read of a picture, or of all in a folder, that changed on the disk, and has those that are shown drawn again.
+ * Without a path everything is forgotten, what is on the screen too: only for when another project opens.
+ */
 export function invalidateImageCache(path?: string) {
 	if (path) {
 		const prev = dataUrlCache.get(path);
@@ -121,14 +124,14 @@ export function invalidateImageCache(path?: string) {
 		}
 		const canon = canonical(path);
 		for (const [k, v] of [...dataUrlCache.entries()]) {
-			if (canonical(k) === canon) {
+			if (isInside(canon, canonical(k))) {
 				dataUrlCacheChars -= v.length;
 				dataUrlCache.delete(k);
 			}
 		}
 		workspaceFilesCache = null;
-		// A picture drawn from this file is drawn again (see pictureDrawnAgain): dropping what was read of it is not seen by itself.
-		for (const seen of picturesSeen.values()) if (seen.file === canon) seen.again += 1;
+		// A picture drawn from this file, or from one in this folder, is drawn again (see pictureDrawnAgain): dropping what was read of it is not seen by itself.
+		for (const seen of picturesSeen.values()) if (seen.file && isInside(canon, seen.file)) seen.again += 1;
 	} else {
 		dataUrlCache.clear();
 		dataUrlCacheChars = 0;

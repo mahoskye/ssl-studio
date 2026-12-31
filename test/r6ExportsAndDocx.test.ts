@@ -26,6 +26,7 @@ import {
 } from "../src/shared/docExport";
 import { checkTables } from "../src/shared/docTables";
 import type { DocFile } from "../src/shared/protocol";
+import { documentMarkdown } from "../src/view/editor/markdownHtml";
 import { DEFAULT_TEMPLATES, renderTemplate } from "../src/shared/templater";
 
 /** Builds minimal valid PNG bytes carrying exact `width` x `height` in its IHDR chunk. */
@@ -796,4 +797,55 @@ describe("Wave 3.3 — Ordered STARLIMS Deployment Runbook, FK Topological Sort,
 		expect(csvRows.some((r) => r[1] === "Business Test" && r[2] === "Routes rush order")).toBe(true);
 		expect(csvRows.some((r) => r[1] === "Registry: Application settings" && r[2] === "RUSH_MODE")).toBe(true);
 	});
+});
+
+test("the lists of a release keep the rule for tables, however long the names in a registry are and however many columns it has", () => {
+	const registries = [{ title: "Reports and labels", headers: ["report", "kind", "used by", "ticket", "status", "note"], rows: [["Reports.CalibrationSheet", "report", "Gauges.PrintCalibration", "WL-7", "new", "One page | A4\nfor each gauge"], ["Reports.Levels", "", "", "WL-7", "", ""]] }];
+	const scripts = [{ ref: "src/Reports/CalibrationSheet.ssl", kind: "SSL script", ticket: "WL-7" }];
+	const about = { projectName: "Wells", generatedOn: "2026-12-29", ticketKey: "WL-7", ticketTitle: "Calibration", scopeTickets: [], tickets: [], releaseName: "R1" };
+	const none = { ticketBody: "", specs: [], plans: [], testScripts: [], subtickets: [], related: [], decisions: [], questions: [], ticketFiles: [] };
+	for (const text of [
+		assembleTicketPacketMarkdown({ ...about, ...none, status: "open", registries }),
+		assembleDeploymentManifestMarkdown({ ...about, scripts, sqlArtifacts: [], registries }),
+		assembleReleaseBundleMarkdown({ ...about, scripts, sqlArtifacts: [], registries }),
+	]) {
+		expect(checkTables(text)).toEqual([]);
+		expect(text).toContain("### Reports and labels\n\n- **Reports.CalibrationSheet** — kind: report; used by: Gauges.PrintCalibration; ticket: WL-7; status: new; note: One page | A4 for each gauge\n- **Reports.Levels** — ticket: WL-7\n");
+	}
+});
+
+/** Cells that Markdown, HTML or a reader of them here would take for something else, alone or with one in the next column. */
+const SIGNS = ["* _ \\ < > & | [ ] ` ~ # - 1. +", "*.csv", "*.*", "\\\\gauges\\in", "From <site> only", "<none>", "<b>", "</b>", "- item", "1. First", "+ more", "# Heading", "> 5", "[ ] OPEN*", "~~old~~", "~5 m", "$x$ and $y$", "==wet==", "#tag", "[[WL-7]]", "[a](b.md)", "a_b_c", "_edge_", "__init__", "&lt;b&gt;", "&#42;", "R&D; Q & A", "`x`", "``", "ends in `", "C:\\", "http://a.example/x_y_z", "www.a.example/*", "<= 0.5", "0 */6 * * *", "-", "=", "One page | A4"];
+const xmlWords = (xml: string) => xml.replace(/<[^>]*>/g, "").replace(/&(lt|gt|quot|apos|#39|amp);/g, (_, name: string) => ({ lt: "<", gt: ">", quot: '"', apos: "'", "#39": "'", amp: "&" })[name]!);
+/** The lines of a list, as Word shows them and as the page does. */
+const shownIn = (markdown: string) => ({
+	word: [...new TextDecoder().decode(unpackZip(markdownToDocx({ title: "Release", markdown })).get("word/document.xml")!).matchAll(/<w:p[ >].*?<\/w:p>/gs)].map(([one]) => xmlWords(one).replace(/^[•☐]\s*/, "")),
+	html: [...(documentMarkdown.parse(markdown, { async: false }) as string).matchAll(/<li>(.*?)<\/li>/gs)].map(([, one]) => xmlWords(one!).trim()),
+});
+
+test("a cell of a registry stands in a release as it stands in the file, in Markdown, Word and HTML, whatever signs are in it", () => {
+	const next = (at: number) => SIGNS[at % SIGNS.length]!;
+	const rows = SIGNS.map((sign, at) => [sign, next(at + 1), next(at + 2), "WL-7", next(at + 3)]);
+	const of = (title: string, ...headers: string[]) => ({ title, headers: [...headers.slice(0, 3), "ticket", headers[3]!], rows });
+	const registries = [of("Settings", "setting", "value", "where", "*note*"), of("Jobs", "job", "runs", "calls", "note"), of("Roles", "role", "may do", "x_", "note"), of("Reports", "report", "kind", "used by", "note"), of("Interfaces", "interface", "direction", "how", "note")];
+	const about = { projectName: "Wells", generatedOn: "2026-12-29", ticketKey: "WL-7", ticketTitle: "Loggers", scopeTickets: [], tickets: [], releaseName: "R1", scripts: [], sqlArtifacts: [], registries };
+	const none = { ticketBody: "", specs: [], plans: [], testScripts: [], subtickets: [], related: [], decisions: [], questions: [], ticketFiles: [] };
+	const lines = registries.flatMap(({ headers, rows }) => rows.map((row) => `${row[0]} — ${headers.slice(1).map((header, at) => `${header}: ${row[at + 1]}`).join("; ")}`));
+	for (const text of [
+		assembleTicketPacketMarkdown({ ...about, ...none, status: "open" }),
+		assembleDeploymentManifestMarkdown(about),
+		assembleReleaseBundleMarkdown(about),
+	]) {
+		const { word, html } = shownIn(text);
+		expect(word.filter((line) => line.includes("; ticket: WL-7; "))).toEqual(lines);
+		expect(html.filter((line) => line.includes("; ticket: WL-7; "))).toEqual(lines);
+		for (const sign of SIGNS) expect(text).toContain(sign);
+	}
+	// The steps of the runbook say the same cells.
+	const steps = rows.flatMap(([a, b, c]) => [`Pause scheduled job ${a} (schedule: ${b}, calls: ${c}).`, `Resume scheduled job ${a} and confirm clean first run.`, `Apply setting ${a} = ${b} (${c}).`, `Update role ${a} — ${b}.`, `Deploy report/label ${a} (${b}) — used by ${c}.`, `Enable & verify interface ${a} (${b} / ${c}).`]);
+	const { word, html } = shownIn(assembleDeploymentRunbook(about));
+	for (const step of steps) {
+		expect(word).toContain(step);
+		expect(html).toContain(step);
+	}
 });

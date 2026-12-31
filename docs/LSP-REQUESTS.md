@@ -489,7 +489,10 @@ contract checks in `test/lsp036Answers.test.ts`.
 
 ## What 0.37.0 to 0.39.0 changed (2026-12-24)
 
-SSL Studio pins `starlims-lsp` **0.39.0**. Every request made so far is answered.
+SSL Studio pins `starlims-lsp` **0.39.0**. Every request filed up to then (L1 to
+L25 and L27) is answered. What was found since, L28 to L36, stands
+[below](#l28-a-variable-that-only-an-assignment-makes-found-on-2026-12-25-filed-as-417),
+filed on 2026-12-29 as #417 to #423, but for L35.
 `test/lsp039Answers.test.ts` asks the pinned server each of them.
 
 | Request | Issue | Since |
@@ -647,7 +650,7 @@ mahoskye/starlims-lsp#410, L27 as #411.
 - **Wanted:** where only the `*/` is stranded, a message that says so, and a fix
   that takes it away.
 
-### L28: a variable that only an assignment makes (found on 2026-12-25, not filed yet)
+### L28: a variable that only an assignment makes (found on 2026-12-25, filed as #417)
 
 - **Now:** `aRow := aLines[nAt][2];` in a procedure that has no `:DECLARE` for `aRow`
   gives no finding, also with `undeclaredVariables` on: the check leaves out on purpose
@@ -657,7 +660,7 @@ mahoskye/starlims-lsp#410, L27 as #411.
   declared nowhere in the file. The style guide asks for `:DECLARE` for every local
   variable.
 
-### L29: a call whose script is not there is called resolved (found on 2026-12-26, not filed yet)
+### L29: a call whose script is not there is called resolved (found on 2026-12-26, filed as #418)
 
 - **Now:** `DoProc("Reports.DayCount.LateCount")` after the script was moved to
   `Orders/DueDate.ssl`: `ssl/callGraph` gives the call with `resolved: true` and leads to
@@ -666,7 +669,7 @@ mahoskye/starlims-lsp#410, L27 as #411.
 - **Wanted:** `resolved: false` where the script that is named does not exist. A script of
   another name could be given beside it, as a guess.
 
-### L30: a variable that is read and never given a value (found on 2026-12-26, not filed yet)
+### L30: a variable that is read and never given a value (found on 2026-12-26, filed as #419)
 
 - **Now:** a procedure declares `sCourier`, hands it on to a call, and no line of it gives the
   variable a value: no finding. The agent had lost the line `sCourier := …` when it moved code
@@ -674,7 +677,7 @@ mahoskye/starlims-lsp#410, L27 as #411.
 - **Wanted:** a finding for a local variable that is read, and that nothing in its procedure
   assigns, takes as a parameter or hands on by reference.
 
-### L31: where a string goes (found on 2026-12-27, not filed yet)
+### L31: where a string goes (found on 2026-12-27, filed as #420)
 
 - **Now:** `ssl/lexicalTokens` says where the strings of a script are, and `ssl/syntaxTree` goes
   down to whole statements. Whether a string is an argument, and of which call, or is given to
@@ -684,7 +687,7 @@ mahoskye/starlims-lsp#410, L27 as #411.
   number of the argument, the variable it is given to, or the operator it is joined with. And
   for a variable, the places in its procedure where it is written and read.
 
-### L32: a SQL data source under a header alone (found on 2026-12-27, not filed yet)
+### L32: a SQL data source under a header alone (found on 2026-12-27, filed as #421)
 
 - **Now:** a `.ds` that opens with `/* Readings;` and goes on with `SELECT …` on the next line is
   checked as SSL: `comment_text_after_terminator` on line 1, and an error for each `T.COLUMN`.
@@ -693,7 +696,7 @@ mahoskye/starlims-lsp#410, L27 as #411.
 - **Wanted:** that it is read as SQL there too, or, if STARLIMS does not take such a file, one
   finding that says what the header lacks.
 
-### L33: a class or a data source is found by its last name alone (found on 2026-12-28, not filed yet)
+### L33: a class or a data source is found by its last name alone (found on 2026-12-28, filed as #418)
 
 - **Now:** with `Rain/Gauge.ssl` and `Snow/Gauge.ssl` in a project, `ssl/callGraph` gives for
   `CreateUdObject("Snow.Gauge")` an edge to each of the two, both resolved and with the same
@@ -701,3 +704,32 @@ mahoskye/starlims-lsp#410, L27 as #411.
   the same. So a flow chart cannot tell that its code reads the wrong gauge.
 - **Wanted:** one edge, to the file of the category that is written. Where that one does not
   exist, `resolved: false`, as asked for in L29.
+
+### L34: hints that name the dispatcher's parameters (found on 2026-12-25, filed as #422)
+
+- **Now:** `ExecFunction("Rain.Gauge.Read", {sGauge, dDay})` is hinted with `sName:` and
+  `aParameters:`, the same two words on every such line, and `DoProc` with two of its own.
+  They stay whatever the least number of parameters is set to. Only a `DoProc` of a procedure
+  in the same script has that one's own names as well.
+- **Wanted:** where the target is known, the names of its own parameters before the values in
+  the list (`sGauge:`, `dDay:`), and no hint for the dispatcher's two. Where it is not known,
+  none.
+
+### L35: size notes in a script of tests (found on 2026-12-25, not asked)
+
+- **Now:** `script_size_review` tells a script with more than 12 procedures to check what it is
+  responsible for. A script of tests has one small procedure for each case, and is told so
+  as it should be growing.
+- **Wanted:** a setting for scripts to which the count of procedures does not apply, by a pattern
+  of their path, or the count left out where the procedures are short. Whether the style guide
+  wants the exception is for the guide to say first, so the server has not been asked.
+
+### L36: findings for files that are not open (found on 2026-12-25, filed as #423)
+
+- **Now:** after a procedure is split off or renamed by hand, `unknown_procedure` and
+  `unknown_method` tell of the calls left behind only in files that are open. The callers in
+  closed scripts are listed nowhere. A field of a class that is gone is told of in no file.
+- **Wanted:** on request, the findings of the workspace's closed files, at least those that
+  depend on other files (`workspace/diagnostic`, or a request of its own that can be stopped
+  and answers in parts). The field was not asked for: the server
+  leaves fields out on purpose, since assigning one makes it.

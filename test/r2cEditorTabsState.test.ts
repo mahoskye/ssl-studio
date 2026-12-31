@@ -4,7 +4,7 @@ import { flush } from "solid-js";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tabLabels } from "../src/view/editor/tabs";
-import { packTabs, packViews, tabsKey, unpackTabs, viewsKey } from "../src/view/editor/sessionTabs";
+import { packTabs, packViews, unpackTabs, viewsKey } from "../src/view/editor/sessionTabs";
 import { withEdits } from "./withEdits";
 import { allAnswered } from "./late";
 
@@ -620,10 +620,11 @@ describe("state.ts — lifecycle & race-condition repairs", () => {
 	});
 
 	test("restoreTabs finally guard does not wipe Workspace B persisted tabs/views when switching workspaces mid-restore", async () => {
-		// Seed persisted tabs & views for both workspaces via real remember/recall storage
-		remember(tabsKey("/wsA"), packTabs([{ tabs: ["/wsA/slow.ssl"], active: "/wsA/slow.ssl" }], 0));
+		// The tabs that the backend has kept, and the views that the window remembers, for both workspaces
+		const keptTabs = new Map<string, string>();
+		keptTabs.set("/wsA", packTabs([{ tabs: ["/wsA/slow.ssl"], active: "/wsA/slow.ssl" }], 0));
 		remember(viewsKey("/wsA"), packViews("explorer", "problems", "health"));
-		remember(tabsKey("/wsB"), packTabs([{ tabs: ["/wsB/keep.ssl"], active: "/wsB/keep.ssl" }], 0));
+		keptTabs.set("/wsB", packTabs([{ tabs: ["/wsB/keep.ssl"], active: "/wsB/keep.ssl" }], 0));
 		remember(viewsKey("/wsB"), packViews("docs", "output", "objects"));
 
 		let resolveSlowRead!: (v: any) => void;
@@ -633,6 +634,8 @@ describe("state.ts — lifecycle & race-condition repairs", () => {
 					resolveSlowRead = resolve;
 				});
 			}
+			if (method === "tabsKept") return keptTabs.get(String(args[0])) ?? null;
+			if (method === "tabsKeep") keptTabs.set(String(args[0]), String(args[1]));
 			return null;
 		};
 
@@ -660,7 +663,7 @@ describe("state.ts — lifecycle & race-condition repairs", () => {
 		await restoringA;
 
 		// Workspace B's persisted tabs and views must remain completely intact!
-		expect(unpackTabs(recall(tabsKey("/wsB")))).toEqual({
+		expect(unpackTabs(keptTabs.get("/wsB"))).toEqual({
 			groups: [{ tabs: ["/wsB/keep.ssl"], active: "/wsB/keep.ssl" }],
 			activeGroup: 0,
 		});

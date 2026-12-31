@@ -44,7 +44,7 @@ import { workspaceTags } from "../../shared/tags";
 import { codeMatchesRef, descendantTickets, scriptsForTicket, ticketForFile, ticketWork } from "../../shared/workContext";
 import { recall, remember } from "../graph/canvas";
 import { boxHistory } from "./boxHistory";
-import { nodeLines, parsePlan } from "../plan/model";
+import { heldAt, parsePlan } from "../plan/model";
 import { docs } from "../project";
 import { ticketAtHand } from "../projectDocs";
 import { followMatches, matchesDue, matchesNow, placeOfMatch, type ListedHit, type Search as Followed } from "../searchReplacePlaces";
@@ -1464,27 +1464,25 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 					if (!text) return out;
 					const parsed = parsePlan(text);
 					if (!parsed.plan) return out;
-					const nLines = nodeLines(text, parsed.plan);
+					const held = heldAt(text, parsed.plan);
 					const groupById = new Map(parsed.plan.groups.map((g) => [g.id, g.name]));
 					const nodeById = new Map(parsed.plan.nodes.map((n) => [n.id, n]));
-					const lineToNodeId = new Map<number, string>();
-					for (const [id, ln] of nLines) lineToNodeId.set(ln, id);
+					const short = (words: string, most: number) => {
+						const clean = words.replace(/\s+/g, " ").trim();
+						return clean.length > most ? `${clean.slice(0, most - 1)}…` : clean;
+					};
+					const nameAt = (line: number, column: number) => {
+						const at = held(line, column);
+						if (!at) return planLineBreadcrumb(text, line);
+						if ("edge" in at) return `Edge › ${[at.edge.from, at.edge.to].map((id) => short(nodeById.get(id)?.text || id, 28)).join(" -> ")}`;
+						const { group, kind, text: says, id } = at.node;
+						const stage = group ? groupById.get(group) : undefined;
+						return `${stage || (kind === "decision" ? "Decision" : kind === "call" ? "Call" : kind === "start" ? "Start" : kind === "end" ? "End" : "Step")} › ${short(says, 38) || id}`;
+					};
 					for (const line of lines) {
-						const directId = lineToNodeId.get(line.line);
-						if (directId) {
-							const n = nodeById.get(directId);
-							if (n) {
-								const stage = n.group ? groupById.get(n.group) : undefined;
-								const kindLabel =
-									n.kind === "decision" ? "Decision" : n.kind === "call" ? "Call" : n.kind === "start" ? "Start" : n.kind === "end" ? "End" : "Step";
-								const cleanTxt = n.text.replace(/\s+/g, " ").trim() || directId;
-								const shortTxt = cleanTxt.length > 38 ? `${cleanTxt.slice(0, 37)}…` : cleanTxt;
-								say(line, `${stage || kindLabel} › ${shortTxt}`);
-								continue;
-							}
-						}
-						const crumb = planLineBreadcrumb(text, line.line);
-						if (crumb) say(line, crumb);
+						// A plan can stand on one line, whole, and what is found in it lies in several steps: the first is the one a click goes to.
+						const names = [...new Set(line.matches.map(({ column }) => nameAt(line.line, column)).filter(Boolean))];
+						if (names.length) say(line, names.length > 1 ? `${names[0]} +${names.length - 1}` : names[0]!);
 					}
 					return out;
 				}
@@ -1517,11 +1515,6 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		},
 	);
 	const place = (line: LineHit) => places()?.get(line.matches[0]!.id!) ?? "";
-	const byPlace = (list: LineHit[]) => {
-		const map = new Map<string, LineHit[]>();
-		for (const line of list) map.set(place(line), [...(map.get(place(line)) ?? []), line]);
-		return [...map];
-	};
 	/** The switches that narrow a search, by the names on their buttons: what to try without when nothing is found. */
 	const switchesOn = () => [caseSensitive() ? "Aa" : "", wholeWord() ? "ab" : "", regex() ? ".*" : ""].filter(Boolean);
 	const narrowed = () => Boolean(searched().include?.trim() || searched().exclude?.trim() || searched().paths !== undefined || searched().openEditorsOnly);
@@ -2441,8 +2434,9 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		</Show>
 	);
 
-	const HitRow = (props: { line: LineHit; depth: number }) => {
+	const HitRow = (props: { line: LineHit; depth: number; begins: boolean }) => {
 		const rowKey = () => `${props.line.path}:${props.line.line}`;
+		const innermost = () => place(props.line).split(" › ").at(-1)!;
 		const isActive = () => props.line.matches.some((match) => match.id === activeMatch());
 		/** The line's parts, each marked match with the column it starts at. */
 		const parts = () => {
@@ -2474,7 +2468,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 				key={rowKey()}
 				style={{ "padding-left": `${8 + props.depth * 14}px` }}
 				label={props.line.text.trim()}
-				title={`Line ${props.line.line}${props.line.matches.length > 1 ? `, ${props.line.matches.length} matches` : ""}: ${props.line.text.trim()}`}
+				title={`Line ${props.line.line}${props.line.matches.length > 1 ? `, ${props.line.matches.length} matches` : ""}: ${props.line.text.trim()}${place(props.line) ? `\n${place(props.line)}` : ""}`}
 				// To stay or for a look, a result opens at its match.
 				onKeep={() => openMatch(props.line, true)}
 				onActivate={() => openMatch(props.line, false)}
@@ -2506,6 +2500,9 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 						}
 					</For>
 				</span>
+				<Show when={props.begins && !props.line.text.includes(innermost())}>
+					<span class="search-line-place">{innermost()}</span>
+				</Show>
 				<span class="search-row-actions">
 					<Show when={canReplace()}>
 						<button
@@ -2542,35 +2539,16 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 		);
 	};
 
-	const FilePlaces = (props: { list: LineHit[]; depth: number }) => {
-		const grouped = createMemo(() => byPlace(props.list));
-		return (
-			<For each={grouped()} keyed={([where]) => where}>
-				{(entry) => {
-					const where = () => entry()[0];
-					const lines = () => entry()[1];
-					return (
-						<Show
-							when={where()}
-							fallback={
-								<For each={lines()} keyed={(line) => line.matches[0]!.id}>
-									{(line) => <HitRow line={line()} depth={props.depth} />}
-								</For>
-							}
-						>
-							<div class="tree-row place" style={{ "padding-left": `${8 + props.depth * 14}px` }} title={where()} aria-hidden="true">
-								<IndentGuides depth={props.depth} />
-								<span class="label">{where()}</span>
-							</div>
-							<For each={lines()} keyed={(line) => line.matches[0]!.id}>
-								{(line) => <HitRow line={line()} depth={props.depth} />}
-							</For>
-						</Show>
-					);
-				}}
-			</For>
-		);
-	};
+	/**
+	 * The name of a place comes a moment after the results, so it stands on the first line that lies in it, to the right: a row
+	 * of its own would move the rows below it under the mouse (ADR 0134). It is the innermost name, for there is little room, and
+	 * the row's title has the others. A line that says the name itself goes without.
+	 */
+	const FileLines = (props: { list: LineHit[]; depth: number }) => (
+		<For each={props.list} keyed={(line) => line.matches[0]!.id}>
+			{(line, at) => <HitRow line={line()} depth={props.depth} begins={place(line()) !== (at() ? place(props.list[at() - 1]!) : "")} />}
+		</For>
+	);
 
 	const FileGroupView = (props: { path: string; relPath: string; list: LineHit[]; depth: number; showDir: boolean }) => {
 		const foldKey = () => `file:${props.path}`;
@@ -2654,7 +2632,7 @@ export function Search(props?: { initialInputEl?: HTMLInputElement | null; onTes
 					</span>
 				</Row>
 				<Show when={open()}>
-					<FilePlaces list={props.list} depth={props.depth + 1} />
+					<FileLines list={props.list} depth={props.depth + 1} />
 				</Show>
 			</>
 		);

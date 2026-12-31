@@ -1,6 +1,7 @@
 import { marked, type Token } from "marked";
 import { fenced } from "./catalog";
 import { bodyOffset, frontMatter, plainMarkdown } from "./frontMatter";
+import { codeLines } from "./markdownCode";
 import { isFenceClose, matchFenceOpen, type FenceOpener } from "./markdownFences";
 import { baseName, dirName, isInside, relativePath, relativeTo, resolvePath } from "./paths";
 import { linkedLines } from "./projectDocs";
@@ -712,8 +713,7 @@ export function rewriteHeadingReferences(
 	const oldSlug = options.oldAnchor.toLowerCase();
 	const oldHeadingLower = options.oldHeading.trim().toLowerCase();
 	let count = 0;
-	let fenceChar = "";
-	let fenceLen = 0;
+	const inCode = codeLines(markdown);
 	const slugOf = (words: string) =>
 		words
 			.toLowerCase()
@@ -845,27 +845,7 @@ export function rewriteHeadingReferences(
 		const lineNum = idx / 2;
 		const line = lines[idx]!;
 		if (lineNum < fmLines) continue;
-		const fm = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
-		if (fm) {
-			const ch = fm[1]![0]!;
-			const len = fm[1]!.length;
-			const rest = line.slice(fm[0].length);
-			if (!fenceChar) {
-				// Per CommonMark §4.5, a backtick fence info string cannot contain backticks.
-				if (!(ch === "`" && rest.includes("`"))) {
-					fenceChar = ch;
-					fenceLen = len;
-					continue;
-				}
-			} else {
-				if (ch === fenceChar && len >= fenceLen && /^[ \t]*$/.test(rest)) {
-					fenceChar = "";
-					fenceLen = 0;
-				}
-				continue;
-			}
-		}
-		if (fenceChar) continue;
+		if (inCode(lineNum)) continue;
 
 		// Split out CommonMark inline code spans so we never rewrite examples inside backticks.
 		const segs = splitInlineCodeSpans(line);

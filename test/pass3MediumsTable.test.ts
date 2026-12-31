@@ -404,7 +404,7 @@ describe("a table with CRLF rows and bare LF inside cells is saved as it was", (
 
 	test("save() takes the text it writes through tableTextToWrite (source text: save needs Monaco and a backend)", () => {
 		const src = readFileSync(join(import.meta.dir, "../src/view/state.ts"), "utf8");
-		expect(src.includes("const text = tableTextToWrite(path, doc.model.getValue(), doc.savedText);")).toBe(true);
+		expect(src.includes("const text = tableTextToWrite(path, textToSave(doc.model), doc.savedText);")).toBe(true);
 	});
 });
 

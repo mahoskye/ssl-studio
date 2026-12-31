@@ -62,3 +62,53 @@ test("the run button stays where it is when the procedures of a script are liste
 test("a run asked for by the button before the procedures of a script are known is one of its procedure, not of the whole script", isOfTheProcedure((app) => app.click(".debug-run-btn")));
 
 test("a run asked for by the command before the procedures of a script are known is one of its procedure, not of the whole script", isOfTheProcedure((app) => app.command("Debug: Run / Debug current file")));
+
+test("the command runs the first procedure of a script that has nothing outside its procedures, while Run and Debug was never open", inApp(setUp, async (app) => {
+	const ran = async (count: number) => {
+		await app.command("Debug: Run / Debug current file");
+		await app.until("the script was run", () => asked.length === count);
+	};
+	asked.length = 0;
+	await app.open("Depths.ssl");
+	await ran(1);
+	// The next script has a choice of its own, not what the one before it left.
+	await app.open("Weekly.ssl");
+	await ran(2);
+	expect(asked.map(({ scriptName, procedure }) => [scriptName, procedure])).toEqual([["Wells.Depths", "DepthOf"], ["Reports.Weekly", "Weekly"]]);
+}));
+
+/** Code of its own under a declaration, and only declarations and comments: the first is run whole, the second begins with its first procedure. */
+const CODE = ':DECLARE nTotal;\n\nnTotal := DoProc("ClearOld", {2019}) + 1;\n:RETURN nTotal;\n\n:PROCEDURE ClearOld;\n:PARAMETERS nYear;\n\t:RETURN nYear;\n:ENDPROC;\n\n:PROCEDURE Second;\n\t:RETURN 2;\n:ENDPROC;\n';
+const NONE = CODE.replace('nTotal := DoProc("ClearOld", {2019}) + 1;\n:RETURN nTotal;', "/* The old levels go first;");
+const both = { ...setUp, files: { ...WELLS, "src/Wells/Monthly.ssl": CODE, "src/Wells/Yearly.ssl": NONE } };
+const runs = (press: (app: RunningApp) => Promise<unknown>) => async (app: RunningApp) => {
+	const run = async (count: number) => {
+		await press(app);
+		await app.until("the script was run", () => asked.length === count);
+	};
+	asked.length = 0;
+	await app.open("Monthly.ssl");
+	await run(1);
+	await app.open("Yearly.ssl");
+	await run(2);
+	// It gets code of its own, and what was chosen for it without a word gives way.
+	await app.goTo(3);
+	await app.type("nTotal := 1;");
+	await app.sees("nTotal := 1;");
+	await app.until("the panel has read it, where it is open", () => app.measure<boolean>(`(document.querySelector("#debug-proc-select")?.selectedOptions[0]?.textContent ?? "(Top-level script)") === "(Top-level script)"`));
+	await run(3);
+	expect(asked.map(({ scriptName, procedure }) => [scriptName, procedure])).toEqual([["Wells.Monthly", null], ["Wells.Yearly", "ClearOld"], ["Wells.Yearly", null]]);
+};
+
+test("the command runs a script with code outside its procedures whole, and one with only declarations there from its first procedure", inApp(both, runs((app) => app.command("Debug: Run / Debug current file"))));
+
+test("the button runs a script with code outside its procedures whole, and one with only declarations there from its first procedure", inApp(both, async (app) => {
+	await app.open("AGENTS.md");
+	await app.command("View: Show Run and Debug");
+	await runs((on) => on.click(".debug-run-btn"))(app);
+	// A procedure that a person chooses is run all the same.
+	await app.measure(`(() => { const list = document.querySelector("#debug-proc-select"); list.value = "Second"; list.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+	await app.click(".debug-run-btn");
+	await app.until("the chosen one was run", () => asked.length === 4);
+	expect(asked[3]!.procedure).toBe("Second");
+}));

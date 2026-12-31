@@ -9,7 +9,8 @@ import { localDay } from "./dates";
 import { cellText, headingAnchor, shownLength } from "./docTables";
 import { frontMatter, one, quoteYamlText } from "./frontMatter";
 import { documentHeadings } from "./markdownEdit";
-import { exportedFence } from "./markdownFences";
+import { codeSpan } from "./markdownText";
+import { codeLines, linesAndCode, linesFrom, quoteAt, type WrittenLines } from "./markdownCode";
 import { byName } from "./nameOrder";
 import { isBlocked, isCatalog, registryTitle, toneOf } from "./projectDocs";
 import type { DocFile } from "./protocol";
@@ -80,12 +81,11 @@ function splitMarkdownTableCells(row: string): string[] {
  * links, wikilinks, highlights, and inline emphasis cleanly.
  */
 export function markdownToJira(markdown: string): string {
-	return markdownToJiraInternal(markdown, true);
+	return linesToJira(linesAndCode(frontMatter(markdown).body.replace(/\r\n/g, "\n")));
 }
 
-function markdownToJiraInternal(markdown: string, stripFrontMatter = true): string {
-	const raw = (stripFrontMatter ? frontMatter(markdown).body : markdown).replace(/\r\n/g, "\n");
-	const lines = raw.split("\n");
+function linesToJira(written: WrittenLines): string {
+	const { lines, code: blocks } = written;
 	const out: string[] = [];
 	let i = 0;
 	const listStack: { width: number; mark: "*" | "#" }[] = [];
@@ -268,11 +268,22 @@ function markdownToJiraInternal(markdown: string, stripFrontMatter = true): stri
 			line = stripped.replace(/^[ \t]+/, "");
 		}
 
-		// Fenced code blocks (supports info-string args like ```sql title="x") -> {code:lang}...{code}
-		const fence = exportedFence(line);
-		if (fence) {
+		// Quote, or Obsidian / GitHub callout block -> {panel:title=...}...{panel}. What stands in it is converted by itself.
+		const quote = quoteAt(written, i);
+		if (quote) {
 			listStack.length = 0;
-			const { delim, len, lang } = fence;
+			const callout = /^[ \t]*\[!([A-Za-z0-9_-]+)\][+-]?[ \t]*(.*)$/.exec(quote.lines[0]!);
+			const converted = linesToJira(callout ? linesFrom(quote, 1) : quote).trimEnd();
+			const title = callout && (callout[2]!.trim() || callout[1]!.toUpperCase()).replace(/([}|])/g, "\\$1");
+			out.push(title ? `{panel:title=${title}}` : "{quote}", ...(converted ? [converted] : []), title ? "{panel}" : "{quote}");
+			i = quote.next;
+			continue;
+		}
+
+		// Fenced code blocks (supports info-string args like ```sql title="x") -> {code:lang}...{code}
+		const block = blocks.get(i);
+		if (block) {
+			const { lang } = block;
 			const jiraLang =
 				lang === "ssl" || lang === "srvscr" || lang === "ds" || lang === "mermaid" || lang === "mmd"
 					? "none"
@@ -283,53 +294,15 @@ function markdownToJiraInternal(markdown: string, stripFrontMatter = true): stri
 							: lang === "jsonc"
 								? "json"
 								: lang;
-			i++;
-			const codeLines: string[] = [];
-			while (i < lines.length) {
-				const closeRe = new RegExp(`^[ \\t]{0,3}${delim}{${len},}[ \\t]*$`);
-				if (closeRe.test(lines[i]!)) {
-					i++;
-					break;
-				}
-				codeLines.push(lines[i]!);
-				i++;
+			i = block.last + 1;
+			const opening = jiraLang ? `{code:${jiraLang}}` : "{code}";
+			// Jira knows an item only by something beside its mark.
+			if (/^[*#]+ $/.test(out.at(-1) ?? "")) out.push(`${out.pop()}${opening}`);
+			else {
+				listStack.length = 0;
+				out.push(opening);
 			}
-			out.push(jiraLang ? `{code:${jiraLang}}` : "{code}");
-			out.push(...codeLines);
-			out.push("{code}");
-			continue;
-		}
-
-		// Obsidian / GitHub callout block -> {panel:title=...}...{panel} (recursively converts nested lists, checklists, code blocks).
-		const callout = /^[ \t]{0,3}>[ \t]*\[!([A-Za-z0-9_-]+)\][+-]?[ \t]*(.*)$/.exec(line);
-		if (callout) {
-			listStack.length = 0;
-			const kind = callout[1]!.toUpperCase();
-			const title = (callout[2]!.trim() || kind).replace(/([}|])/g, "\\$1");
-			i++;
-			const rawBody: string[] = [];
-			while (i < lines.length && /^[ \t]{0,3}>/.test(lines[i]!)) {
-				rawBody.push(lines[i]!.replace(/^[ \t]{0,3}>[ \t]?/, ""));
-				i++;
-			}
-			const converted = rawBody.length ? markdownToJiraInternal(rawBody.join("\n"), false).trimEnd() : "";
-			out.push(`{panel:title=${title}}`);
-			if (converted) out.push(converted);
-			out.push("{panel}");
-			continue;
-		}
-
-		// Standard blockquote (recursively converts nested lists/code)
-		if (/^[ \t]{0,3}>[ \t]?/.test(line)) {
-			listStack.length = 0;
-			const rawBody: string[] = [line.replace(/^[ \t]{0,3}>[ \t]?/, "")];
-			i++;
-			while (i < lines.length && /^[ \t]{0,3}>/.test(lines[i]!)) {
-				rawBody.push(lines[i]!.replace(/^[ \t]{0,3}>[ \t]?/, ""));
-				i++;
-			}
-			const converted = rawBody.length ? markdownToJiraInternal(rawBody.join("\n"), false).trimEnd() : "";
-			out.push("{quote}", ...(converted ? [converted] : []), "{quote}");
+			out.push(...block.code, "{code}");
 			continue;
 		}
 
@@ -761,23 +734,11 @@ export function parseTestRunDocument(path: string, text: string): TestRunSummary
 	const lines = body.replace(/\r\n/g, "\n").split("\n");
 	const cases: TestRunCaseOutcome[] = [];
 	let foundCaseTable = false;
-	let fenceChar = "";
-	let fenceLen = 0;
+	const inCode = codeLines(body.replace(/\r\n/g, "\n"));
 
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i]!;
-		const f = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
-		if (f) {
-			if (!fenceChar) {
-				fenceChar = f[1]![0]!;
-				fenceLen = f[1]!.length;
-			} else if (f[1]![0] === fenceChar && f[1]!.length >= fenceLen && /^[ \t]*$/.test(line.slice(f[0].length))) {
-				fenceChar = "";
-				fenceLen = 0;
-			}
-			continue;
-		}
-		if (fenceChar) continue;
+		if (inCode(i)) continue;
 
 		if (line.includes("|") && i + 1 < lines.length && /^[ \t]*\|?[ \t:|-]+\|[ \t:|-]*$/.test(lines[i + 1]!)) {
 			const headers = splitMarkdownTableCells(line).map((h) => h.trim().toLowerCase());
@@ -1506,50 +1467,25 @@ export function anchoredUnder(anchor: string, html: string): string {
 /** Demotes ATX headings inside an embedded Markdown body so its highest heading starts at `minLevel` (respecting fenced code blocks). */
 export function demoteMarkdownHeadings(markdown: string, minLevel: number): string {
 	const lines = markdown.replace(/\r\n/g, "\n").split("\n");
-	let fenceChar = "";
-	let fenceLen = 0;
+	const inCode = codeLines(lines.join("\n"));
 	let shallowest = 7;
-	for (const line of lines) {
-		const f = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
-		if (f) {
-			if (!fenceChar) {
-				fenceChar = f[1]![0]!;
-				fenceLen = f[1]!.length;
-			} else if (f[1]![0] === fenceChar && f[1]!.length >= fenceLen && /^[ \t]*$/.test(line.slice(f[0].length))) {
-				fenceChar = "";
-				fenceLen = 0;
-			}
-			continue;
-		}
-		if (fenceChar) continue;
+	for (const [i, line] of lines.entries()) {
+		if (inCode(i)) continue;
 		const h = /^[ \t]{0,3}(#{1,6})[ \t]+/.exec(line);
 		if (h && h[1]!.length < shallowest) shallowest = h[1]!.length;
 	}
 	if (shallowest >= minLevel || shallowest > 6) return markdown;
 	const shift = minLevel - shallowest;
-	fenceChar = "";
-	fenceLen = 0;
 	return lines
-		.map((line) => {
-			const f = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
-			if (f) {
-				if (!fenceChar) {
-					fenceChar = f[1]![0]!;
-					fenceLen = f[1]!.length;
-				} else if (f[1]![0] === fenceChar && f[1]!.length >= fenceLen && /^[ \t]*$/.test(line.slice(f[0].length))) {
-					fenceChar = "";
-					fenceLen = 0;
-				}
-				return line;
-			}
-			if (fenceChar) return line;
+		.map((line, i) => {
+			if (inCode(i)) return line;
 			return line.replace(/^([ \t]{0,3})(#{1,6})([ \t]+)/, (_, indent: string, hashes: string, sp: string) => `${indent}${"#".repeat(Math.min(6, hashes.length + shift))}${sp}`);
 		})
 		.join("\n");
 }
 
 /** Applies `replaceFn` only to segments outside inline backtick code spans of any run length. */
-function replaceOutsideInlineCode(line: string, replaceFn: (segment: string) => string): string {
+export function replaceOutsideInlineCode(line: string, replaceFn: (segment: string) => string): string {
 	let out = "";
 	let plainStart = 0;
 	let i = 0;
@@ -1860,23 +1796,10 @@ export function transformMarkdownFootnotes(markdown: string, target: "html" | "j
 	const lines = markdown.replace(/\r\n/g, "\n").split("\n");
 	const defs = new Map<string, string>();
 	const kept: string[] = [];
-	let fenceChar = "";
-	let fenceLen = 0;
+	const inCode = codeLines(lines.join("\n"));
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i]!;
-		const f = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
-		if (f) {
-			if (!fenceChar) {
-				fenceChar = f[1]![0]!;
-				fenceLen = f[1]!.length;
-			} else if (f[1]![0] === fenceChar && f[1]!.length >= fenceLen && /^[ \t]*$/.test(line.slice(f[0].length))) {
-				fenceChar = "";
-				fenceLen = 0;
-			}
-			kept.push(line);
-			continue;
-		}
-		if (fenceChar) {
+		if (inCode(i)) {
 			kept.push(line);
 			continue;
 		}
@@ -1905,21 +1828,9 @@ export function transformMarkdownFootnotes(markdown: string, target: "html" | "j
 	};
 	const encFnId = (id: string) => escapeHtml(encodeURIComponent(id));
 	const refCounts = new Map<string, number>();
-	fenceChar = "";
-	fenceLen = 0;
-	const replaced = kept.map((line) => {
-		const f = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
-		if (f) {
-			if (!fenceChar) {
-				fenceChar = f[1]![0]!;
-				fenceLen = f[1]!.length;
-			} else if (f[1]![0] === fenceChar && f[1]!.length >= fenceLen && /^[ \t]*$/.test(line.slice(f[0].length))) {
-				fenceChar = "";
-				fenceLen = 0;
-			}
-			return line;
-		}
-		if (fenceChar) return line;
+	const keptCode = codeLines(kept.join("\n"));
+	const replaced = kept.map((line, i) => {
+		if (keptCode(i)) return line;
 		return replaceOutsideInlineCode(line, (seg) =>
 			seg.replace(/\[\^([^\]\s]+)\]/g, (full, id: string) => {
 				if (!defs.has(id)) return full;
@@ -2164,6 +2075,37 @@ export function inlineExportStyles(html: string): string {
 	return out + html.slice(lastEmit);
 }
 
+/**
+ * What Markdown, or a reader of it here, could take for a mark and not show: the signs of emphasis, code, links, formulas,
+ * highlights and tags, a tag of HTML, a named character, and what begins a list, a heading or a quote.
+ */
+const READ_AS_A_MARK = /[\\*`~[\]$]|==|(?<![\p{L}\p{N}])_|_(?![\p{L}\p{N}])|<(?=[A-Za-z/!?])|&(?=#|[A-Za-z0-9]+;)|#(?=[A-Za-z])|^(?:[-+>|]|#+|\d+[.)])(?=\s|$)/u;
+
+/** The words of a registry on one line, the spaces between them one each. */
+const onOneLine = (cell: string | undefined) => (cell ?? "").replace(/\s+/g, " ").trim();
+
+/**
+ * A cell of a registry in running text, so that Markdown, HTML and Word all show what stands in the file: as code where a
+ * sign in it would be read as a mark. A backslash before the sign does not do: the formulas, highlights and links by
+ * name are looked for in the finished page, where it is gone. `closely`: a mark follows right after it, which an address would take.
+ */
+function asItStands(cell: string | undefined, closely = false): string {
+	const text = onOneLine(cell);
+	return READ_AS_A_MARK.test(text) || (closely && /:\/\/|www\./i.test(text)) ? codeSpan(text) : text;
+}
+
+/**
+ * The rows of a registry, each on a line of its own: its name, and after it what the other columns say. A registry has more
+ * columns than a table in a document may have, and names that are too long for one, such as a script's (ADR 0008, ADR 0134).
+ */
+function registryLines({ headers, rows }: { headers: readonly string[]; rows: readonly (readonly string[])[] }): string[] {
+	return rows.map((row) => {
+		const name = asItStands(row[0], true);
+		const more = headers.flatMap((header, at) => (at && onOneLine(row[at]) ? [`${asItStands(header)}: ${asItStands(row[at])}`] : [])).join("; ");
+		return `- ${[name && `**${name}**`, more].filter(Boolean).join(" — ") || "—"}`;
+	});
+}
+
 /** Assembles a complete stakeholder release packet Markdown dossier for a ticket. */
 export function assembleTicketPacketMarkdown(input: TicketPacketInput): string {
 	const escCell = (v: string) => v.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
@@ -2367,12 +2309,7 @@ export function assembleTicketPacketMarkdown(input: TicketPacketInput): string {
 		for (const reg of input.registries) {
 			if (!reg.rows.length) continue;
 			parts.push(`### ${reg.title}`, "");
-			parts.push(`| ${reg.headers.map(escCell).join(" | ")} |`);
-			parts.push(`| ${reg.headers.map(() => "---").join(" | ")} |`);
-			for (const row of reg.rows) {
-				parts.push(`| ${reg.headers.map((_, idx) => escCell(row[idx] ?? "")).join(" | ")} |`);
-			}
-			parts.push("");
+			parts.push(...registryLines(reg), "");
 		}
 	}
 
@@ -2733,8 +2670,8 @@ export function assembleDeploymentRunbook(input: DeploymentRunbookInput): string
 	);
 	if (jobs.length) {
 		for (const j of jobs) {
-			const extra = [j.schedule ? `schedule: ${j.schedule}` : "", j.calls ? `calls: ${j.calls}` : ""].filter(Boolean).join(", ");
-			parts.push(`- [ ] Pause scheduled job \`${j.name}\`${extra ? ` (${extra})` : ""}.`);
+			const extra = [j.schedule ? `schedule: ${asItStands(j.schedule)}` : "", j.calls ? `calls: ${asItStands(j.calls)}` : ""].filter(Boolean).join(", ");
+			parts.push(`- [ ] Pause scheduled job ${codeSpan(onOneLine(j.name))}${extra ? ` (${extra})` : ""}.`);
 		}
 	} else {
 		parts.push("- [ ] Confirm no conflicting STARLIMS scheduled jobs are active during the maintenance window.");
@@ -2872,10 +2809,10 @@ export function assembleDeploymentRunbook(input: DeploymentRunbookInput): string
 	parts.push("### 3. Configuration & Access", "");
 	if (settings.length || roles.length) {
 		for (const s of settings) {
-			parts.push(`- [ ] Apply setting \`${s.name}\`${s.value ? ` = \`${s.value}\`` : ""}${s.where ? ` (${s.where})` : ""}.`);
+			parts.push(`- [ ] Apply setting ${codeSpan(onOneLine(s.name))}${s.value ? ` = ${codeSpan(onOneLine(s.value))}` : ""}${s.where ? ` (${asItStands(s.where)})` : ""}.`);
 		}
 		for (const r of roles) {
-			parts.push(`- [ ] Update role \`${r.role}\`${r.mayDo ? ` — ${r.mayDo}` : ""}.`);
+			parts.push(`- [ ] Update role ${codeSpan(onOneLine(r.role))}${r.mayDo ? ` — ${asItStands(r.mayDo)}` : ""}.`);
 		}
 		parts.push("");
 	} else {
@@ -2899,7 +2836,7 @@ export function assembleDeploymentRunbook(input: DeploymentRunbookInput): string
 			parts.push(`- [ ] ${what} \`${s.ref}\`${about ? ` (${about})` : ""}.`);
 		}
 		for (const rep of reports) {
-			parts.push(`- [ ] Deploy report/label \`${rep.name}\`${rep.kind ? ` (${rep.kind})` : ""}${rep.usedBy ? ` — used by ${rep.usedBy}` : ""}.`);
+			parts.push(`- [ ] Deploy report/label ${codeSpan(onOneLine(rep.name))}${rep.kind ? ` (${asItStands(rep.kind)})` : ""}${rep.usedBy ? ` — used by ${asItStands(rep.usedBy)}` : ""}.`);
 		}
 		parts.push("");
 	} else {
@@ -2910,11 +2847,11 @@ export function assembleDeploymentRunbook(input: DeploymentRunbookInput): string
 	parts.push("### 5. Resume Scheduled Jobs & Enable Interfaces", "");
 	if (jobs.length || interfaces.length) {
 		for (const j of jobs) {
-			parts.push(`- [ ] Resume scheduled job \`${j.name}\` and confirm clean first run.`);
+			parts.push(`- [ ] Resume scheduled job ${codeSpan(onOneLine(j.name))} and confirm clean first run.`);
 		}
 		for (const iface of interfaces) {
-			const meta = [iface.direction, iface.how].filter(Boolean).join(" / ");
-			parts.push(`- [ ] Enable & verify interface \`${iface.name}\`${meta ? ` (${meta})` : ""}.`);
+			const meta = [iface.direction, iface.how].map((cell) => asItStands(cell)).filter(Boolean).join(" / ");
+			parts.push(`- [ ] Enable & verify interface ${codeSpan(onOneLine(iface.name))}${meta ? ` (${meta})` : ""}.`);
 		}
 		parts.push("");
 	} else {
@@ -3115,12 +3052,7 @@ export function assembleDeploymentManifestMarkdown(input: DeploymentManifestInpu
 		for (const reg of input.registries) {
 			if (!reg.rows.length) continue;
 			parts.push(`### ${reg.title}`, "");
-			parts.push(`| ${reg.headers.map(escCell).join(" | ")} |`);
-			parts.push(`| ${reg.headers.map(() => "---").join(" | ")} |`);
-			for (const row of reg.rows) {
-				parts.push(`| ${reg.headers.map((_, idx) => escCell(row[idx] ?? "")).join(" | ")} |`);
-			}
-			parts.push("");
+			parts.push(...registryLines(reg), "");
 		}
 	}
 
@@ -3470,12 +3402,7 @@ export function assembleReleaseBundleMarkdown(input: ReleaseBundleInput): string
 		parts.push("## Configuration & Registry Changes", "");
 		for (const reg of nonEmptyRegs) {
 			parts.push(`### ${reg.title}`, "");
-			parts.push(`| ${reg.headers.map(escCell).join(" | ")} |`);
-			parts.push(`| ${reg.headers.map(() => "---").join(" | ")} |`);
-			for (const row of reg.rows) {
-				parts.push(`| ${reg.headers.map((_, idx) => escCell(row[idx] ?? "")).join(" | ")} |`);
-			}
-			parts.push("");
+			parts.push(...registryLines(reg), "");
 		}
 	}
 

@@ -787,6 +787,8 @@ export interface BackendApi {
 	 * window closes, and the view puts the text in its document and keeps it.
 	 */
 	typingChanged(held: boolean): Promise<void>;
+	/** The colour of the window's tray, for the next start: the window is there before the page is (ADR 0136). */
+	windowColour(tray: string): Promise<void>;
 	/** Closes the app whatever is unsaved: its text has been kept, or the user has just said what to do with it. */
 	closeWindow(): Promise<void>;
 	/**
@@ -799,6 +801,13 @@ export interface BackendApi {
 	unsavedKeep(root: string, keep: KeptText[], drop: string[]): Promise<void>;
 	/** The unsaved text kept for the open folder, to be shown again as it was left; with `IN_SETTINGS`, what was typed there. */
 	unsavedKept(from?: typeof IN_SETTINGS): Promise<KeptText[]>;
+	/**
+	 * Keeps which files are open in a workspace, beside its unsaved text and as soon as it changes, so that a crash does
+	 * not bring back the tabs of some minutes before (ADR 0132). `key` is the workspace file, or the first folder.
+	 */
+	tabsKeep(key: string, tabs: string): Promise<void>;
+	/** What `tabsKeep` was last given for this workspace; null where it was given nothing. */
+	tabsKept(key: string): Promise<string | null>;
 	/** README.md, AGENTS.md and project.toml, then the Markdown and plans in the project's docs and plans folders. */
 	docs(options?: { templatesFolder?: string }): Promise<DocFile[]>;
 	/** Folders whose doc listing exceeded the deterministic cap, with exact total file counts. */
@@ -978,10 +987,16 @@ export interface BackendApi {
 	windowTitle(text: string): Promise<void>;
 }
 
+/**
+ * Of a path that came, went or got another name, and is no file: whether a folder stands there now, and one with scripts in it.
+ * Where none does, it may have been one. Nothing that was in it is there any more, and that is told of by nothing else.
+ */
+export type FolderMoved = { here: boolean; scripts: boolean };
+
 export type BackendEvents = {
 	lsp: string;
 	lspState: LspState;
-	fileChanged: { path: string };
+	fileChanged: { path: string; folder?: FolderMoved };
 	/** This folder of the project is gone, or another one stands in its place: what is in it now is told of by this alone. */
 	folderReplaced: { path: string };
 	/** Of these folders the system does not tell every change (`Workspace.unwatched`): of none, once they are watched again. */

@@ -3,7 +3,7 @@
 // as soon as the system has room.
 import { afterAll, afterEach, beforeAll, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { createRoot, flush, snapshot } from "solid-js";
@@ -11,6 +11,7 @@ import { createBackend } from "../src/bun/backend";
 import { WorkspaceFiles } from "../src/bun/workspace";
 import { DEFAULT_SETTINGS } from "../src/shared/protocol";
 import { allAnswered } from "./late";
+import { linkFolder } from "./machine";
 import { connectTestRpc, disconnectTestRpc, files, first, handshake, lsp, openFile, PROCEDURE, pushed, resetAll, serverRuns, session, setState, SILENT, sleep, state, textOf, until } from "./viewWithFakeServer";
 
 const { useUnwatched } = await import("../src/view/unwatched");
@@ -385,6 +386,190 @@ test("[REQ-17] a project folder within another one that is opened by a link is t
 	}
 });
 
+/** Two projects, each a repository with the same script in it, and the link that is opened and leads to the first. */
+const linked = async () => {
+	const at = (name: string) => join(dir, name);
+	const git = (name: string, ...args: string[]) => expect([name, args, Bun.spawnSync(["git", "-C", at(name), "-c", "user.name=T", "-c", "user.email=t@example.com", ...args]).exitCode]).toEqual([name, args, 0]);
+	for (const name of ["spring", "autumn"]) {
+		mkdirSync(at(name));
+		writeFileSync(join(at(name), "Level.ssl"), `:RETURN "${name}";\n`);
+		git(name, "init", "-q", "-b", name);
+		git(name, "add", "-A");
+		git(name, "commit", "-qm", name);
+	}
+	const turn = (to: string, link = "project") => (rmSync(at(link), { force: true }), linkFolder(at(to), at(link)));
+	turn("spring");
+	without([]);
+	const made = backendOf();
+	const told = replacedIn(made);
+	const read = (path: string) => made.api.read(at(path)).then(({ text }) => text, (e) => String(e.message).replaceAll(dir, "").replaceAll("\\", "/"));
+	return { ...made, at, turn, told, read };
+};
+
+test("[REQ-17] a project folder that is a link is read, written and asked git of where the link leads once another program has turned it, and nothing outside of that is", async () => {
+	const { api, dispose, at, turn, told, read } = await linked();
+	const seen = async () => [await read("project/Level.ssl"), (await api.gitStatus())?.branch, (await api.history(at("project/Level.ssl"))).length];
+	try {
+		mkdirSync(at("elsewhere"));
+		writeFileSync(at("elsewhere/Secret.ssl"), ":RETURN 0;\n");
+		for (const name of ["spring", "autumn"]) linkFolder(at("elsewhere"), at(`${name}/out`));
+		await api.openFolder(at("project"));
+		await api.write(at("project/Level.ssl"), ':RETURN "spring, mended";\n');
+		expect(await seen()).toEqual([':RETURN "spring, mended";\n', "spring", 1]);
+
+		turn("autumn");
+		await api.watchAgain();
+		expect(told()).toEqual([["project"], 1]);
+		expect(await seen()).toEqual([':RETURN "autumn";\n', "autumn", 0]);
+		await api.write(at("project/Level.ssl"), ':RETURN "autumn, mended";\n');
+		expect([readFileSync(at("autumn/Level.ssl"), "utf8"), readFileSync(at("spring/Level.ssl"), "utf8")]).toEqual([':RETURN "autumn, mended";\n', ':RETURN "spring, mended";\n']);
+		// What lies outside is refused as before: by a link in it that leads out, by a way up, and the folder it led to.
+		for (const path of ["project/out/Secret.ssl", "elsewhere/Secret.ssl", "spring/Level.ssl"]) expect(await read(path)).toBe(`outside the workspace: /${path}`);
+		await expect(api.write(at("project/out/New.ssl"), "")).rejects.toThrow("outside the workspace");
+		await api.watchAgain();
+		expect(told()).toEqual([[], 0]);
+
+		// The way back, with the history that was kept there. In between there is no folder at all.
+		rmSync(at("project"), { force: true });
+		await api.watchAgain();
+		turn("spring");
+		await api.watchAgain();
+		expect(await seen()).toEqual([':RETURN "spring, mended";\n', "spring", 1]);
+		// The folder is moved, and the link is made to lead there: the same folder at another place.
+		renameSync(at("spring"), at("summer"));
+		turn("summer");
+		await api.watchAgain();
+		expect(await read("project/Level.ssl")).toBe(':RETURN "spring, mended";\n');
+	} finally {
+		await dispose();
+	}
+});
+
+test("[REQ-17] a project folder that was none when it was opened is not followed when a link stands in its place, nor is a link beside it", async () => {
+	const { api, dispose, at, told, read } = await linked();
+	try {
+		mkdirSync(at("spring/gauges"));
+		writeFileSync(at("autumn/Secret.ssl"), ":RETURN 0;\n");
+		await api.openFolder(at("spring"));
+		await api.addWorkspaceFolder(at("spring/gauges"));
+		told();
+		rmSync(at("spring/gauges"), { recursive: true });
+		linkFolder(at("autumn"), at("spring/gauges"));
+		for (let times = 0; times < 2; times++) await api.watchAgain();
+		expect(told()).toEqual([["gauges"], 1]);
+		expect(await read("spring/gauges/Secret.ssl")).toBe("outside the workspace: /spring/gauges/Secret.ssl");
+		expect(await read("spring/Level.ssl")).toBe(':RETURN "spring";\n');
+	} finally {
+		await dispose();
+	}
+});
+
+/** Ways in which a link stands since where a folder stood, on the way that the project's own link leads: how it is opened, and what another program does. */
+const LED_OUT: [string, (at: (name: string) => string, link: (to: string, name: string) => void) => () => void][] = [
+	["the folder that the link leads to", (at, link) => (link("spring", "project"), () => (renameSync(at("spring"), at("was")), link("autumn", "spring")))],
+	["a folder in the middle of the way", (at, link) => (mkdirSync(at("water/deep"), { recursive: true }), cpSync(at("spring"), at("water/deep/spring"), { recursive: true }), link("water/deep/spring", "project"), () => (mkdirSync(at("other")), renameSync(at("autumn"), at("other/spring")), renameSync(at("water/deep"), at("was")), link("other", "water/deep")))],
+	["the folder at the end of two links", (at, link) => (link("spring", "second"), link("second", "project"), () => (renameSync(at("spring"), at("was")), link("autumn", "spring")))],
+	["a folder that another link leads to", (at, link) => (link("spring", "project"), () => (mkdirSync(at("water")), link("autumn", "water/in"), rmSync(at("project"), { force: true }), link("water/in", "project")))],
+	["a folder on the way to where the link leads now", (at, link) => (link("spring", "project"), () => (mkdirSync(at("water")), cpSync(at("autumn"), at("water/spring"), { recursive: true }), link("water", "through"), rmSync(at("project"), { force: true }), link("through/spring", "project")))],
+	["the folder, in other capitals", (at, link) => (link("spring", "project"), () => (renameSync(at("spring"), at("was")), link("autumn", "SPRING"), rmSync(at("project"), { force: true }), link("SPRING", "project")))],
+	["the folder that holds the project's", (at, link) => (mkdirSync(at("water")), renameSync(at("spring"), at("water/project")), link("water", "held"), () => (mkdirSync(at("other")), renameSync(at("autumn"), at("other/project")), renameSync(at("water"), at("was")), link("other", "water")))],
+];
+
+test("[REQ-17] a link that stands since where a real folder was does not lead out of the project, wherever on the way it stands", async () => {
+	for (const [what, opened] of LED_OUT) {
+		const { api, dispose, at, read } = await linked();
+		rmSync(at("project"), { force: true });
+		const then = opened(at, (to, name) => linkFolder(at(to), at(name)));
+		const project = existsSync(at("held")) ? "held/project" : "project";
+		try {
+			await api.openFolder(at(project));
+			expect(await read(`${project}/Level.ssl`)).toBe(':RETURN "spring";\n');
+			expect((await api.gitStatus())?.branch).toBe("spring");
+			then();
+			// It does lead there, or nothing is asked here. A commit would have something to take.
+			expect(readFileSync(at(`${project}/Level.ssl`), "utf8")).toBe(':RETURN "autumn";\n');
+			writeFileSync(at(`${project}/Put.ssl`), "");
+			const git = (...args: string[]) => Bun.spawnSync(["git", "-C", at(project), "-c", "user.name=T", "-c", "user.email=t@example.com", ...args]).stdout.toString().trim();
+			git("add", "Put.ssl");
+			for (let times = 0; times < 2; times++) {
+				await api.watchAgain();
+				expect([what, await read(`${project}/Level.ssl`)]).toEqual([what, `outside the workspace: /${project}/Level.ssl`]);
+				await expect(api.write(at(`${project}/Level.ssl`), "")).rejects.toThrow("outside the workspace");
+				await expect(api.create(at(`${project}/New.ssl`), "file")).rejects.toThrow("outside the workspace");
+				expect(await api.gitCommit("Led out").then(() => "made", () => "refused")).toBe("refused");
+				expect((await api.gitStatus().catch(() => null))?.branch).not.toBe("autumn");
+			}
+			expect([readFileSync(at(`${project}/Level.ssl`), "utf8"), existsSync(at(`${project}/New.ssl`)), git("log", "--format=%s")]).toEqual([':RETURN "autumn";\n', false, "autumn"]);
+		} finally {
+			await dispose();
+		}
+		rmSync(dir, { recursive: true, force: true });
+		mkdirSync(dir);
+	}
+});
+
+test("[REQ-17] each of the links that a project folder was opened by may be turned, also one that another one leads through", async () => {
+	const { api, dispose, at, turn, read } = await linked();
+	try {
+		turn("spring", "second");
+		turn("second");
+		await api.openFolder(at("project"));
+		for (const name of ["autumn", "spring"]) {
+			turn(name, "second");
+			await api.watchAgain();
+			expect(await read("project/Level.ssl")).toBe(`:RETURN "${name}";\n`);
+			expect((await api.gitStatus())?.branch).toBe(name);
+		}
+		// By the first alone, and back to both.
+		turn("autumn");
+		await api.watchAgain();
+		expect(await read("project/Level.ssl")).toBe(':RETURN "autumn";\n');
+		turn("second");
+		await api.watchAgain();
+		expect(await read("project/Level.ssl")).toBe(':RETURN "spring";\n');
+	} finally {
+		await dispose();
+	}
+});
+
+test("[REQ-17] a link that is turned to a folder that another window has open is said to be open there", async () => {
+	const { api, dispose, of, at, turn } = await linked();
+	const other = backendOf();
+	try {
+		await other.api.openFolder(at("autumn"));
+		await api.openFolder(at("project"));
+		expect(of("notice")).toEqual([]);
+		turn("autumn");
+		await api.watchAgain();
+		await until(() => of("notice").length > 0);
+		expect(of("notice")[0].text).toStartWith("project is open in another window");
+	} finally {
+		await dispose();
+		await other.dispose();
+	}
+});
+
+test("[REQ-17] a link that is turned to a folder in which nothing is to be written is not written through, and what it enclosed before is watched by itself", async () => {
+	const { api, dispose, at, turn, told, read } = await linked();
+	try {
+		mkdirSync(at("spring/gauges"));
+		await api.openFolder(at("project"));
+		await api.addWorkspaceFolder(at("spring/gauges"));
+		await api.addWorkspaceFolder(at("autumn"), { readOnly: true });
+		await api.write(at("project/Level.ssl"), ":RETURN 1;\n");
+		told();
+		turn("autumn");
+		system.asked = [];
+		await api.watchAgain();
+		expect(told()).toEqual([["project"], 1]);
+		expect(system.asked).toContain("gauges");
+		await expect(api.write(at("project/Level.ssl"), ":RETURN 2;\n")).rejects.toThrow("read-only");
+		expect(await read("project/Level.ssl")).toBe(':RETURN "autumn";\n');
+	} finally {
+		await dispose();
+	}
+});
+
 test("[REQ-17] a folder that is another one since is told of also where a folder comes to the project, or goes, before the window is come back to", async () => {
 	const other = realpathSync.native(mkdtempSync(join(tmpdir(), "stations-")));
 	mkdirSync(join(dir, "wells"));
@@ -568,6 +753,58 @@ test("[REQ-17] of the file of an open script that changed on the disk, or is the
 	expect([await after("Depth"), await after("Level")]).toEqual([["changed file:///wells/Depth.ssl", "saved file:///wells/Depth.ssl"], ["changed file:///wells/Level.ssl"]]);
 	for (const name of ["Depth", "Level"]) files.disk.delete(`/wells/${name}.ssl`);
 	expect([await after("Depth"), await after("Level")]).toEqual([["gone file:///wells/Depth.ssl"], ["gone file:///wells/Level.ssl"]]);
+});
+
+test("[REQ-17] of a folder that came, went or is another one it is told what it is now, also where the system names only the folder, as Windows does", async () => {
+	for (const each of ["wells/deep", "notes"]) mkdirSync(join(dir, each), { recursive: true });
+	writeFileSync(join(dir, "wells/deep/Level.ssl"), ":RETURN 1;\n");
+	writeFileSync(join(dir, "notes/Read.md"), "# Read\n");
+	without([]);
+	const { api, of, dispose: end } = await open();
+	/** What is said of these, each as the system names it, told in one breath. */
+	const says = async (...events: [event: string, path: string][]) => {
+		const from = of("fileChanged").length;
+		for (const [event, path] of [...events, ["change", "Last.md"]] as const) system.told!(event, join(path));
+		await until(() => of("fileChanged").at(-1)?.path === join(dir, "Last.md") && of("fileChanged").length > from);
+		return of("fileChanged").slice(from, -1).map(({ path, folder }) => [path.slice(dir.length + 1).replaceAll("\\", "/"), folder]);
+	};
+	const [scripts, none, gone] = [{ here: true, scripts: true }, { here: true, scripts: false }, { here: false, scripts: false }];
+	try {
+		expect(await says(["rename", "wells"], ["rename", "wells/deep"], ["rename", "wells/deep/Level.ssl"])).toEqual([["wells", scripts], ["wells/deep", undefined], ["wells/deep/Level.ssl", undefined]]);
+		// Windows says that a folder changed for each file that is made in it.
+		expect(await says(["change", "wells"], ["rename", "notes"], ["rename", "notes/Read.md"], ["rename", "wells-old"])).toEqual([["wells", undefined], ["notes", none], ["notes/Read.md", undefined], ["wells-old", gone]]);
+		// The language server would follow a link, and read what lies outside.
+		linkFolder(join(dir, "wells"), join(dir, "link"));
+		expect(await says(["rename", "link"])).toEqual([["link", gone]]);
+		// What the app itself has moved it knows.
+		await api.rename(join(dir, "wells"), join(dir, "gauges"));
+		expect(await says(["rename", "wells"], ["rename", "gauges"], ["rename", "gauges/deep"])).toEqual([["gauges/deep", undefined]]);
+	} finally {
+		await end();
+	}
+});
+
+test("[REQ-17] the language server forgets what was in a folder within the project that is another one since, and reads what is there and the open scripts in it, and the call graph is told", async () => {
+	setState((s) => void (s.workspace = inView("/wells")));
+	first.answers = settings;
+	await serverRuns((request) => (request.method === "initialize" ? handshake : SILENT));
+	await session.waitReady();
+	files.disk.set("/wells/deep/Depth.ssl", { text: PROCEDURE, mtime: 1 });
+	await openFile("/wells/deep/Depth.ssl", { keep: true });
+	await until(() => lsp.sent.some(({ method }) => method === "textDocument/didOpen"));
+	heard();
+	const graph: unknown[] = [];
+	const stop = scriptsChanged.listen(({ path, folder }) => graph.push([path, folder]));
+	const after = async (path: string, folder?: { here: boolean; scripts: boolean }) => (pushed("fileChanged", { path, folder }), await allAnswered(), heard());
+	const [here, gone] = [{ here: true, scripts: true }, { here: false, scripts: false }];
+	try {
+		expect(await after("/wells/deep", here)).toEqual(["gone file:///wells/deep", "made file:///wells/deep", "changed file:///wells/deep/Depth.ssl", "saved file:///wells/deep/Depth.ssl"]);
+		expect(await after("/wells/old", gone)).toEqual(["gone file:///wells/old"]);
+		expect(await after("/wells/notes")).toEqual([]);
+		expect(graph).toEqual([["/wells/deep", here], ["/wells/deep/Depth.ssl", undefined], ["/wells/old", gone]]);
+	} finally {
+		stop();
+	}
 });
 
 test("[REQ-17] a folder of the project that is another one since is read again by all who had read what is in it: its tabs, the call graph, the project's settings and what it is", async () => {

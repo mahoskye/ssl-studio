@@ -2,7 +2,9 @@
 
 **Status:** Accepted; one point superseded by
 [ADR 0072](0072-a-folder-is-open-in-one-window-at-a-time.md) (one window to a
-folder is no longer assumed: the app sees to it)
+folder is no longer assumed: the app sees to it), one by
+[ADR 0132](0132-the-open-tabs-are-kept-with-the-unsaved-text.md) (the app keeps
+the open tabs too)
 **Date:** 2026-11-26
 **Decided by:** the user. On seeing the close question left open by a
 self-test they said: "it should act more like vs code where any unsaved

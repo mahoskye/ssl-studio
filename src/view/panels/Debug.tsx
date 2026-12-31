@@ -56,6 +56,7 @@ import {
 	toggleVariableExpand,
 } from "../debug/store";
 import { browseWorkspaceFile } from "../dialogs";
+import { chooseProcedure, chosenByHand, hasCodeOutside, nowByHand, PROCEDURES_MS, proceduresIn, serverComes, tellUnlisted, topLevelParamsIn } from "../debug/procedures";
 import { flushActiveDebugMarks } from "../editor/debugMarks";
 import { monaco } from "../editor/monaco";
 import { Icon } from "../Icon";
@@ -511,9 +512,6 @@ function VariableTreeNodes(props: {
 	);
 }
 
-/** How long a run waits for the procedures of its script. */
-const PROCEDURES_MS = 10_000;
-
 export function DebugPanel() {
 	const [allFixtures, setAllFixtures] = createSignal<string[]>([]);
 	const [fixturesLoaded, setFixturesLoaded] = createSignal(false);
@@ -769,43 +767,43 @@ export function DebugPanel() {
 	});
 
 	// Procedures discovered via starlims-lsp document symbols for the target SSL file.
-	const procedures = createMemo(() => {
-		const p = targetPath();
-		if (!p || targetKind() !== "script") return [] as { name: string; params: string[]; line: number }[];
-		const out: { name: string; params: string[]; line: number }[] = [];
-		const walk = (list: monaco.languages.DocumentSymbol[]) => {
-			for (const s of list) {
-				if (s.kind === monaco.languages.SymbolKind.Function || s.kind === monaco.languages.SymbolKind.Method) {
-					const procParams = (s.children ?? []).filter((c) => c.detail === "parameter").map((c) => c.name);
-					out.push({ name: s.name, params: procParams, line: s.selectionRange.startLineNumber });
-				}
-				if (s.children?.length) walk(s.children);
-			}
-		};
-		walk(targetSymbols());
-		return out;
-	});
-
-	const serverComes = () => state.lsp.state === "running" || state.lsp.state === "starting";
-	/** The language server has yet to say which procedures there are. */
-	const readsProcedures = createMemo(() => procedures().length === 0 && !symbolsReady() && serverComes());
-	/** A procedure that was chosen before, while there is no list it could be in. */
-	const unlistedProcedure = createMemo(() => (procedures().length === 0 ? debug.selectedProcedure : ""));
+	const procedures = createMemo(() => (targetPath() && targetKind() === "script" ? proceduresIn(targetSymbols()) : []));
 
 	// Top-level `:PARAMETERS` symbols (standard in STARLIMS server scripts and SSL-mode `.ds` files).
-	const topLevelParams = createMemo(() => {
-		const out: string[] = [];
-		for (const s of targetSymbols()) {
-			if (s.detail === "parameter") out.push(s.name);
-		}
-		return out;
+	const topLevelParams = createMemo(() => topLevelParamsIn(targetSymbols()));
+
+	// Whether the script has code outside its procedures, for then it is run as a whole. While it is typed in, what was known of it stands.
+	const [outside, setOutside] = createSignal<{ path: string; code: boolean } | null>(null);
+	createEffect(
+		() => [targetPath(), targetKind(), symbolsReady(), targetSymbols()] as const,
+		([p, kind, ready]) => {
+			if (!p || kind !== "script" || !ready) return;
+			let stale = false;
+			void hasCodeOutside(p).then(
+				(code) => void (stale || setOutside({ path: canonical(p), code })),
+				() => {},
+			);
+			return () => {
+				stale = true;
+			};
+		},
+	);
+	const codeKnown = createMemo(() => {
+		const p = targetPath();
+		return !p || targetKind() !== "script" || outside()?.path === canonical(p);
 	});
+	const runsWhole = createMemo(() => topLevelParams().length > 0 || Boolean(codeKnown() && outside()?.code));
+
+	/** The language server has yet to say which procedures there are. */
+	const readsProcedures = createMemo(() => (!codeKnown() || (procedures().length === 0 && !symbolsReady())) && serverComes());
+	/** A procedure that was chosen before, while there is no list it could be in. */
+	const unlistedProcedure = createMemo(() => (procedures().length === 0 ? debug.selectedProcedure : ""));
 
 	// Keep debug.selectedProcedure + selectedProcedurePath synced to available procedures for the active script.
 	// Wait for `symbolsReady()` before clearing/resetting an existing choice so async LSP reloads never wipe it.
 	createEffect(
-		() => [targetPath(), targetKind(), symbolsReady(), procedures(), topLevelParams()] as const,
-		([p, kind, ready, procs, topParams]) => {
+		() => [targetPath(), targetKind(), symbolsReady() && codeKnown(), procedures(), runsWhole()] as const,
+		([p, kind, ready, procs, whole]) => {
 			if (!p || kind !== "script") {
 				const snap = snapshot(debug);
 				if (snap.selectedProcedure || snap.selectedProcedurePath !== null || snap.selectedProcedureTopLevelPath !== null) {
@@ -817,26 +815,7 @@ export function DebugPanel() {
 				}
 				return;
 			}
-			const canonP = canonical(p);
-			const snap = snapshot(debug);
-			if (snap.selectedProcedurePath === canonP) {
-				if (!ready) return;
-				if (snap.selectedProcedure && procs.some((pr) => pr.name === snap.selectedProcedure)) return;
-				if (snap.selectedProcedure === "" && (snap.selectedProcedureTopLevelPath === canonP || topParams.length > 0)) return;
-			}
-			const next = topParams.length > 0 ? "" : (procs[0]?.name ?? "");
-			const nextTopLevelPath = snap.selectedProcedurePath === canonP ? snap.selectedProcedureTopLevelPath : null;
-			if (
-				snap.selectedProcedure !== next ||
-				snap.selectedProcedurePath !== canonP ||
-				snap.selectedProcedureTopLevelPath !== nextTopLevelPath
-			) {
-				setDebug((s) => {
-					s.selectedProcedure = next;
-					s.selectedProcedurePath = canonP;
-					s.selectedProcedureTopLevelPath = nextTopLevelPath;
-				});
-			}
+			chooseProcedure(canonical(p), ready, procs, whole);
 		},
 	);
 
@@ -929,16 +908,12 @@ export function DebugPanel() {
 		const p = targetPath();
 		if (!p || targetKind() !== "script") return true;
 		const canonP = canonical(p);
-		const chosen = () => {
-			const cur = snapshot(debug);
-			return cur.selectedProcedurePath === canonP && (cur.selectedProcedure !== "" || cur.selectedProcedureTopLevelPath === canonP);
-		};
 		waiting = true;
 		try {
-			for (const from = Date.now(); untrack(() => !symbolsReady() && serverComes()) && !chosen(); await new Promise((done) => setTimeout(done, 30))) {
+			for (const from = Date.now(); untrack(() => !(symbolsReady() && codeKnown()) && serverComes()) && !chosenByHand(canonP); await new Promise((done) => setTimeout(done, 30))) {
 				if (untrack(targetPath) !== p) return false;
 				if (Date.now() - from > PROCEDURES_MS) {
-					notify(`The language server has not listed the procedures of ${baseName(p)} yet, so the whole script is run.`);
+					tellUnlisted(p);
 					break;
 				}
 			}
@@ -1163,6 +1138,7 @@ export function DebugPanel() {
 									const curPath = targetPath();
 									const canonP = curPath ? canonical(curPath) : null;
 									setDebug((s) => {
+										nowByHand();
 										s.selectedProcedure = v;
 										s.selectedProcedurePath = canonP;
 										s.selectedProcedureTopLevelPath = v === "" ? canonP : null;

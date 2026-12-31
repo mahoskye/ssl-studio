@@ -202,7 +202,7 @@ and crash recovery.
   Per confirmed `C3-Q1` (Option A) and `C3-13`, `displayKeyForPlatform` renders
   cross-platform `"ctrl+..."` shell and Markdown shortcuts as `Cmd+...` on macOS
   (keeping `MAC_PHYSICAL_CTRL_KEYS` such as `Ctrl+-`, `Ctrl+Tab`, `Ctrl+PageUp`,
-  ``Ctrl+` `` as `Ctrl+...` and leaving pure `displayKey` unchanged), and every
+  ``Ctrl+` ``, `Ctrl+G` and `Ctrl+Shift+G` (ADR 0133) as `Ctrl+...` and leaving pure `displayKey` unchanged), and every
   chrome shortcut hint (`App`, `StatusBar`, `CenterTabStrip`, `EditorGroup`,
   `FilterBox`, `contextMenu`) reflects live user keymap overrides and platform.
   `CenterTabStrip` and `EditorGroup` provide roving tabindex (`0` on focused
@@ -404,6 +404,7 @@ and crash recovery.
 | `2026-12-28` | Path in the browser | Added a whole folder | A second Enter on a folder of the path only stays in the box (`REQ-13`). |
 | `2026-12-28` | Empty list, filtered | Keyboard on nothing | After “Clear filter” in the list, too, the box that filters has it (`REQ-15`). |
 | `2026-12-28` | One notice cleared | Left the open list | The next one in the list of notifications has the keyboard (`REQ-16`). |
+| `2026-12-29` | Keys that come early | Written elsewhere | They wait for the box, the list or the file that they are meant for (ADR 0130). |
 
 ---
 

@@ -1,8 +1,9 @@
 // A machine whose system has no file watch left, in the running app (test/runningHost.ts makes it so): it is said once, the
 // reason stands in Output, and what another program changed meanwhile is there when the window is come back to.
 import { expect, test } from "bun:test";
-import { mkdirSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { linkFolder } from "./machine";
 import { inApp, type RunningApp } from "./runningApp";
 import { DEPTHS } from "./runningProject";
 
@@ -99,14 +100,15 @@ const putInPlace = async (folder: string, files: Record<string, string>) => {
 	await moved(`${folder}-new`, folder);
 	rmSync(`${folder}-away`, { recursive: true, force: true });
 };
+/** The procedures in the picture of the calls. */
+const inGraph = async (app: RunningApp) => [...(await app.look(".graph")).matchAll(/\] button "(\w+): procedure in [\w./]+?\.ssl/g)].map(([, name]) => name).sort().join();
 /** What the language server knows of the depths: every call in the graph, where a call leads, and who calls. */
-const known = async (app: RunningApp, procedures: string[]) => {
-	await app.keys("mod+shift+g");
-	const drawn = async () => [...(await app.look(".graph")).matchAll(/\] button "(\w+): procedure in [\w./]+?\.ssl/g)].map(([, name]) => name).sort().join();
+const known = async (app: RunningApp, procedures: string[], reports = "Reports") => {
+	await app.keys("ctrl+shift+g");
 	// The graph is read again by itself, and waits until the server has read all.
 	let calls: string | undefined;
-	await app.until(`drawn are ${procedures}`, async () => (await drawn()) === procedures.join() && Boolean((calls = /\d+ procedures, \d+ calls/.exec(await app.look())?.[0])));
-	await app.open("Reports/Weekly.ssl");
+	await app.until(`drawn are ${procedures}`, async () => (await inGraph(app)) === procedures.join() && Boolean((calls = /\d+ procedures, \d+ calls/.exec(await app.look())?.[0])));
+	await app.open(`${reports}/Weekly.ssl`);
 	await app.goTo(4, 42);
 	// A server that is still reading leads nowhere, and the key is pressed once more.
 	for (const from = Date.now(); !(await app.look()).match(/tab "Depths\.ssl.*selected/) && Date.now() - from < 20_000; await Bun.sleep(700)) await app.keys("f12");
@@ -222,4 +224,64 @@ test("scripts that another program writes right before their project folder is a
 	await app.seesNo("no longer on disk");
 	const now = await known(app, ["DepthOf", "Dry", "Rain", "Snow", "Weekly"]);
 	expect(now).toEqual({ calls: "5 procedures, 4 calls", callers: ["1 symbol in Depths.ssl", "1 symbol in Dry.ssl", "1 symbol in Snow.ssl", "1 symbol in Weekly.ssl", "2 symbols in Rain.ssl"] });
+}));
+
+test("a folder within a project in whose place another program puts another one, or that it gives another name, is in the call graph and in a rename as it is now", inApp({ files: BEFORE }, async (app) => {
+	await app.open("Wells/Depths.ssl");
+	await app.open("Reports/Weekly.ssl");
+	// No list of the callers is opened first: a script that was read for it is told of by itself when it is gone.
+	// The graph is there while it happens. It says that it is not as the scripts are, and is right once it is read again.
+	await app.keys("ctrl+shift+g");
+	await app.until("the graph is drawn", async () => (await inGraph(app)) === "DepthOf,Dry,Old,Weekly");
+	// Both come from and go to a place that the app does not watch.
+	const [away, other] = [`${app.folder}-away`, `${app.folder}-other`];
+	for (const [path, text] of Object.entries(AFTER)) {
+		mkdirSync(dirname(join(other, path)), { recursive: true });
+		writeFileSync(join(other, path), text);
+	}
+	await moved(app.path("src/Reports"), away);
+	await moved(join(other, "src/Reports"), app.path("src/Reports"));
+	await app.click("Scripts changed — Refresh Call Graph");
+	await app.until("the graph has the script that came, and not the one that is gone", async () => (await inGraph(app)) === "DepthOf,Dry,Rain,Weekly");
+	await moved(app.path("src/Reports"), app.path("src/Papers"));
+	await app.sees("Weekly.ssl, no longer on disk");
+	await app.keys("ctrl+shift+g");
+	await known(app, ["DepthOf", "Dry", "Rain", "Weekly"], "Papers");
+	await named(app);
+	await app.keys("enter");
+	// The four that are there, and the tab whose script is gone: it stays open with its text. The script that went is not among them.
+	await app.sees("Renamed “DepthOf” to “DepthBelow” in 5 files, which are not saved yet.");
+}));
+
+test("what was typed and not saved, and the tabs, are there after a restart when another program has turned the link that the project was opened by", inApp({
+	files: BEFORE,
+	before: (folder) => {
+		cpSync(folder, `${folder}-autumn`, { recursive: true });
+		writeFileSync(join(`${folder}-autumn`, "src/Wells/Depths.ssl"), "/* autumn;\n:RETURN 2;\n");
+		renameSync(folder, `${folder}-spring`);
+		linkFolder(`${folder}-spring`, folder);
+	},
+}, async (app) => {
+	await app.open("Reports/Weekly.ssl");
+	await app.open("Wells/Depths.ssl");
+	await app.goTo(1, 1);
+	await app.type("/* mine;");
+	await app.keys("mod+n");
+	await app.type("Read the gauge.");
+	/** How many of the two texts are kept, each to its last letter: with every folder that they are kept for. */
+	const kept = () => [...new Bun.Glob("**/unsaved*/**/[fu]-*.json").scanSync({ cwd: app.base, dot: true })].filter((each) => /\/\* mine;|Read the gauge\./.test(readFileSync(join(app.base, each), "utf8"))).length;
+	await app.until("it is kept", () => kept() === 2);
+	rmSync(app.folder, { force: true });
+	linkFolder(`${app.folder}-autumn`, app.folder);
+	await comesBack(app);
+	await app.until("it is kept with the other folder too", () => kept() === 4);
+	await app.again();
+	await app.sees('tab "Weekly.ssl');
+	await app.sees("Read the gauge.");
+	await app.open("Wells/Depths.ssl");
+	await app.sees("/* mine;");
+	// Nothing was written meanwhile, and a save asks which of the two is meant.
+	await app.keys("mod+s");
+	await app.until("it is asked", async () => (await app.front()).dialogs.length > 0);
+	expect(app.disk("src/Wells/Depths.ssl")).toBe("/* autumn;\n:RETURN 2;\n");
 }));

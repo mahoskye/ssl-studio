@@ -267,6 +267,33 @@ test("a style profile that is set for the project alone is what Format does ther
 	await app.until("the folder has none any more", () => !says(ofFolder(app, "gauges")).includes("format"));
 }));
 
+const SPARE = ":PROCEDURE Level;\n:DECLARE nSpare;\n:RETURN 1;\n:ENDPROC;\n";
+const profile = (ssl: object) => JSON.stringify({ ssl });
+
+test("two folders with two house styles are each checked and formatted by their own, whichever is in front", inApp({
+	files: { ...WELLS, "src/Wells/Spare.ssl": SPARE, ".ssl-studio/settings.json": profile({ format: { indentStyle: "space", indentSize: 2 }, diagnostics: { unusedVariables: true } }) },
+	beside: { gauges: { "src/Rivers/Extra.ssl": SPARE, ".ssl-studio/settings.json": profile({ format: { indentStyle: "space", indentSize: 5 }, diagnostics: { undeclaredVariables: true, unusedVariables: false } }) } },
+}, async (app) => {
+	const PROBLEMS = "[role=listbox][aria-label^='Problems in']";
+	const extra = join(app.base, "work", "gauges", "src", "Rivers", "Extra.ssl");
+	await app.open("Spare.ssl");
+	await app.sees("(Spare.ssl): 1 note");
+	await app.open("Extra.ssl");
+	await app.sees(/tab "Extra.ssl".*selected/);
+	await app.keys("mod+shift+i", "mod+s");
+	await app.until("it has five spaces", () => /^ {5}:RETURN 1;$/m.test(readFileSync(extra, "utf8")));
+	// What its own folder asks for is found in it. What only the first folder asks for is not: it says no to that.
+	await app.goTo(3);
+	await app.keys("end", "enter");
+	await app.type("nSpare := nNowhere;");
+	await app.sees(/nNowhere/, PROBLEMS);
+	expect(await app.look("[role=listbox][aria-label='Problems in Extra.ssl']")).not.toContain("unused_variable");
+	await app.open("Spare.ssl");
+	await app.sees(/tab "Spare.ssl".*selected/);
+	await app.keys("mod+shift+i", "mod+s");
+	await app.saved("src/Wells/Spare.ssl", (text) => /^ {2}:RETURN 1;$/m.test(text));
+}));
+
 const SKILL = `---\nname: read-a-level\ndescription: Reads a level # in metres\nlicense: MIT\nmetadata:\n  - rivers\n---\n\n# Read a level\n\n1. Look at the gauge: twice.\n`;
 
 test("a skill made in Customizations is the file that it says, one that was there keeps what the form does not show, and Delete asks", inApp({ files: { ...WELLS, ".opencode/skills/read-a-level/SKILL.md": SKILL }, git: true }, async (app) => {

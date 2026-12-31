@@ -1,12 +1,22 @@
 // What stands in a document as a block of its own: a callout, a diagram, a picture, another file, code. In the running app.
 import { expect, test } from "bun:test";
-import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { DOUBLE, inApp, type RunningApp } from "./runningApp";
 import { WELLS } from "./runningProject";
 
 const lf = (...lines: string[]) => lines.map((line) => `${line}\n`).join("");
 /** A picture of 40 by 30, all of one blue. */
 const MILL = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAACgAAAAeCAIAAADRv8uKAAAAK0lEQVR4nO3NMQ0AAAgDsMlBE+qQigw4mvRvqudExGKxWCwWi8VisVj8N17R+U+sgIY5mAAAAABJRU5ErkJggg==", "base64");
+const DOT = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+/** Windows moves no folder in which a file is being read. */
+const moved = async (from: string, to: string) => {
+	for (const start = Date.now(); ; await Bun.sleep(50))
+		try {
+			return renameSync(from, to);
+		} catch (e) {
+			if (process.platform !== "win32" || Date.now() - start > 10_000) throw e;
+		}
+};
 /** The pictures that are drawn in the document: what they are of, and how large they came. */
 const pictures = (app: RunningApp) => app.measure<string[]>(`[...document.querySelectorAll(".cm-content img[alt]")].filter((each) => each.naturalWidth).map((each) => each.alt + " " + each.naturalWidth + "x" + each.naturalHeight)`);
 
@@ -73,6 +83,25 @@ test("a picture that is pasted is a file beside the document, and one that was n
 	// Without words of its own it is called by its file.
 	await app.until("both are drawn", async () => (await pictures(app)).join() === `attachments/${name} 40x30,Mill 40x30`);
 	await app.comesTo("the document editor");
+}));
+
+test("a picture that is drawn is drawn anew when another program swaps the folder it is in, or the whole project, and is not found when the folder is gone", inApp({ files: { "docs/mill.md": lf("# The mill", "", "![Mill](pictures/mill.png)", "", "End"), "docs/pictures/mill.png": MILL } }, async (app) => {
+	const drawn = (size: string) => app.until(`the picture is ${size}`, async () => (await pictures(app)).join() === `Mill ${size}`);
+	await app.open("mill.md");
+	await drawn("40x30");
+	mkdirSync(`${app.folder}-dot`);
+	writeFileSync(`${app.folder}-dot/mill.png`, DOT);
+	await moved(app.path("docs/pictures"), `${app.folder}-mill`);
+	await app.sees("Image not found: pictures/mill.png", ".cm-editor");
+	await moved(`${app.folder}-dot`, app.path("docs/pictures"));
+	await drawn("1x1");
+
+	cpSync(app.folder, `${app.folder}-new`, { recursive: true });
+	writeFileSync(`${app.folder}-new/docs/pictures/mill.png`, MILL);
+	await moved(app.folder, `${app.folder}-away`);
+	await moved(`${app.folder}-new`, app.folder);
+	await app.measure("window.dispatchEvent(new Event('focus'))");
+	await drawn("40x30");
 }));
 
 test("a file and a part of a document that are taken in stand in the text, and say what they say now", inApp({ files: { ...WELLS, "samples/a.sql": "SELECT WELL\nFROM WELLS\n", "docs/gauge.md": lf("# Gauges", "", "Above it.", "", "## By eye", "", "At noon.", "", "### In winter", "", "At ten.", "", "## By wire", "", "Every hour."), "docs/round.md": lf("# The round", "", "![[/samples/a.sql]]", "", "![[gauge#By eye]]", "", "![[nowhere]]", "", "End") }, size: { width: 1440, height: 1200 } }, async (app) => {

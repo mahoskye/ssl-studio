@@ -279,7 +279,7 @@ type FormattingHost = {
 	options(path?: string): FormattingOptions;
 	/** The line (from 0) an open data source's SQL starts on, where it has been read as an SQL data source (ADR 0038). */
 	sqlBodyLine?(model: monaco.editor.ITextModel): Promise<number | undefined>;
-	formatSsl(code: string, path?: string): Promise<{ ok: true; text: string } | { ok: false; error: string; lspOffline?: boolean }>;
+	formatSsl(code: string, path?: string): Promise<{ ok: true; text: string } | { ok: false; error: string; lspOffline?: "starting" | "not running" }>;
 	isReadOnly?(path: string): boolean;
 	onError(error: string, path: string): void;
 	onNotice?(message: string): void;
@@ -287,7 +287,7 @@ type FormattingHost = {
 
 let formattingHost: FormattingHost = {
 	options: () => ({ sqlDialect: DEFAULT_SQL_DIALECT, sqlKeywordCase: "upper" }),
-	formatSsl: async () => ({ ok: false, error: "The language server is not running; restart it to format SSL code.", lspOffline: true }),
+	formatSsl: async () => ({ ok: false, error: "The language server is not running; restart it to format SSL code.", lspOffline: "not running" }),
 	onError: () => {},
 };
 
@@ -322,7 +322,7 @@ export async function formatCodeFence(
 	fence: MarkdownCodeFence,
 	markdownPath: string,
 	eol: string,
-): Promise<{ ok: true; body: string; changed: boolean } | { ok: false; error: string; lspOffline?: boolean }> {
+): Promise<{ ok: true; body: string; changed: boolean } | { ok: false; error: string; lspOffline?: "starting" | "not running" }> {
 	const target = fenceFormatTarget(fence.rawLang);
 	if (!target) {
 		return { ok: false, error: `No formatter is configured for \`${fence.rawLang || "plain"}\` code blocks.` };
@@ -363,12 +363,13 @@ export async function formatCodeFence(
 async function formatAllMarkdownFences(
 	markdownText: string,
 	markdownPath: string,
-): Promise<{ text: string; skippedErrors: string[]; skippedSslOffline: number }> {
+): Promise<{ text: string; skippedErrors: string[]; skippedSslOffline: number; sslOffline?: string }> {
 	const eol = markdownText.includes("\r\n") ? "\r\n" : "\n";
 	const fences = findMarkdownCodeFences(markdownText);
 	const replacements = new Map<number, string>();
 	const skippedErrors: string[] = [];
 	let skippedSslOffline = 0;
+	let sslOffline: string | undefined;
 
 	for (const fence of fences) {
 		if (!fenceFormatTarget(fence.rawLang)) continue;
@@ -378,16 +379,18 @@ async function formatAllMarkdownFences(
 			if (res.changed) replacements.set(fence.openLine, res.body);
 		} else if (res.lspOffline) {
 			skippedSslOffline++;
+			sslOffline = res.lspOffline;
 		} else {
 			skippedErrors.push(`${fence.rawLang || fence.languageId} block at line ${fence.openLine} (${res.error})`);
 		}
 	}
 
-	if (!replacements.size) return { text: markdownText, skippedErrors, skippedSslOffline };
+	if (!replacements.size) return { text: markdownText, skippedErrors, skippedSslOffline, sslOffline };
 	return {
 		text: replaceFencesInMarkdown(markdownText, fences, replacements),
 		skippedErrors,
 		skippedSslOffline,
+		sslOffline,
 	};
 }
 
@@ -485,7 +488,7 @@ async function computeNonSslFormat(
 				const blocks = embedded.skippedErrors.length === 1 ? "One code block" : `${embedded.skippedErrors.length} code blocks`;
 				notice = `${baseName(path)} was formatted. ${blocks} in it could not be: ${embedded.skippedErrors[0]}`;
 			} else if (embedded.skippedSslOffline > 0) {
-				notice = `Skipped ${embedded.skippedSslOffline} SSL code ${embedded.skippedSslOffline === 1 ? "block" : "blocks"} because the language server is not running.`;
+				notice = `Skipped ${embedded.skippedSslOffline} SSL code ${embedded.skippedSslOffline === 1 ? "block" : "blocks"} because the language server is ${embedded.sslOffline}.`;
 			}
 		}
 		return { ok: true, text: finalText, changed: finalText !== whole, notice, path, uri };

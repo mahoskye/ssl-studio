@@ -3,7 +3,7 @@
 // and any immediately following quoted code fence against the live file on disk.
 import { fenced } from "./catalog";
 import { frontMatter } from "./frontMatter";
-import { isFenceClose, matchFenceOpen } from "./markdownFences";
+import { codeBlocks } from "./markdownCode";
 import { dirName, hasDotGitSegment, isInside, joinPath, resolvePath } from "./paths";
 
 export type CodeCitation = {
@@ -106,19 +106,8 @@ export function findCodeCitations(markdown: string): CodeCitation[] {
 			for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
 				const rawNext = lines[j]!;
 				if (!rawNext.trim()) continue;
-				const open = matchFenceOpen(rawNext);
-				if (open) {
-					const lang = (open.info.trim().split(/\s+/)[0] ?? "").toLowerCase();
-					if (NON_CODE_FENCE_LANGS.has(lang)) break;
-					const block: string[] = [];
-					for (let k = j + 1; k < lines.length; k++) {
-						if (isFenceClose(lines[k]!, open)) {
-							followingSnippet = block.join("\n");
-							break;
-						}
-						block.push(lines[k]!);
-					}
-				}
+				const block = codeBlocks(markdown).find(({ first }) => first === j);
+				if (block?.closed && !NON_CODE_FENCE_LANGS.has(block.lang)) followingSnippet = block.code.join("\n");
 				break;
 			}
 		}
@@ -318,30 +307,12 @@ export function refreshCitationExcerpt(markdown: string, citation: CodeCitation,
 	const excerpt = targetLines.slice(citation.from - 1, Math.min(endLine, citation.from - 1 + CODE_LINES_KEPT));
 
 	// Locate the immediately following fenced code block (within 3 lines of citation.line).
-	let fenceStart = -1;
-	let fenceChar = "`";
-	let fenceLen = 3;
-	for (let j = citation.line; j < Math.min(lines.length, citation.line + 4); j++) {
-		const trimmed = lines[j]!.trim();
-		if (!trimmed) continue;
-		const open = /^(`{3,}|~{3,})([^\s`]*)/.exec(trimmed);
-		if (open && !(open[1]![0] === "`" && trimmed.slice(open[1]!.length).includes("`"))) {
-			fenceStart = j;
-			fenceChar = open[1]![0]!;
-			fenceLen = open[1]!.length;
-		}
-		break;
-	}
-	if (fenceStart < 0) return null;
-	let fenceEnd = -1;
-	for (let j = fenceStart + 1; j < lines.length; j++) {
-		const close = new RegExp(`^\\s*${fenceChar === "`" ? "`" : "~"}{${fenceLen},}\\s*$`);
-		if (close.test(lines[j]!)) {
-			fenceEnd = j;
-			break;
-		}
-	}
-	if (fenceEnd < 0) return null;
+	let next = citation.line;
+	while (next < Math.min(lines.length, citation.line + 4) && !lines[next]!.trim()) next++;
+	const block = codeBlocks(markdown).find(({ first }) => first === next);
+	if (!block?.closed || next >= citation.line + 4) return null;
+	const { mark, first: fenceStart, last: fenceEnd } = block;
+	const [fenceChar, fenceLen] = [mark[0]!, mark.length];
 	// Widen opening/closing fences when refreshed excerpt contains fenceChar runs >= fenceLen.
 	const innerFenceRe = fenceChar === "`" ? /`+/g : /~+/g;
 	let maxInnerRun = 0;
@@ -350,13 +321,16 @@ export function refreshCitationExcerpt(markdown: string, citation: CodeCitation,
 			if (m[0].length > maxInnerRun) maxInnerRun = m[0].length;
 		}
 	}
+	const before = lines[fenceStart]!.slice(0, lines[fenceStart]!.indexOf(mark));
+	/** What each line of it begins with, in the item of a list or in a quote. */
+	const room = before.replace(/[^\s>]/g, " ");
 	let openLine = lines[fenceStart]!;
 	let closeLine = lines[fenceEnd]!;
 	if (maxInnerRun >= fenceLen) {
 		const widened = fenceChar.repeat(maxInnerRun + 1);
-		openLine = openLine.replace(new RegExp(`^([ \\t]*)${fenceChar}{${fenceLen}}`), `$1${widened}`);
-		closeLine = closeLine.replace(new RegExp(`^([ \\t]*)${fenceChar}{${fenceLen},}`), `$1${widened}`);
+		openLine = before + widened + openLine.slice(before.length + fenceLen);
+		closeLine = closeLine.replace(new RegExp(`${fenceChar}{${fenceLen},}`), widened);
 	}
-	const updated = [...lines.slice(0, fenceStart), openLine, ...excerpt, closeLine, ...lines.slice(fenceEnd + 1)];
+	const updated = [...lines.slice(0, fenceStart), openLine, ...excerpt.map((line) => (line ? room + line : room.trimEnd())), closeLine, ...lines.slice(fenceEnd + 1)];
 	return updated.join(eol);
 }

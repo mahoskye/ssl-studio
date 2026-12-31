@@ -6,6 +6,7 @@ import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { foldable } from "@codemirror/language";
 import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
+import { MarkdownParser } from "@lezer/markdown";
 import { Marked } from "marked";
 import type { LiveEditorHandle } from "../src/view/editor/liveBridge";
 import { growth, LINEAR } from "./growth";
@@ -599,9 +600,11 @@ describe("Round 4A — liveBridge identity-checked unregistration", () => {
 
 describe("Round 4A — markdownFoldService 3,000-line performance & block widget prefix anchoring", () => {
 	test("markdownFoldService evaluates all 3,000 lines cleanly without O(N^2) slowdown", () => {
-		/** A note of so many sections, of fifty lines each. */
+		let notes = 0;
+		/** A note of so many sections, of fifty lines each. No two are alike: where the code of a text is, is kept for the next that asks. */
 		const note = (sections: number) => {
 			const lines: string[] = [];
+			notes++;
 			for (let i = 0; i < sections; i++) {
 				lines.push(`## Section ${i + 1}`);
 				lines.push("- Parent item");
@@ -611,7 +614,7 @@ describe("Round 4A — markdownFoldService 3,000-line performance & block widget
 				lines.push("echo ok");
 				lines.push("```");
 				for (let j = 0; j < 43; j++) {
-					lines.push(`Plain prose line ${i}-${j} discussing STARLIMS lab workflow details.`);
+					lines.push(`Plain prose line ${notes}-${i}-${j} discussing STARLIMS lab workflow details.`);
 				}
 			}
 			return EditorState.create({ doc: lines.join("\n"), extensions: [markdownFoldService] });
@@ -635,6 +638,25 @@ describe("Round 4A — markdownFoldService 3,000-line performance & block widget
 		expect(foldable(st, commentLine.from, commentLine.to)).toBeNull();
 		// A line's fold ends where the next heading stands, and is found without a look at the whole note for each line.
 		expect(growth((n) => note(Math.ceil(n / 25)), folds, 4)).toBeLessThan(LINEAR);
+	});
+
+	test("two notes side by side are each read once for the folds of all their lines", () => {
+		const note = (name: string) => EditorState.create({ doc: Array.from({ length: 20 }, (_, i) => `## ${name} ${i}\n\`\`\`\n# ${i}\n\`\`\`\n${name}`).join("\n"), extensions: [markdownFoldService] });
+		const notes = [note("Rain"), note("Snow")];
+		const parser = Object.getPrototypeOf(MarkdownParser.prototype) as MarkdownParser;
+		const { startParse } = parser;
+		let read = 0;
+		parser.startParse = function (...asked) {
+			read++;
+			return startParse.apply(this, asked);
+		};
+		try {
+			// In turn, as two that are drawn beside each other: where the code of the last text is, is kept, and that is always the other one's.
+			for (let n = 1; n <= 100; n++) for (const state of notes) foldable(state, state.doc.line(n).from, state.doc.line(n).to);
+		} finally {
+			parser.startParse = startParse;
+		}
+		expect(read).toBe(2);
 	});
 
 	test("indented tables & callouts anchor widget replacement to startLine.from and skip list-marker tables", () => {
