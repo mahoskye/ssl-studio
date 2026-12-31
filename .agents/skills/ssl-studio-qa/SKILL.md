@@ -20,7 +20,8 @@ Read it first. This file is how to carry out a round.
 ## 2. Prove the tests
 
 ```bash
-bun scripts/breaks.ts --changed
+bun scripts/breaks.ts --new       # those that this branch added or reworded
+bun scripts/breaks.ts --changed   # and those of the files it touches
 ```
 
 - `MISSED` is a finding: the test does not hold what it claims.

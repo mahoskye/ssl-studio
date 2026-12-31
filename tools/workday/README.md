@@ -7,6 +7,7 @@ runner beside this repository (`SSL_RUNNER_DIR`).
 
 | File | What it is |
 | --- | --- |
+| `round.ts` | The clock of a round, and which findings it mends |
 | `day.ts` | Starts a day, and carries out what the developer does |
 | `trial.ts` | The agent alone, with the same clicks each time, then judged |
 | `hand.ts` | Pieces of work: fill a file, stage, commit, push, close a ticket |
@@ -28,6 +29,12 @@ and compare the file on the disk. None answers a question by itself. Do a thing 
 the first time it comes in a day, and look at it: a piece of work finds no friction.
 
 `test/running.hand.test.ts` checks them against the running app.
+
+## The time
+
+A day lasts 45 minutes (`start … --minutes`). In the last ten each answer says how many are
+left. After it `day` takes notes and nothing else. A round has two hours
+([ADR 0129](../../docs/adr/0129-a-round-has-two-hours-and-the-tool-holds-it-to-them.md)).
 
 ## The folder of a day
 

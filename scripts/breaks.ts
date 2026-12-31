@@ -2,7 +2,8 @@
 // which test has to fail for it, is in test/breaks.ts.
 //
 //   bun scripts/breaks.ts                 every break
-//   bun scripts/breaks.ts --changed       only those whose code or test differs from main
+//   bun scripts/breaks.ts --changed       only those whose code or test differs from main, and those that are new or reworded
+//   bun scripts/breaks.ts --new           only those that are new or reworded since main
 //   bun scripts/breaks.ts --task rename   only those of one everyday task (docs/qa/README.md)
 //   bun scripts/breaks.ts --only "ticket" only those that say this of what breaks
 //   bun scripts/breaks.ts --part 2/4      every fourth one, from the second: the four parts have them all
@@ -36,19 +37,29 @@ const git = (...args: string[]) => {
 };
 
 // Raises for one that is not among these: every break would be run in place of those that were meant.
-const { task, only, part, changed: changedOnly, list } = parseArgs({
-	options: { task: { type: "string" }, only: { type: "string" }, part: { type: "string" }, changed: { type: "boolean" }, list: { type: "boolean" } },
+const { task, only, part, changed: changedOnly, new: newOnly, list } = parseArgs({
+	options: { new: { type: "boolean" }, task: { type: "string" }, only: { type: "string" }, part: { type: "string" }, changed: { type: "boolean" }, list: { type: "boolean" } },
 }).values;
 
 let chosen: readonly Break[] = breaks;
 if (task !== undefined) chosen = chosen.filter((each) => each.task === task);
 if (only !== undefined) chosen = chosen.filter((each) => each.what.toLowerCase().includes(only.toLowerCase()));
-if (changedOnly) {
+if (changedOnly || newOnly) {
 	// Against where this branch left main, with what is not committed yet.
 	const base = Bun.spawnSync(["git", "merge-base", "main", "HEAD"], { cwd: root }).stdout.toString().trim();
 	if (!base) throw new Error("no branch called main to compare with");
+	// The list as it was there. To run all of it because an entry was added cost every mend a quarter of an hour.
+	const then = mkdtempSync(join(tmpdir(), "ssl-studio-breaks-then-"));
+	let before: readonly Break[];
+	try {
+		writeFileSync(join(then, "breaks.ts"), Bun.spawnSync(["git", "show", `${base}:test/breaks.ts`], { cwd: root }).stdout.toString());
+		before = (await import(join(then, "breaks.ts"))).breaks;
+	} finally {
+		rmSync(then, { recursive: true, force: true });
+	}
+	const known = new Set(before.map((each) => JSON.stringify(Object.entries(each).sort())));
 	const changed = new Set([...git("diff", "--name-only", "-z", base), ...git("ls-files", "-o", "-z", "--exclude-standard")]);
-	if (!changed.has("test/breaks.ts")) chosen = chosen.filter((each) => changed.has(each.file) || changed.has(each.test));
+	chosen = chosen.filter((each) => !known.has(JSON.stringify(Object.entries(each).sort())) || (changedOnly && (changed.has(each.file) || changed.has(each.test))));
 }
 /** The breaks that change the code in the same way stay together, for they need the same page. Those of the running app take the longest and come first. */
 const states = (of: readonly Break[]) => [...Map.groupBy(of, (each) => JSON.stringify([each.file, each.find, each.replace])).values()];

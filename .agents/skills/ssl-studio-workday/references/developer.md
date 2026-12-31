@@ -57,7 +57,7 @@ on while it does, if the app lets you.
   twenty entries is a normal day. Quote what the app said.
 - Do not be kind to the application, and do not make things up: an entry says
   what you did and what you saw.
-- You have about <250> commands and <75> minutes. When they are used up, stop
+- You have about <250> commands and <45> minutes. When they are used up, stop
   where you are, and say what is unfinished. An unfinished day is a result too.
 
 **At the end** answer with this and nothing else, in at most 60 lines:
