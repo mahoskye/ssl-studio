@@ -114,7 +114,8 @@ and crash recovery.
   mid-drag `Splitter` cancellation via `onDragCancel` clearing transient
   `snapHide`/`snapMaximize` previews without invoking `onDragEnd`), and defaults
   bottom hidden on `welcome`, `graph`, `settings`, `customizations`, `doc`,
-  `plan`, `table`, and `review`.
+  `plan`, `table`, and `review`. With the terminal in the panel a file that is
+  opened (code, `doc`, `plan`, `table`) leaves it as the user had it (ADR 0137).
 - **Top Bar, MenuBar & Floating Menus (`REQ-05`..`REQ-07`):** `MenuBar.tsx`
   renders the Home/Projects toggle, 7 canonical menus (`File`, `Edit`,
   `Selection`, `View`, `Go`, `Run`, `Help`), Back/Forward arrows, Command
@@ -405,6 +406,7 @@ and crash recovery.
 | `2026-12-28` | Empty list, filtered | Keyboard on nothing | After “Clear filter” in the list, too, the box that filters has it (`REQ-15`). |
 | `2026-12-28` | One notice cleared | Left the open list | The next one in the list of notifications has the keyboard (`REQ-16`). |
 | `2026-12-29` | Keys that come early | Written elsewhere | They wait for the box, the list or the file that they are meant for (ADR 0130). |
+| `2027-01-01` | Terminal and files | A document hid it | It stays, and put away it stays away (`REQ-01`, ADR 0137). |
 
 ---
 

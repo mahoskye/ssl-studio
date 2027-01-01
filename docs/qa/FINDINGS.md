@@ -36,12 +36,6 @@ None open.
 
 ## P3
 
-- **Opening a document puts the terminal away.** The bottom panel is remembered for
-  code and for documents apart ([ADR 0027](../adr/0027-folio-bento-shell-and-oklch-themes.md)),
-  so `README.md` after a script closes it. Once, a command meant for the shell was
-  typed into the document, after a click that had missed. It was decided so, and is
-  for the user to change.
-  *Seen by: app, 2026-12-24.*
 - **A short script scrolled the line being written out of sight** once: 16
   lines, scrolled to the end under the sticky line. Three tries to repeat it
   failed: typing brought the line back below the sticky line each time.
