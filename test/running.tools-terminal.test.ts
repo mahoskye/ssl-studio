@@ -64,3 +64,32 @@ test("a second terminal is one of its own, killing it leaves the first, and a sh
 	await app.sees(/tab "TERMINAL" /, panel);
 	expect((await app.front()).notices).toEqual([]);
 }));
+
+test("the terminal stays when a document, a table, a plan or a script is opened, and stays away once it is put away", inApp({ files: { ...WELLS, "Gauges.md": "# Gauges of the river\n", "levels.csv": "Well,Depth\nMill,12\n", "design/Round.plan.json": JSON.stringify({ version: 1, name: "Round", nodes: [{ id: "n1", kind: "step", text: "Read the gauge" }], edges: [] }) }, git: true }, async (app) => {
+	await app.open("Depths.ssl");
+	await app.sees("Depths of the water");
+	await app.keys("ctrl+`");
+	await ready(app);
+	await app.type("git log --oneline\n");
+	await app.sees(/First\n/, panel);
+	for (const [file, words] of [["Gauges.md", "Gauges of the river"], ["levels.csv", "Mill"], ["Round.plan.json", "Read the gauge"], ["Depths.ssl", "Depths of the water"], ["Gauges.md", "Gauges of the river"]] as const) {
+		await app.open(file);
+		await app.sees(words);
+		await app.sees(/git log --oneline[^]*First\n/, panel);
+	}
+	// Put away beside the document it does not come back with the script.
+	await app.click("Close the bottom panel");
+	await app.seesNo("terminal (");
+	for (const [file, words] of [["Depths.ssl", "Depths of the water"], ["Gauges.md", "Gauges of the river"]] as const) {
+		await app.open(file);
+		await app.sees(words);
+		expect(await app.look()).not.toContain("Close the bottom panel");
+	}
+	// Problems are the script's: opened there, they go with it.
+	await app.open("Depths.ssl");
+	await app.command("View: Show Problems");
+	await app.sees("Close the bottom panel");
+	await app.open("Gauges.md");
+	await app.sees("Gauges of the river");
+	await app.seesNo("Close the bottom panel");
+}));

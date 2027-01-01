@@ -233,7 +233,7 @@ All dimensions scale proportionally with `--ui-scale` (`Settings > Interface siz
 | Gap splitters | `5px` gap slot | Invisible at rest; `2px` accent pill on hover/focus; spares editor edge |
 | Tab strip | `33px` Tucked Folio | Always visible in all modes; merges cleanly into active sheet top edge |
 | View switch | Tab-strip right end | `•••` menu + `Text \| Blocks`, `Text \| Chart`, `Source \| Live \| Read`, `Text \| Table` |
-| Bottom panel | Framed island | Default open in Code; default hidden in all other modes; per-mode state |
+| Bottom panel | Framed island | Default open in Code; default hidden in all other modes; per-mode state; an open terminal stays with every file (ADR 0137) |
 | Status footer | `24px` tray-integrated | Keeps all 12 real items; 3 responsive priority tiers prevent clipping |
 
 #### Responsive Status Footer Tiers (Fixes Verified Defect B3)

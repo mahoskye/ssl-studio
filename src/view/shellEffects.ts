@@ -21,12 +21,16 @@ const DEFAULT_BOTTOM_BY_MODE: Record<ModeKey, boolean> = {
 	customizations: false,
 };
 
+/** What opens from a file, and not the graph, the settings or a review. */
+const FILE_MODES: ReadonlySet<ModeKey> = new Set<ModeKey>(["code", "doc", "plan", "table"]);
+
 /**
  * Per-mode bottom panel memory (ADR 0027): default open in Code, hidden in
  * Graph/Plan/Docs/Table/Review/Welcome/Settings/Customizations. Tracks the
  * workspace identity key (`workspaceKey() || state.workspace?.root`) uniformly
  * so both single-root and multi-root `.ssl-workspace` sessions auto-hide and
  * restore bottom visibility cleanly (D-01).
+ * The terminal is not of a mode: with it in the panel, a file that is opened leaves the panel as the user had it (ADR 0137).
  */
 export function useBottomByMode(workspaceRoot: () => string | undefined) {
 	const activeMode = createMemo<ModeKey>(() => {
@@ -44,11 +48,21 @@ export function useBottomByMode(workspaceRoot: () => string | undefined) {
 		return "code";
 	});
 	const bottomByMode: Record<ModeKey, boolean> = { ...DEFAULT_BOTTOM_BY_MODE };
+	/** Whether the user last opened the panel on the terminal or put it away from there. */
+	let terminalOpen: boolean | undefined;
+	const inTerminal = () => state.bottomView === "terminal";
+	/** What is on the screen when a workspace comes is how the user left it. */
+	const takeAsItIs = () => {
+		const open = state.settings.layout.bottom;
+		bottomByMode[activeMode()] = open;
+		terminalOpen = (open && inTerminal()) || undefined;
+	};
 	let syncingBottomMode = 0;
 	let bottomModeRoot: string | undefined;
 	onCleanup(
 		onWorkspaceFullReset(() => {
 			Object.assign(bottomByMode, DEFAULT_BOTTOM_BY_MODE);
+			terminalOpen = undefined;
 			untrack(() => {
 				bottomModeRoot = workspaceRoot();
 			});
@@ -59,7 +73,8 @@ export function useBottomByMode(workspaceRoot: () => string | undefined) {
 		(root) => {
 			bottomModeRoot = root;
 			Object.assign(bottomByMode, DEFAULT_BOTTOM_BY_MODE);
-			if (root) untrack(() => { bottomByMode[activeMode()] = state.settings.layout.bottom; });
+			terminalOpen = undefined;
+			if (root) untrack(takeAsItIs);
 		},
 	);
 	const rootReadyKey = createMemo(
@@ -71,7 +86,7 @@ export function useBottomByMode(workspaceRoot: () => string | undefined) {
 		([root, ready]) => {
 			if (root && ready) {
 				bottomModeRoot = root;
-				untrack(() => { bottomByMode[activeMode()] = state.settings.layout.bottom; });
+				untrack(takeAsItIs);
 			}
 		},
 	);
@@ -86,7 +101,7 @@ export function useBottomByMode(workspaceRoot: () => string | undefined) {
 					bottomByMode[mode] = state.settings.layout.bottom;
 					return null;
 				}
-				const target = bottomByMode[mode];
+				const target = (inTerminal() && FILE_MODES.has(mode) ? terminalOpen : undefined) ?? bottomByMode[mode];
 				return state.settings.layout.bottom !== target ? target : null;
 			});
 			if (want !== null) {
@@ -100,13 +115,15 @@ export function useBottomByMode(workspaceRoot: () => string | undefined) {
 			}
 		},
 	);
-	const bottomOpen = createMemo(() => state.settings.layout.bottom);
+	const bottomOpen = createMemo(() => [state.settings.layout.bottom, state.bottomView] as const, { equals: (a, b) => a[0] === b[0] && a[1] === b[1] });
 	createEffect(
 		() => bottomOpen(),
-		(open) => {
+		([open, view]) => {
 			if (syncingBottomMode > 0) return;
 			untrack(() => {
-				if (state.workspace) bottomByMode[activeMode()] = open;
+				if (!state.workspace) return;
+				bottomByMode[activeMode()] = open;
+				if (view === "terminal") terminalOpen = open;
 			});
 		},
 	);
