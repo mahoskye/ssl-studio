@@ -47,8 +47,9 @@ None open.
   parameters, not the dispatcher's.
   *Seen by: app, 2026-12-25, and the server's code.*
 - **A test script with more than 12 small procedures is told to check what it is
-  responsible for.** The note is the style guide's, by way of the server, and
-  has no exception for tests.
+  responsible for** (`script_size_review`). The style guide exempts scripts named
+  `<UnitName>Tests` from the count, by the user's decision of 2027-01-01. The note goes
+  when the language server follows it (mahoskye/starlims-lsp#425).
   *Seen by: app, 2026-12-25.*
 - **A call to a procedure that no longer exists is told of only in an open file.** After
   a split or a rename by hand, callers in closed scripts are in Problems nowhere, and

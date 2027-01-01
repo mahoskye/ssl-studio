@@ -492,7 +492,7 @@ contract checks in `test/lsp036Answers.test.ts`.
 SSL Studio pins `starlims-lsp` **0.39.0**. Every request filed up to then (L1 to
 L25 and L27) is answered. What was found since, L28 to L36, stands
 [below](#l28-a-variable-that-only-an-assignment-makes-found-on-2026-12-25-filed-as-417),
-filed on 2026-12-29 as #417 to #423, but for L35.
+filed on 2026-12-29 as #417 to #423, and L35 on 2027-01-01 as #425.
 `test/lsp039Answers.test.ts` asks the pinned server each of them.
 
 | Request | Issue | Since |
@@ -715,14 +715,14 @@ mahoskye/starlims-lsp#410, L27 as #411.
   the list (`sGauge:`, `dDay:`), and no hint for the dispatcher's two. Where it is not known,
   none.
 
-### L35: size notes in a script of tests (found on 2026-12-25, not asked)
+### L35: size notes in a script of tests (found on 2026-12-25, filed as #425)
 
 - **Now:** `script_size_review` tells a script with more than 12 procedures to check what it is
   responsible for. A script of tests has one small procedure for each case, and is told so
   as it should be growing.
-- **Wanted:** a setting for scripts to which the count of procedures does not apply, by a pattern
-  of their path, or the count left out where the procedures are short. Whether the style guide
-  wants the exception is for the guide to say first, so the server has not been asked.
+- **Wanted:** the count left out for a file whose name ends in `Tests`, as the style guide names
+  a script of unit tests. The user decided on 2027-01-01 that the guide exempts them from the
+  count. The 400 lines and the 50 KB still hold.
 
 ### L36: findings for files that are not open (found on 2026-12-25, filed as #423)
 
