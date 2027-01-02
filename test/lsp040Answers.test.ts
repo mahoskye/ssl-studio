@@ -3,7 +3,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { LSP_PIN } from "../src/bun/tools";
 import { HOUSE_STYLE, setPath, wholeStyle } from "../src/shared/styleProfile";
@@ -64,7 +64,9 @@ describe(`starlims-lsp ${LSP_PIN} answers what SSL Studio asked for`, () => {
 	});
 	test("L29 and L33: a call goes to what it names, and to nothing where that is not there", async () => {
 		const graph = await lsp.ask("ssl/callGraph", { textDocument: { uri: report } });
-		const edges = graph.edges.filter((e: any) => e.location.uri === report).map((e: any) => [e.target, e.resolved, e.resolved ? e.to.replace(pathToFileURL(root).href, "") : ""]).sort();
+		// By what stands after the folder: on Windows the server writes the drive as "c%3A", and the test has "C:".
+		const after = (uri: string) => uri.slice(uri.indexOf(basename(root)) + basename(root).length);
+		const edges = graph.edges.filter((e: any) => after(e.location.uri) === "/Wells/Report.ssl").map((e: any) => [e.target, e.resolved, e.resolved ? after(e.to) : ""]).sort();
 		expect(edges).toEqual([
 			["Snow.Gauge", true, "/Snow/Gauge.ssl"],
 			["Wells.DayCount.DryDays", false, ""],
