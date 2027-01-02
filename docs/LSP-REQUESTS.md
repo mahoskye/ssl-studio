@@ -511,11 +511,11 @@ What the IDE did about it:
   of the files and of the procedures the server gives. The same covers L37 in Health and
   in a release. A flow chart goes by the words of the code, as before.
 - **Three new codes have a repair hint.**
+- **The problems of closed files** (L36) have a part of their own in Problems, which asks
+  while it is shown ([ADR 0138](adr/0138-problems-lists-the-files-that-are-not-open-apart.md)).
 
 Not used yet:
 
-- **The problems of closed files** (L36): `ssl/workspaceDiagnostics`. Problems still
-  lists open files alone ([FINDINGS](qa/FINDINGS.md)).
 - **What a string stands in** (L31). `src/shared/unknownColumns.ts` still reads the
   brackets around a statement itself ([ADR 0114](adr/0114-a-column-that-its-table-does-not-have-is-noted.md)).
 

@@ -30,7 +30,7 @@ import { review } from "./editor/Review";
 import { measureKept } from "./editor/textmate";
 import { branchText, changedCount, gitRepos, gitStatus, repoForPath } from "./git";
 import { lspAnswering } from "./lsp/session";
-import { counts, scopedCounts } from "./panels/Problems";
+import { counts, closedTally, scopedCounts } from "./panels/Problems";
 import { formatScopedProblemsTooltip } from "./panels/problemsModel";
 import { requestHealthScope } from "./panels/healthModel";
 import { showPanel } from "./panels/registry";
@@ -434,7 +434,7 @@ export function StatusBar() {
 				disabled={!state.workspace}
 				title={
 					state.workspace
-						? `${formatScopedProblemsTooltip(scopedCounts().activeLabel, scopedCounts().active, scopedCounts().project)} · Show Problems${problemsKeys() ? ` (${problemsKeys()})` : ""}`
+						? `${formatScopedProblemsTooltip(scopedCounts().activeLabel, scopedCounts().active, scopedCounts().project, closedTally())} · Show Problems${problemsKeys() ? ` (${problemsKeys()})` : ""}`
 						: "Problems: open a folder first"
 				}
 				aria-label={state.workspace ? `${problemCount(counts().errors, "error")}, ${problemCount(counts().warnings, "warning")}. Show Problems.` : "Problems: open a folder first."}

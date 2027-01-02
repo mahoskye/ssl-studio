@@ -9,6 +9,8 @@ import { redactSecrets } from "../../shared/redact";
 export const MAX_PROBLEMS_PER_FILE = 500;
 /** Maximum diagnostic rows rendered in Table view to keep DOM bounded. */
 export const MAX_PROBLEMS_TABLE_ROWS = 1000;
+/** Most findings drawn of the files that are not open: a large project has thousands. */
+export const MAX_CLOSED_PROBLEMS = 1000;
 
 export type ProblemsSourceScope = "all" | "code" | "docs";
 
@@ -29,6 +31,8 @@ export type ProblemTableRow = {
 	/** Muted directory / multi-root folder prefix for Table view File column (`""` for root or untitled files). */
 	dirPath: string;
 	isCurrent: boolean;
+	/** Of a file that is not open. */
+	isClosed?: boolean;
 	diagnostic: Diagnostic;
 };
 
@@ -151,6 +155,19 @@ export function sortProjectProblemFiles(
 	});
 }
 
+/** The files that are not open, as the project's are: worst first, with what is counted of them. */
+export function closedProblems(entries: readonly { uri: string; path: string; canonPath: string; list: Diagnostic[] }[], displayPath: (g: ProblemFileGroup) => string): { files: ProblemFileGroup[]; tally: ProblemTally } {
+	const { projectFiles, projectTally } = partitionProblems({ entries, activePath: null, activeCanonPath: null, openCanonPaths: new Set(), displayPath });
+	return { files: projectFiles, tally: projectTally };
+}
+
+/** The first files that have no more than `most` findings between them, and always one. */
+export function firstFiles(files: readonly ProblemFileGroup[], most: number): ProblemFileGroup[] {
+	let drawn = 0;
+	const end = files.findIndex(({ list }, at) => (drawn += Math.min(list.length, MAX_PROBLEMS_PER_FILE)) > most && at > 0);
+	return end < 0 ? [...files] : files.slice(0, end);
+}
+
 /**
  * Separates merged file diagnostics into Current File (pinned at top) vs Project (other files),
  * applying priority ordering to project files and computing independent tallies for each zone.
@@ -234,6 +251,9 @@ export function nextTableSort(current: ProblemsTableSort, clicked: Exclude<Probl
 	return { key: "priority", dir: "asc" };
 }
 
+/** One for every comparison: `localeCompare` with options makes one for each pair, and there are thousands of rows. */
+const words = new Intl.Collator(undefined, { sensitivity: "base" });
+
 /**
  * Flattens partitioned diagnostics into VS Code-style Table rows.
  * Default `"priority"` sort promotes the current file first (sorted worst-first by severity/line),
@@ -247,22 +267,24 @@ export function buildProblemTableRows(
 		displayPath: (g: ProblemFileGroup) => string;
 		fileName: (g: ProblemFileGroup) => string;
 		sort: ProblemsTableSort;
+		closedFiles?: readonly ProblemFileGroup[];
 	},
 ): ProblemTableRow[] {
 	const rows: ProblemTableRow[] = [];
-	const pushGroup = (g: ProblemFileGroup, isCurrent: boolean) => {
+	const pushGroup = (g: ProblemFileGroup, isCurrent: boolean, isClosed = false) => {
 		const relPath = opts.displayPath(g);
 		const fileName = opts.fileName(g);
 		const normRel = relPath.replace(/\\/g, "/");
 		const slash = normRel.lastIndexOf("/");
 		const dirPath = slash > 0 ? normRel.slice(0, slash) : "";
 		for (const diagnostic of g.list) {
-			rows.push({ uri: g.uri, path: g.path, fileName, relPath, dirPath, isCurrent, diagnostic });
+			rows.push({ uri: g.uri, path: g.path, fileName, relPath, dirPath, isCurrent, ...(isClosed ? { isClosed } : {}), diagnostic });
 		}
 	};
 	if (partition.activeFile) pushGroup(partition.activeFile, true);
 	if (!opts.activeOnly) {
 		for (const g of partition.projectFiles) pushGroup(g, false);
+		for (const g of opts.closedFiles ?? []) pushGroup(g, false, true);
 	}
 	if (opts.sort.key === "priority") return rows;
 
@@ -274,10 +296,10 @@ export function buildProblemTableRows(
 				cmp = a.diagnostic.severity - b.diagnostic.severity;
 				break;
 			case "code":
-				cmp = (a.diagnostic.code ?? "").localeCompare(b.diagnostic.code ?? "", undefined, { sensitivity: "base" });
+				cmp = words.compare(a.diagnostic.code ?? "", b.diagnostic.code ?? "");
 				break;
 			case "message":
-				cmp = a.diagnostic.message.localeCompare(b.diagnostic.message, undefined, { sensitivity: "base" });
+				cmp = words.compare(a.diagnostic.message, b.diagnostic.message);
 				break;
 			case "file":
 				cmp = byName(a.relPath, b.relPath) || a.diagnostic.line - b.diagnostic.line;
@@ -294,6 +316,7 @@ export function formatScopedProblemsTooltip(
 	activeLabel: string | null,
 	activeTally: ProblemTally,
 	projectTally: ProblemTally,
+	closedTally?: ProblemTally | null,
 ): string {
 	const fmt = (t: ProblemTally) => {
 		const parts: string[] = [];
@@ -302,8 +325,9 @@ export function formatScopedProblemsTooltip(
 		if (t.other) parts.push(`${t.other} ${t.other === 1 ? "note" : "notes"}`);
 		return parts.length ? parts.join(", ") : "no problems";
 	};
-	if (!activeLabel) return `Project: ${fmt(projectTally)}`;
-	return `Current file (${activeLabel}): ${fmt(activeTally)} · Other project files: ${fmt(projectTally)}`;
+	const closed = closedTally?.total ? ` · Files not open: ${fmt(closedTally)}` : "";
+	if (!activeLabel) return `Project: ${fmt(projectTally)}${closed}`;
+	return `Current file (${activeLabel}): ${fmt(activeTally)} · Other project files: ${fmt(projectTally)}${closed}`;
 }
 
 /** Formats a diagnostic for the Problems RowMenu Copy actions (`Q2`), redacting secrets. */

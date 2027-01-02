@@ -40,11 +40,6 @@ None open.
   lines, scrolled to the end under the sticky line. Three tries to repeat it
   failed: typing brought the line back below the sticky line each time.
   *Seen by: report, 2026-12-23.*
-- **A call to a procedure that no longer exists is told of only in an open file.** After
-  a split or a rename by hand, callers in closed scripts are in Problems nowhere. Since
-  0.40.0 the language server answers for closed files when it is asked
-  (`ssl/workspaceDiagnostics`, mahoskye/starlims-lsp#423); the application does not ask yet.
-  *Seen by: app, 2026-12-25.*
 - **Calls into a folder with a dot in its name are shown as leading nowhere** in Graph and
   Blocks, and a flow chart's check says that what they call does not exist, where the
   project has plain folders (`src/Rain.Days/Gauge.ssl`). Under `Server Scripts/` all is

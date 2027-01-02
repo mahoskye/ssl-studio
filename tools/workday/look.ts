@@ -118,7 +118,7 @@ function inPage() {
 				if (!hidden || el.matches("input")) {
 					const title = el.getAttribute("title");
 					const name = cut(nameOf(el) || clean(title ?? ""), 160);
-					out.push(`[${numberOf(el)}] ${roleOf(el)} "${name}"${title && clean(title) !== name && clean(title).length < 90 ? ` {${clean(title)}}` : ""}${states(el)}`);
+					out.push(`[${numberOf(el)}] ${roleOf(el)} "${name}"${title && clean(title) !== name && clean(title).length < 160 ? ` {${clean(title)}}` : ""}${states(el)}`);
 				}
 				// A row with buttons of its own: they are reached as well.
 				for (const inner of el.querySelectorAll(USABLE)) if (onScreen(box(inner)) && getComputedStyle(inner).visibility !== "hidden" && !over(inner)) walk(inner);
