@@ -283,6 +283,7 @@ Cross-cutting workspace, settings, shell, local-history, search, and Markdown ed
 | `2026-12-29` | Registry in release | Six columns wide | Each row is a line that begins with its name, uncut (`CTR-01`, ADR 0134). |
 | `2026-12-29` | Signs in a registry | Read as marks | A cell with a sign of Markdown or HTML is written as code (`CTR-01`, ADR 0134). |
 | `2026-12-29` | Embed as code | Other text in HTML | `![[a.png]]` in inline code is exported as it is written (`REQ-20`). |
+| `2027-01-02` | Links as code | Changed in a packet | An example of a link keeps its address; code under an item loses what its fence is set in (`REQ-22`). |
 
 ## 6. Verification & Traceability
 

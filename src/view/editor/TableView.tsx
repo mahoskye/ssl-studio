@@ -7,6 +7,7 @@
 // row/cell/column actions live in right-click context menus, a blank final row
 // lets users add entries without writing empty lines until content is entered,
 // and code-usage checks target the exact column, rows, and file globs chosen.
+import { noPlaceForPicture, onlyPictures } from "./pastedPicture";
 import { createEffect, createMemo, createSignal, createUniqueId, flush, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import { Portal, type JSX } from "@solidjs/web";
 import {
@@ -7197,7 +7198,10 @@ export function TableView(props: { path: string; group?: number }) {
 				if (target?.closest("input, textarea, .table-find-bar")) return;
 				if (!activeCell() && !nothingYet()) return;
 				const raw = e.clipboardData?.getData("text/plain");
-				if (!raw) return;
+				if (!raw) {
+					if (onlyPictures(e.clipboardData).length) notify(noPlaceForPicture(baseName(props.path)));
+					return;
+				}
 				if (nothingYet()) {
 					const content = pastedAsFile(raw, separatorAsked(), model?.getEOL() ?? "\n");
 					if (content) e.preventDefault();

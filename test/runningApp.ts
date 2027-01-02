@@ -783,12 +783,13 @@ export class RunningApp {
 		await this.browser.theme(value);
 		await this.browser.settle();
 	}
-	/** Closes the app and opens it again, as on the next morning: the same folders, the same settings, and what its window remembers. */
-	async again() {
+	/** Closes the app and opens it again, as on the next morning: the same folders, the same settings, and what its window remembers. `meanwhile` is done while it is closed. */
+	async again(meanwhile?: () => void) {
 		// The host ends once the window is gone and what it wrote as it went is on the disk.
 		const left = this.leave("close");
 		await this.browser.send("Page.navigate", { url: "about:blank" });
 		await left;
+		meanwhile?.();
 		await this.serve();
 		await this.drawn();
 	}

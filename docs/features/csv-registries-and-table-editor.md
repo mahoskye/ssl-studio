@@ -199,6 +199,7 @@ Cross-cutting workspace, settings, shell, and code-editor contracts live in [mul
 | 2026-12-28 | Cut, then changed | What is cut goes along with its rows when somebody else writes the file (`REQ-07`). |
 | 2026-12-29 | A long table | What is in sight stays there when somebody else adds or takes rows (`REQ-06`, ADR 0134). |
 | 2026-12-29 | Back to a long table | The rows that were in sight are, whatever others added above them (`REQ-06`). |
+| 2027-01-02 | Pasted picture | It is said that a table has no place for one, and nothing changes (`REQ-07`). |
 
 ---
 

@@ -62,7 +62,7 @@ import { monaco } from "../editor/monaco";
 import { Icon } from "../Icon";
 import { lspReadyEpoch, session } from "../lsp/session";
 import { activePath, canonical, documents, folderForPath, isInsideWorkspace, isMultiRootWorkspace, notify, openFile, relativeInWorkspace, state, workspaceFolders, workspaceResetEpoch } from "../state";
-import { symbols, symbolsReadyPath } from "./Objects";
+import { symbols, symbolsBehind, symbolsReadyPath } from "./Objects";
 
 const PARAM_TYPES: readonly DebugParamType[] = ["string", "number", "boolean", "date", "null", "json"];
 const MAX_VAR_DEPTH = 8;
@@ -773,15 +773,15 @@ export function DebugPanel() {
 	const topLevelParams = createMemo(() => topLevelParamsIn(targetSymbols()));
 
 	// Whether the script has code outside its procedures, for then it is run as a whole. While it is typed in, what was known of it stands.
-	const [outside, setOutside] = createSignal<{ path: string; code: boolean } | null>(null);
+	const [outside, setOutside] = createSignal<{ path: string; code: boolean; asOf: unknown } | null>(null);
 	createEffect(
 		() => [targetPath(), targetKind(), symbolsReady(), targetSymbols()] as const,
-		([p, kind, ready]) => {
+		([p, kind, ready, asOf]) => {
 			if (!p || kind !== "script" || !ready) return;
 			let stale = false;
 			void hasCodeOutside(p).then(
-				(code) => void (stale || setOutside({ path: canonical(p), code })),
-				() => {},
+				(code) => void (stale || setOutside({ path: canonical(p), code, asOf })),
+				() => void (stale || setOutside((known) => known && { ...known, asOf })),
 			);
 			return () => {
 				stale = true;
@@ -903,6 +903,8 @@ export function DebugPanel() {
 	 * was asked for before that used to be one of the whole script, and nothing said so.
 	 */
 	let waiting = false;
+	/** Typed in a moment ago, a script is not yet what its list says: a procedure may have come, gone or got another name. */
+	const isBehind = () => targetPath() === activePath() && (symbolsBehind() || (outside() !== null && outside()!.asOf !== targetSymbols()));
 	const procedureKnown = async (): Promise<boolean> => {
 		if (waiting) return false;
 		const p = targetPath();
@@ -910,7 +912,7 @@ export function DebugPanel() {
 		const canonP = canonical(p);
 		waiting = true;
 		try {
-			for (const from = Date.now(); untrack(() => !(symbolsReady() && codeKnown()) && serverComes()) && !chosenByHand(canonP); await new Promise((done) => setTimeout(done, 30))) {
+			for (const from = Date.now(); untrack(() => serverComes() && (isBehind() || (!(symbolsReady() && codeKnown()) && !chosenByHand(canonP)))); await new Promise((done) => setTimeout(done, 30))) {
 				if (untrack(targetPath) !== p) return false;
 				if (Date.now() - from > PROCEDURES_MS) {
 					tellUnlisted(p);

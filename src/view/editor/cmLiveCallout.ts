@@ -33,7 +33,7 @@ import { canonical, documents, notify, onWorkspaceFullReset, state as appState, 
 import { byTheBox, keepDrawn } from "./cmBoxState";
 import { boxesFollowed, goesOnIn, placeUnder, type BoxWidget } from "./cmFollowBoxes";
 import { createTextareaCompleter, type TextareaCompleter } from "./cmCompletion";
-import { extractImageFiles } from "./cmKeymap";
+import { extractImageFiles } from "./pastedPicture";
 import {
 	followRenderedAnchor,
 	historyFallbackFacet,

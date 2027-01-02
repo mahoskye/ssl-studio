@@ -19,6 +19,7 @@ import {
 	assembleRtmMarkdown,
 	assembleTestExecutionProtocol,
 	assembleTicketPacketMarkdown,
+	replaceOutsideCode,
 	buildPrintableHtml,
 	buildRtmRows,
 	clipTableCell,
@@ -4681,7 +4682,7 @@ function rewriteRelativeImagesForBase(md: string, srcDocPath: string, baseDocPat
 	if (canonical(dirName(srcDocPath)) === canonical(dirName(baseDocPath))) return md;
 	const srcDir = dirName(srcDocPath);
 	const baseDir = dirName(baseDocPath);
-	return md.replace(/!\[([^\]]*)\]\(([^)\s]+)(\s+"[^"]*")?\)/g, (full, alt: string, url: string, title?: string) => {
+	return replaceOutsideCode(md, /!\[([^\]]*)\]\(([^)\s]+)(\s+"[^"]*")?\)/g, (full, alt, url, title) => {
 		if (!url || /^(?:https?:|data:|\/)/i.test(url)) return full;
 		const decoded = linkFile(url);
 		const resolved = resolvePath(srcDir, decoded);
@@ -4695,7 +4696,7 @@ function rewriteRelativeLinksForBase(md: string, srcDocPath: string, baseDocPath
 	if (canonical(dirName(srcDocPath)) === canonical(dirName(baseDocPath))) return md;
 	const srcDir = dirName(srcDocPath);
 	const baseDir = dirName(baseDocPath);
-	return md.replace(/(!?)\[([^\]]*)\]\(([^)\s]+)(\s+"[^"]*")?\)/g, (full, bang: string, label: string, url: string, title?: string) => {
+	return replaceOutsideCode(md, /(!?)\[([^\]]*)\]\(([^)\s]+)(\s+"[^"]*")?\)/g, (full, bang, label, url, title) => {
 		if (!url || /^(?:https?:|mailto:|data:|#|\/)/i.test(url)) return full;
 		const hashIdx = url.indexOf("#");
 		const filePart = hashIdx >= 0 ? url.slice(0, hashIdx) : url;

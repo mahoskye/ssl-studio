@@ -218,6 +218,8 @@ Append-only log of changes from the initial design.
 | `2026-12-29` | Tabs after a crash | Of minutes before | The app keeps them with the unsaved text, as they change (`REQ-20`, ADR 0132). |
 | `2026-12-29` | Two browser tabs | Last typed wins | It is said in both, and once one has saved, the other's text is kept (`REQ-20`, ADR 0132). |
 | `2027-01-02` | LSP pin `0.40.1` | Pin `0.39.0` | Hints name what a call to another script takes and follow a change there; 2 more checks to turn on. |
+| `2027-01-02` | A link turned | Text seemed gone | At the next start it is said where the unsaved text is (`REQ-20`, ADR 0139). |
+| `2027-01-02` | Picture in a script | Wrote `image.png` | Nothing is written and it is said why; a document's source keeps the picture (`REQ-10`). |
 
 ---
 

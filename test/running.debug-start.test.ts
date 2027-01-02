@@ -112,3 +112,21 @@ test("the button runs a script with code outside its procedures whole, and one w
 	await app.until("the chosen one was run", () => asked.length === 4);
 	expect(asked[3]!.procedure).toBe("Second");
 }));
+
+test("a run right behind what was typed goes by the text as it is, with Run and Debug open", inApp(both, async (app) => {
+	asked.length = 0;
+	await app.open("AGENTS.md");
+	await app.command("View: Show Run and Debug");
+	await app.open("Yearly.ssl");
+	const chosen = () => app.measure<string | undefined>("document.querySelector('#debug-proc-select')?.selectedOptions[0]?.textContent");
+	await app.until("its first procedure is chosen", async () => (await chosen())?.startsWith("ClearOld") === true);
+	await app.goTo(3);
+	await holds(app);
+	await app.type("nTotal := 1;");
+	await app.command("Debug: Run / Debug current file");
+	await Bun.sleep(400);
+	expect(asked).toEqual([]);
+	await app.measure("window.asks()");
+	await app.until("the script was run", () => asked.length > 0);
+	expect(asked.map(({ scriptName, procedure }) => [scriptName, procedure])).toEqual([["Wells.Yearly", null]]);
+}));

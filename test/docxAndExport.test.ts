@@ -13,6 +13,7 @@ import {
 	assembleRtmCsv,
 	assembleRtmMarkdown,
 	assembleTicketPacketMarkdown,
+	replaceOutsideCode,
 	buildPrintableHtml,
 	titledOnce,
 	buildRtmRows,
@@ -24,6 +25,7 @@ import {
 } from "../src/shared/docExport";
 import { checkTables } from "../src/shared/docTables";
 import { htmlToMarkdown, looksLikeRichHtml, tsvToMarkdownTable } from "../src/shared/htmlToMarkdown";
+import { codeBlocks } from "../src/shared/markdownCode";
 import { documentHeadings } from "../src/shared/markdownEdit";
 import type { DocFile } from "../src/shared/protocol";
 import { ticketsFromJson, ticketsFromTable } from "../src/shared/ticketImport";
@@ -888,5 +890,23 @@ describe("a document that is exported or copied from the app", () => {
 			putBack();
 			resetAll();
 		}
+	});
+});
+
+describe("code and examples in what is exported", () => {
+	test("code whose fence is set in further than its item loses that before each line, and keeps its own steps", () => {
+		const fence = (by: string) => `${by}\`\`\`sql\n${by}SELECT 1\n\n${by}  FROM T\n${by}\`\`\``;
+		const code = (markdown: string) => codeBlocks(markdown).map((each) => each.code);
+		expect(code(`1. One:\n\n${fence("    ")}\n\n- Two:\n\n${fence("    ")}\n\n- Three:\n\n${fence("  ")}\n`)).toEqual(Array.from({ length: 3 }, () => ["SELECT 1", "", "  FROM T"]));
+		expect(code(fence("  "))).toEqual([["SELECT 1", "", "  FROM T"]]);
+		// Less than the fence is set in, a line has nothing more to lose.
+		expect(code("   ```\n SELECT 1\n\tFROM T\n   ```")).toEqual([["SELECT 1", "\tFROM T"]]);
+		expect(code("> - a\n>\n>     ```\n>     x\n>     ```")).toEqual([["x"]]);
+		expect(markdownToJira(`- Two:\n\n${fence("    ")}\n`)).toContain("{code:sql}\nSELECT 1\n\n  FROM T\n{code}");
+	});
+
+	test("a link or a picture that is written as code is none to be changed, and one whose name is code is", () => {
+		const text = "| `![x](y)` | ![x](y) |\n\n[`Depths`](a.ssl) \\`![x](y)\\`\n\n```\n![x](y)\n```\n";
+		expect(replaceOutsideCode(text, /(!?)\[([^\]]*)\]\(([^)]*)\)/g, (_, bang, name, to) => `${bang}[${name}](../${to})`)).toBe("| `![x](y)` | ![x](../y) |\n\n[`Depths`](../a.ssl) \\`![x](../y)\\`\n\n```\n![x](y)\n```\n");
 	});
 });
