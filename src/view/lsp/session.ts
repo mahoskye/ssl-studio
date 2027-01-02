@@ -227,6 +227,9 @@ export function publishFindings(model: monaco.editor.ITextModel, owner: string, 
 	}
 }
 
+/** Told when the server says that the parameter hints on screen are out of date. */
+const hintListeners = new Set<() => void>();
+
 /** Where a call goes, from the graph's id of it: `file:///ws/src/Snow/Gauge.ssl#read`, or a file alone. */
 const callPlace = (id: string, names: ReadonlyMap<string, string>): { script: string; procedure?: string } => {
 	const [file, procedure] = id.split("#");
@@ -302,6 +305,11 @@ export class LspSession {
 			(params?.items ?? []).map((item: { scopeUri?: string; section?: string }) => (item.section === "ssl" ? this.styleOf(item.scopeUri) : null)),
 		);
 		this.client.onRequest("client/registerCapability", () => null);
+		// The parameters of a script that is called changed, in another file: nothing in this one makes the editor ask again.
+		this.client.onRequest("workspace/inlayHint/refresh", () => {
+			for (const ask of hintListeners) ask();
+			return null;
+		});
 		this.client.onRequest("window/workDoneProgress/create", () => null);
 		this.client.onAnswering((answering) => setLspAnswering(answering));
 		on("lspState", (state) => {
@@ -439,7 +447,7 @@ export class LspSession {
 							foldingRange: { lineFoldingOnly: true },
 							semanticTokens: { requests: { full: true }, tokenTypes: LEGEND.tokenTypes, tokenModifiers: LEGEND.tokenModifiers, formats: ["relative"] },
 						},
-						workspace: { workspaceFolders: true, configuration: true },
+						workspace: { workspaceFolders: true, configuration: true, inlayHint: { refreshSupport: true } },
 					},
 				});
 				if (this.epoch !== myEpoch) return;
@@ -845,8 +853,7 @@ export class LspSession {
 
 	/**
 	 * One script's procedures and the calls they make: from its buffer if it is open, else the index. Null while it cannot be known.
-	 * `to` is where a call goes that the server has found: `oGauge:Read` does not say whose `Read` it is. It finds classes and data
-	 * sources by the last name alone: where two categories have one of that name, there is an edge to each of them.
+	 * `to` is where a call goes that the server has found: `oGauge:Read` does not say whose `Read` it is.
 	 */
 	async scriptCalls(uri: string): Promise<{ name: string; procedures: { name: string; line: number }[]; edges: { from: string; target: string; resolved: boolean; to?: { script: string; procedure?: string } }[] } | null> {
 		await this.ready();
@@ -1968,6 +1975,11 @@ export function registerProviders(tell: (text: string) => void = () => {}) {
 		releaseDocumentSemanticTokens() {},
 	});
 	monaco.languages.registerInlayHintsProvider("ssl", {
+		onDidChangeInlayHints(listener) {
+			const ask = () => listener();
+			hintListeners.add(ask);
+			return { dispose: () => void hintListeners.delete(ask) };
+		},
 		async provideInlayHints(model, range) {
 			if (!isServed(model)) return { hints: [], dispose() {} };
 			const hints = (await quiet(session.request("textDocument/inlayHint", { ...doc(model), range: toLspRange(range) }), null)) ?? [];

@@ -1721,7 +1721,8 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 				"",
 			].join("\n"),
 			"Snow/DayList.ds": "SELECT DAY FROM SNOW_DAY\n",
-			"Rain.Days/Gauge.ssl": `:CLASS Gauge;\n:INHERIT Snow.Device;\n\n${readIt}`,
+			// In a plain folder the server finds no category with a dot in its name (L37).
+			"Server Scripts/Rain.Days/Gauge.ssl": `:CLASS Gauge;\n:INHERIT Snow.Device;\n\n${readIt}`,
 			"Snow/Device.ssl": `:CLASS Device;\n\n${readIt.replace("Read", "Base")}`,
 			"Höhe/Pillow.ssl": readIt,
 		});
@@ -1753,19 +1754,14 @@ describe.skipIf(!pinned)(`the editor's SSL features, as starlims-lsp ${LSP_PIN} 
 			"Rain/Depth.ssl": readIt,
 			"Snow/Depth.ssl": readIt,
 		});
-		// The server looks for both by the last name alone, and gives a call for each that it finds. A procedure it finds by its whole name.
 		const found = places.map(([call, [, ...place]]) => `${call} -> ${place.join("#")}`).sort();
 		expect(found).toEqual([
 			"SumUp: Snow.Depth.Read -> Snow/Depth.ssl#Read",
-			"SumUp: Snow.Gauge -> Rain/Gauge.ssl",
 			"SumUp: Snow.Gauge -> Snow/Gauge.ssl",
-			"SumUp: Wells.DayList -> Rain/DayList.ds",
 			"SumUp: Wells.DayList -> Wells/DayList.ds",
-			"SumUp: oGauge:Read -> Rain/Gauge.ssl#Read",
 			"SumUp: oGauge:Read -> Snow/Gauge.ssl#Read",
 		]);
-		// Whose method it is the server cannot say: it is one of these two.
-		expect([...new Set(callsIn(edges).map((e) => e.called))].sort()).toEqual(["Rain.Gauge.Read", "Snow.Depth.Read", "Snow.Gauge", "Snow.Gauge.Read", "Wells.DayList"]);
+		expect([...new Set(callsIn(edges).map((e) => e.called))].sort()).toEqual(["Snow.Depth.Read", "Snow.Gauge", "Snow.Gauge.Read", "Wells.DayList"]);
 	});
 
 	test("each procedure folds", async () => {

@@ -135,3 +135,11 @@ test("Set up project makes the files that it names and no more, its notice waits
 	await app.sees("Repository ready on main", bottom);
 	await app.seesNo("Created", bottom);
 }));
+
+test("in a project without documents Health says which script is called and is not there, as its count does", inApp({ files: { "src/Wells/Level.ssl": ":PROCEDURE Depth;\n:RETURN 1;\n:ENDPROC;\n", "src/Wells/Report.ssl": ':PROCEDURE SumUp;\n:RETURN ExecFunction("Wells.DayCount.DryDays");\n:ENDPROC;\n' } }, async (app) => {
+	await app.open("src/Wells/Report.ssl");
+	await app.click("Health");
+	await press(app, side, /tab "Project/);
+	await app.sees("1 warning", side);
+	await app.sees("Wells.DayCount is not here, and Report.ssl calls it.", side);
+}));

@@ -411,6 +411,26 @@ describe("a category with dots, with the calls as the language server gives them
 		]);
 	});
 
+	test("a call into a plain folder with a dot in its name is no call to nothing, and one that moved is found by its name and what is called in it", async () => {
+		const has = (name: string) => `:PROCEDURE ${name};\n:RETURN 1;\n:ENDPROC;\n`;
+		const calls = (...names: string[]) => `:DECLARE x;\n${names.map((name) => `x := ExecFunction("${name}", {});\n`).join("")}:RETURN x;\n`;
+		const scripts = {
+			"src/Rain.Days/DaySum.ssl": has("Of"),
+			"src/Rain.Days/DayMean.ssl": has("Of"),
+			"src/Snow/Melt.ssl": has("Of"),
+			"src/Snow/Pack.ssl": has("Of"),
+			"src/Main/Desk.ssl": calls("Rain.Days.DaySum.Of", "Rain.Days.DaySum.Late", "Rain.Daily.DaySum.Of", "Rain.Daily.DayMean.Of", "Snow.Melt.Of", "Main.Pack.Late", "Main.Melt.Of"),
+		};
+		expect(await healthOf(scripts, [], { code: "src" })).toEqual([
+			["warn", "/ws/src/Main/Desk.ssl", 8, "Main.Melt is not here, and Desk.ssl calls it. There is a Snow.Melt here."],
+			// One of that name without the procedure is not what is meant.
+			["warn", "/ws/src/Main/Desk.ssl", 7, "Main.Pack is not here, and Desk.ssl calls it."],
+			["warn", "/ws/src/Main/Desk.ssl", 5, "Rain.Daily.DayMean is not here, and Desk.ssl calls it. There is a Rain.Days.DayMean here."],
+			["warn", "/ws/src/Main/Desk.ssl", 4, "Rain.Daily.DaySum is not here, and Desk.ssl calls it. There is a Rain.Days.DaySum here."],
+			["warn", "/ws/src/Main/Desk.ssl", 3, "Rain.Days.DaySum.Late is not here, and Desk.ssl calls it."],
+		]);
+	});
+
 	test("of scripts that share a name Health and a release tell of the one that is called, and a copy beside a ticket is none", async () => {
 		const has = (...procedures: string[]) => `:DECLARE x;\n${procedures.map((name) => `:PROCEDURE ${name};\n:RETURN 1;\n:ENDPROC;\n`).join("")}:RETURN 1;\n`;
 		const scripts = {

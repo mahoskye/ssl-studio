@@ -933,7 +933,8 @@ export function Health() {
 	);
 
 	// The working documents, or a catalog the app keeps: a project with scripts and a code catalog has that to check.
-	const hasWork = () => docs().some((d) => d.exists && (d.group === "tickets" || d.group === "specs" || d.group === "knowledge" || d.group === "registries" || Boolean(d.catalog)));
+	// A call to a script that is gone is told of in a project without any.
+	const hasWork = () => checks().length > 0 || docs().some((d) => d.exists && (d.group === "tickets" || d.group === "specs" || d.group === "knowledge" || d.group === "registries" || Boolean(d.catalog)));
 	/** Each registry with how many of its rows are done: how far a migration has come, list by list. */
 	const registries = createMemo(() =>
 		docs()

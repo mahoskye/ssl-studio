@@ -4,7 +4,7 @@
 
 | | Needed for | Notes |
 | --- | --- | --- |
-| `starlims-lsp` 0.39.0 | everything SSL | Release builds carry it (`app/bin/starlims-lsp`). From source, put it on `PATH`, set `STARLIMS_LSP`, or set `lspPath` in Settings. Another version runs with a warning in the status bar. |
+| `starlims-lsp` 0.40.1 | everything SSL | Release builds carry it (`app/bin/starlims-lsp`). From source, put it on `PATH`, set `STARLIMS_LSP`, or set `lspPath` in Settings. Another version runs with a warning in the status bar. |
 | opencode | the Agent panel only | On `PATH` (any version speaking the HTTP service API, ADR 0062). Starts a private server by default, or attaches to the local background service / a configured URL. |
 | A local model | the Agent panel's default | Ollama through opencode's `ollama` provider, or any provider set in `agentServerConfig`. A paid provider is used only after you choose it. |
 | GTK 3, WebKitGTK 4.1, Ayatana AppIndicator, librsvg (Linux) | the window | Native Electrobun runtime libraries. Install the packages for your distribution below. |
@@ -38,6 +38,9 @@ Builds since 0.39.0 report errors that older ones passed over, and
 `--validate` fails on them: `EXITFOR;` without its colon, an array of values in
 the place of the connection name (`RunSQL(sSQL, {...})`), and `:sName` in the
 SQL of a data source. Each is code that fails, or gets no value, when it runs.
+Builds since 0.40.1 report one more: a SQL data source with no header line whose
+banner is closed with `;`. To the database that comment never ends. Close it with
+`*/`.
 
 To keep it out of other work, format the project's scripts in one commit that
 holds nothing else, and list that commit in `.git-blame-ignore-revs`.
@@ -53,7 +56,7 @@ bun scripts/bundle-lsp.ts --download     # once per OS: the pinned language serv
 hutch run build                          # artifacts/ gets the installer and the update bundle
 ```
 
-`bundle-lsp.ts` without `--download` copies a local starlims-lsp 0.39.0
+`bundle-lsp.ts` without `--download` copies a local starlims-lsp 0.40.1
 instead. The build also writes `THIRD-PARTY-NOTICES.md` (the bundled
 packages' licenses) into the app.
 

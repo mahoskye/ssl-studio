@@ -52,7 +52,8 @@ import {
 } from "../shared/docExport";
 import { languageFor } from "../shared/languages";
 import { changedHere, changedSince, mergedTicket, signOf, signsAfter, withComments, type TicketMerge, type TicketSigns } from "../shared/ticketMerge";
-import { calledOutside, callsToNothing, changesDatabase, releaseContents, type CalledOutside, type ReleaseCall, type ReleaseContents, type TicketSource } from "../shared/releaseContents";
+import { isDataSourceName } from "../shared/lexicalTokens";
+import { calledOutside, callsToNothing, changesDatabase, filesMeant, releaseContents, type CalledOutside, type ReleaseCall, type ReleaseContents, type TicketSource } from "../shared/releaseContents";
 import { CODE_FILE } from "../shared/callPath";
 import { allReleases, isForRelease, releasesOf, sharedRelease } from "../shared/releases";
 import { headingAnchor, MAX_SHORT, MAX_TEXT } from "../shared/docTables";
@@ -5968,6 +5969,10 @@ async function callsBetween(): Promise<ReleaseCall[] | null> {
 		// While files are still being read, a call into one of them looks like a call to nothing.
 		if (!graph || graph.truncated) return null;
 		const unknown = new Map(graph.nodes.filter((node) => node.kind === "unresolved").map((node) => [node.id, node.name]));
+		const meant = filesMeant([
+			...graph.scripts.filter(({ path }) => CODE_FILE.test(path) && !isDataSourceName(path)).map(({ path, isClass, procedures }) => ({ path, sort: isClass ? ("class" as const) : ("script" as const), procedures: procedures.map(({ name }) => name) })),
+			...graph.nodes.filter(({ kind }) => kind === "datasource").map(({ path }) => ({ path, sort: "data" as const, procedures: [] })),
+		]);
 		// Thousands of calls between a few hundred files: each file's name is worked out once.
 		const labels = new Map<string, string>();
 		const label = (path: string) => labels.get(path) ?? (labels.set(path, labelled(path)), labels.get(path)!);
@@ -5984,7 +5989,13 @@ async function callsBetween(): Promise<ReleaseCall[] | null> {
 				const written = relationOf(edge.kind) !== "method";
 				// Only what is run can be a procedure: what is included, read as data or made an object of is a script.
 				const whole = (kind = "") => /^(?:include|runds|inherit|create)/i.test(kind);
-				return edge.sites.map(({ path, line, as, kind }) => ({ ...call, ...(written && as ? { name: as, ...(whole(kind ?? edge.kind) ? { whole: true } : {}) } : {}), at: { path, line: line + 1 } }));
+				return edge.sites.flatMap(({ path, line, as, kind }) => {
+					const one = { ...call, ...(written && as ? { name: as, ...(whole(kind ?? edge.kind) ? { whole: true } : {}) } : {}), at: { path, line: line + 1 } };
+					if (one.to !== null) return [one];
+					const { to, like } = meant(one.name, kind ?? edge.kind);
+					if (to) return [{ ...one, to: label(to) }];
+					return like.length ? like.map((each) => ({ ...one, like: label(each) })) : [one];
+				});
 			});
 	} finally {
 		clearTimeout(timer);

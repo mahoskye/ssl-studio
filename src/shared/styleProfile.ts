@@ -21,7 +21,8 @@ export const HOUSE_STYLE = {
 		// The Designer banner (decision 0005) closes with `*/;` by design.
 		rules: { c_style_comment_closer: "off" },
 	},
-	inlayHints: { enabled: true },
+	// `sName:` and `aParameters:` are the same on every ExecFunction: the target's own parameters say more.
+	inlayHints: { enabled: true, dispatcherParameters: false },
 };
 
 /**
@@ -51,6 +52,8 @@ export const SERVER_DEFAULTS = {
 		undeclaredVariables: false,
 		sqlParams: false,
 		unknownScripts: false,
+		undeclaredAssignments: false,
+		neverSetVariables: false,
 		infoDiagnostics: false,
 		maxBlockDepth: 4,
 		maxProcedureCodeLines: 80,
@@ -58,7 +61,7 @@ export const SERVER_DEFAULTS = {
 		maxScriptCodeLines: 400,
 		maxScriptProcedures: 12,
 	},
-	inlayHints: { enabled: true, minParameterCount: 2 },
+	inlayHints: { enabled: true, minParameterCount: 2, dispatcherParameters: true },
 };
 
 /** The same for the options that Settings has no field for, and that settings.json can hold. */
@@ -120,6 +123,8 @@ export const SECTIONS: { title: string; fields: Field[] }[] = [
 			{ path: "diagnostics.hungarianTypes", label: "Hungarian prefixes match types", kind: "boolean" },
 			{ path: "diagnostics.unusedVariables", label: "Unused variables", kind: "boolean" },
 			{ path: "diagnostics.undeclaredVariables", label: "Undeclared variables", kind: "boolean" },
+			{ path: "diagnostics.undeclaredAssignments", label: "Assigned but declared nowhere", kind: "boolean" },
+			{ path: "diagnostics.neverSetVariables", label: "Read but never given a value", kind: "boolean" },
 			{ path: "diagnostics.sqlParams", label: "?Name? in SQL with no such variable", kind: "boolean" },
 			{ path: "diagnostics.unknownScripts", label: "Calls to scripts not in the workspace", kind: "boolean" },
 			{ path: "diagnostics.infoDiagnostics", label: "Info-level findings", kind: "boolean" },
@@ -135,6 +140,7 @@ export const SECTIONS: { title: string; fields: Field[] }[] = [
 		fields: [
 			{ path: "inlayHints.enabled", label: "Parameter name hints", kind: "boolean" },
 			{ path: "inlayHints.minParameterCount", label: "Hints from this many parameters", kind: "number", min: 1, max: 10 },
+			{ path: "inlayHints.dispatcherParameters", label: "DoProc's and ExecFunction's own two names", kind: "boolean" },
 		],
 	},
 ];

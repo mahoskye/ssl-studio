@@ -407,8 +407,8 @@ Three standard LSP 3.16 requests implemented in `starlims-lsp` (catalog entries
 `feature.code_actions`, `feature.document_highlight`, `feature.selection_range`)
 and wired capability-gated in SSL Studio, so a server without them degrades
 cleanly. **All three are released in starlims-lsp 0.34.0 (2026-12-15)**
-(mahoskye/starlims-lsp#386). SSL Studio's pinned version is **0.39.0**
-(2026-12-24; 0.34.0 was skipped because its Fix All could change what a
+(mahoskye/starlims-lsp#386). SSL Studio's pinned version is **0.40.1**
+(2027-01-02; 0.34.0 was skipped because its Fix All could change what a
 script does).
 
 | Request | Method | Capability |
@@ -487,12 +487,41 @@ contract checks in `test/lsp036Answers.test.ts`.
   inline-code bodies stay verbatim across formatting, checks, and navigation,
   and large-file formatting/symbol/code-action paths run in linear time.
 
+## What 0.40.0 and 0.40.1 changed (2027-01-02)
+
+SSL Studio pins `starlims-lsp` **0.40.1**. L28 to L36 are answered, all in 0.40.0
+(#417 to #423 and #425). Open is
+[L37](#l37-a-category-with-a-dot-in-its-name-found-on-2027-01-02-filed-as-437).
+`test/lsp040Answers.test.ts` asks the pinned server L28 to L35.
+
+What the IDE did about it:
+
+- **The hints are those of the script that is called** (L34). `ExecFunction`'s and
+  `DoProc`'s own two names are left out by the house style. The style profile can turn
+  them on, and the server's own preset has them.
+- **Hints follow a change in another file.** The server says when they are out of date,
+  and the editor asks again.
+- **Two more checks can be turned on** in the style profile (L28, L30): a name that is
+  assigned and declared nowhere, and a variable that is read and never given a value.
+  Both are off by default. `--strict` has neither, so the stricter check of code that a
+  model wrote has them only where the profile does.
+- **Calls are placed by the whole name** (L29, L33). A call to a script that moved used
+  to be led to the one of the same name elsewhere, and Health named that one as where it
+  is now. The server makes no such guess any more, so Health finds it itself, by the names
+  of the files and of the procedures the server gives. The same covers L37 in Health and
+  in a release. A flow chart goes by the words of the code, as before.
+- **Three new codes have a repair hint.**
+
+Not used yet:
+
+- **The problems of closed files** (L36): `ssl/workspaceDiagnostics`. Problems still
+  lists open files alone ([FINDINGS](qa/FINDINGS.md)).
+- **What a string stands in** (L31). `src/shared/unknownColumns.ts` still reads the
+  brackets around a statement itself ([ADR 0114](adr/0114-a-column-that-its-table-does-not-have-is-noted.md)).
+
 ## What 0.37.0 to 0.39.0 changed (2026-12-24)
 
-SSL Studio pins `starlims-lsp` **0.39.0**. Every request filed up to then (L1 to
-L25 and L27) is answered. What was found since, L28 to L36, stands
-[below](#l28-a-variable-that-only-an-assignment-makes-found-on-2026-12-25-filed-as-417),
-filed on 2026-12-29 as #417 to #423, and L35 on 2027-01-01 as #425.
+Every request filed up to then (L1 to L25 and L27) is answered.
 `test/lsp039Answers.test.ts` asks the pinned server each of them.
 
 | Request | Issue | Since |
@@ -650,6 +679,10 @@ mahoskye/starlims-lsp#410, L27 as #411.
 - **Wanted:** where only the `*/` is stranded, a message that says so, and a fix
   that takes it away.
 
+## Found from 2026-12-25 to 2026-12-28: L28 to L36
+
+**Answered in 0.40.0.** "Now" below is 0.39.0.
+
 ### L28: a variable that only an assignment makes (found on 2026-12-25, filed as #417)
 
 - **Now:** `aRow := aLines[nAt][2];` in a procedure that has no `:DECLARE` for `aRow`
@@ -733,3 +766,13 @@ mahoskye/starlims-lsp#410, L27 as #411.
   depend on other files (`workspace/diagnostic`, or a request of its own that can be stopped
   and answers in parts). The field was not asked for: the server
   leaves fields out on purpose, since assigning one makes it.
+
+## Open: L37
+
+### L37: a category with a dot in its name (found on 2027-01-02, filed as #437)
+
+- **Now:** with `Rain.Days/Gauge.ssl` in plain folders, `ssl/callGraph` gives
+  `CreateUdObject("Rain.Days.Gauge")` as `resolved: false`, and so for a procedure, a data
+  source and an `:INCLUDE` of that category. 0.39.0 found them by their last name. Under
+  `Server Scripts/` they are found.
+- **Wanted:** a folder whose name is the whole category counts as that category.

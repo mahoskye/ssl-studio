@@ -1,5 +1,5 @@
 {
-	"version": "0.39.0",
+	"version": "0.40.1",
 	"codes": [
 		"arithmetic_type_mismatch",
 		"array_index_whole_number",
@@ -38,6 +38,7 @@
 		"datasource_sql_colon_placeholder",
 		"datasource_sql_question_placeholder",
 		"datasource_sql_semicolon",
+		"datasource_sql_unclosed_comment",
 		"datasource_undeclared_placeholder",
 		"declare_initializer",
 		"default_after_parameters",
@@ -149,6 +150,7 @@
 		"udobject_array_in_clause",
 		"unclosed_block",
 		"unclosed_delimiter",
+		"undeclared_assignment",
 		"undeclared_variable",
 		"unexpected_token",
 		"unicode_literal_prefix",
@@ -164,6 +166,7 @@
 		"unqualified_field_read",
 		"unterminated_string",
 		"unused_variable",
+		"variable_never_set",
 		"visibility_annotation",
 		"visibility_annotation_usage",
 		"zero_based_array_index"

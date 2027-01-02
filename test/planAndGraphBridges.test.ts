@@ -585,7 +585,7 @@ describe("Wave 1.5 — Plan docs, targets, refs, and lightweight drift validatio
 		// A method is that of the class which the object is of, whatever the object is called.
 		expect(said("Rain.Gauge.Read", ["oGauge:Read", "src/Snow/Pillow.ssl", "Read"])).toEqual(missed("Rain.Gauge.Read"));
 		for (const ref of ["Rain.Gauge.Read", "Rain/Gauge", "Rain\\gauge.ssl"]) expect([ref, said(ref, ["oPillow:Read", "src/Rain/Gauge.ssl", "Read"])]).toEqual([ref, []]);
-		// The server finds a data source and a class by the last name alone, in each category that has one: the code says which it is.
+		// Where a call may go to more than one data source or class, the name that is written says which it is.
 		const lists: [string, string][] = [["Wells.DayList", "src/Rain/DayList.ds"], ["Wells.DayList", "src/Wells/DayList.ds"], ["Snow.Gauge", "src/Rain/Gauge.ssl"], ["Snow.Gauge", "src/Snow/Gauge.ssl"]];
 		for (const ref of ["Wells.DayList", "src/Wells/DayList.ds", "Snow.Gauge"]) expect([ref, said(ref, ...lists)]).toEqual([ref, []]);
 		for (const ref of ["Rain.DayList", "src/Rain/DayList.ds", "Rain.Gauge"]) expect([ref, said(ref, ...lists)]).toEqual([ref, missed(ref)]);
