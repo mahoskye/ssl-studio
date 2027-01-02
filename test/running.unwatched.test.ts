@@ -253,15 +253,18 @@ test("a folder within a project in whose place another program puts another one,
 	await app.sees("Renamed “DepthOf” to “DepthBelow” in 5 files, which are not saved yet.");
 }));
 
-test("what was typed and not saved, and the tabs, are there after a restart when another program has turned the link that the project was opened by", inApp({
+/** A project that is opened by a link, with another folder beside it that the link can be turned to. */
+const BY_LINK = {
 	files: BEFORE,
-	before: (folder) => {
+	before: (folder: string) => {
 		cpSync(folder, `${folder}-autumn`, { recursive: true });
 		writeFileSync(join(`${folder}-autumn`, "src/Wells/Depths.ssl"), "/* autumn;\n:RETURN 2;\n");
 		renameSync(folder, `${folder}-spring`);
 		linkFolder(`${folder}-spring`, folder);
 	},
-}, async (app) => {
+};
+
+test("what was typed and not saved, and the tabs, are there after a restart when another program has turned the link that the project was opened by", inApp(BY_LINK, async (app) => {
 	await app.open("Reports/Weekly.ssl");
 	await app.open("Wells/Depths.ssl");
 	await app.goTo(1, 1);
@@ -284,4 +287,30 @@ test("what was typed and not saved, and the tabs, are there after a restart when
 	await app.keys("mod+s");
 	await app.until("it is asked", async () => (await app.front()).dialogs.length > 0);
 	expect(app.disk("src/Wells/Depths.ssl")).toBe("/* autumn;\n:RETURN 2;\n");
+}));
+
+test("unsaved text that stayed with the folder a link led to before is told of once when the link was turned while the app was closed, and is there again when the link leads back", inApp(BY_LINK, async (app) => {
+	const turn = (to: "spring" | "autumn") => {
+		rmSync(app.folder, { force: true });
+		linkFolder(`${app.folder}-${to}`, app.folder);
+	};
+	const TOLD = /led to .*-spring before\. Unsaved text is kept with that folder \((?:Depths\.ssl, Untitled-1|Untitled-1, Depths\.ssl)\)\. Open that folder to have it back\./;
+	const told = async () => (await app.front()).notices.some((each) => TOLD.test(each));
+	await app.open("Wells/Depths.ssl");
+	await app.goTo(1, 1);
+	await app.type("/* mine;");
+	await app.keys("mod+n");
+	await app.type("Read the gauge.");
+	await app.until("it is kept", () => [...new Bun.Glob("**/unsaved*/**/[fu]-*.json").scanSync({ cwd: app.base, dot: true })].filter((each) => /\/\* mine;|Read the gauge\./.test(readFileSync(join(app.base, each), "utf8"))).length === 2);
+	await app.again(() => turn("autumn"));
+	await app.until("it is told of", told);
+	await app.open("Wells/Depths.ssl");
+	await app.sees("/* autumn;");
+	// Once: it is the same folder at the next start.
+	await app.again();
+	await app.sees("/* autumn;");
+	expect(await told()).toBe(false);
+	await app.again(() => turn("spring"));
+	await app.sees("Read the gauge.");
+	expect(await told()).toBe(false);
 }));

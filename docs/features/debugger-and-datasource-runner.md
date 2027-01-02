@@ -175,6 +175,7 @@ Append-only log of changes from the initial design.
 | `2026-12-28` | Empty grid | Changed nothing | It names SQL Trace where a statement counted rows and DB Diff shows none (`REQ-18`). |
 | `2026-12-28` | DB Diff, big table | Nothing changed | It says of which tables only the first 5,000 rows are compared (`REQ-18`). |
 | `2026-12-28` | Stop | Keyboard on nothing | The button that starts the run again has the keyboard (`REQ-16`). |
+| `2027-01-02` | Run behind typing | By the old text | It waits for the list of procedures of the text as it is (`REQ-16`). |
 
 ---
 

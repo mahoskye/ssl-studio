@@ -25,7 +25,7 @@ import { dirs } from "./paths";
 import { keepWindowColour } from "./window";
 import { browse, leadsTo, newFolderOutside, places, thereAlready, writeOutside } from "./places";
 import { foldersToHold, OpenFolders, openElsewhere, servedElsewhere } from "./openFolders";
-import { Unsaved, UnsavedPathError, unsavedNotKept } from "./unsaved";
+import { Unsaved, unsavedElsewhere, UnsavedPathError, unsavedNotKept } from "./unsaved";
 import { fileKey, foldsCase, isPathInsideRoot, relativeWithinRoot, resolveRealPath } from "./workspace";
 
 function realOrResolved(p: string): string {
@@ -1043,6 +1043,8 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			reconcileFolderMaps(nextWs);
 			holdOnly(nextWs);
 			void haveOwn(foldersToHold(nextWs.folders, nextWs.root));
+			// What is unsaved is kept with the new folder as well from here on: there is nothing to tell of at the next start.
+			for (const { path } of nextWs.folders) void kept.leadsTo(path).catch(() => {});
 			for (const path of folders) host.emit("folderReplaced", { path });
 			// Told to forget the folder and to read it again, the language server forgets the open scripts in it, and while it reads
 			// it renames in the files that it has read so far. One that starts knows all afterwards, and until then it refuses.
@@ -2480,6 +2482,9 @@ export function createBackend(host: Host, initial?: string | string[]) {
 			});
 			for (const folder of foldersByDepth) {
 				const items = fileKey(realOrResolved(folder.path)) === fileKey(realOrResolved(ws.root)) ? primaryItems : await kept.list(folder.path);
+				// A link that was turned while nobody looked: the text stayed behind, and the folder opens without a word.
+				const left = await kept.leadsTo(folder.path).catch(() => null);
+				if (left && workspace === ws) host.emit("notice", { kind: "info", text: unsavedElsewhere(folder.path, left.before, left.paths) });
 				for (const item of items) {
 					if (item.path.startsWith("untitled:")) continue;
 					const k = fileKey(realOrResolved(item.path));

@@ -60,7 +60,12 @@ export function codeBlocks(text: string): readonly CodeBlock[] {
 				let [last, next] = [first, text.indexOf("\n", from)];
 				for (; next >= 0 && next < to; next = text.indexOf("\n", next + 1)) last++;
 				const code = Array.from({ length: last - first - (closed ? 1 : 0) }, () => "");
+				/** How far along its line something stands, a tab to the next fourth place. */
+				const columnOf = (at: number) => [...text.slice(lineStart(at), at)].reduce((column, sign) => (sign === "\t" ? column + 4 - (column % 4) : column + 1), 0);
+				let textAt = -1;
 				for (const part of node.getChildren("CodeText")) {
+					// That of an empty line, or of the end of a line alone, says nothing of where the lines begin.
+					if (/[^\r\n]/.test(text[begins + part.from] ?? "\n")) textAt = Math.max(textAt, columnOf(begins + part.from));
 					// A part is the words of one line, or of several that lie next to each other, or only the end of a line.
 					let row = lineOf(begins + part.from) - first - 1;
 					for (const words of text.slice(begins + part.from, begins + part.to).split("\n")) {
@@ -68,6 +73,9 @@ export function codeBlocks(text: string): readonly CodeBlock[] {
 						row++;
 					}
 				}
+				// Marks that are set in further than what they stand in take that much from before each line as well.
+				const further = textAt < 0 ? 0 : Math.min(3, columnOf(begins + marks[0]!.from) - textAt);
+				if (further > 0) for (const [row, words] of code.entries()) code[row] = words.replace(new RegExp(`^ {1,${further}}`), "");
 				const info = node.getChild("CodeInfo");
 				blocks.push({
 					from,

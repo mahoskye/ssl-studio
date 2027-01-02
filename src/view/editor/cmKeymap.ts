@@ -89,6 +89,7 @@ import { CARDS, NOT_FROM_A_BOX, PAGE_BOXES, sayNoStep, worksFromAPageBox } from 
 import { aboutToWrite } from "./undoCursors";
 import { focusLiveWidgetAt, historyFallbackFacet, rawEditBlockField, type BoxHeld, type CalloutWidgetHost, type HistoryFallback, type TableWidgetHost } from "./cmLiveShared";
 import { IMAGE_FILE_RE, saveImageAttachment } from "./imageResolve";
+import { extractImageFiles } from "./pastedPicture";
 import {
 	computeDuplicateLineOrSelection,
 	computeInsertLineAbove,
@@ -1078,26 +1079,6 @@ export const cmClosingMarks: Extension = EditorView.inputHandler.of((view, from,
 	view.dispatch({ changes: { from, to: to + gone.to - gone.from, insert: text }, selection: EditorSelection.cursor(from + 1), scrollIntoView: true, userEvent: "input.type" });
 	return true;
 });
-
-/** Extracts pasted or dropped image files from a clipboard / drag-and-drop `DataTransfer`. */
-export function extractImageFiles(dt: DataTransfer | null): File[] {
-	if (!dt) return [];
-	const out: File[] = [];
-	if (dt.items) {
-		for (const item of dt.items) {
-			if (item.kind === "file" && item.type.startsWith("image/")) {
-				const f = item.getAsFile();
-				if (f) out.push(f);
-			}
-		}
-	}
-	if (!out.length && dt.files) {
-		for (const f of dt.files) {
-			if (f.type.startsWith("image/") || IMAGE_FILE_RE.test(f.name)) out.push(f);
-		}
-	}
-	return out;
-}
 
 /**
  * Smart paste & drop:

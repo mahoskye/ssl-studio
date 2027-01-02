@@ -8,6 +8,8 @@ import { bringFindBarBack } from "./findBar";
 import { continueLists } from "./markdownKeys";
 import { listsWhileTyping } from "./markdownLinks";
 import { bringInto, stillAt, type Page } from "./bringInto";
+import { noPlaceForPicture, onlyPictures } from "./pastedPicture";
+import { saveImageAttachment } from "./imageResolve";
 import { emitSplitScrollSync, liveEditorAt, placeInSource, saveMarkdownSyncAnchor, takeMarkdownSyncAnchor, type Place } from "./liveBridge";
 import { keyboardToReader, MarkdownLiveEditor } from "./MarkdownLiveEditor";
 import { Icon } from "../Icon";
@@ -465,6 +467,25 @@ export function EditorGroup(props: { index: number }) {
 			}
 		},
 	);
+
+	/** The editor writes the name of a pasted picture, "image.png", which leads nowhere. Asked before it, for it takes the paste itself. */
+	const pastePicture = (e: ClipboardEvent) => {
+		const pictures = onlyPictures(e.clipboardData);
+		const path = untrack(active);
+		if (!pictures.length || !path || editor?.getOption(monaco.editor.EditorOption.readOnly)) return;
+		e.preventDefault();
+		e.stopImmediatePropagation();
+		if (!isMarkdown(path)) return void notify(noPlaceForPicture(base(path)));
+		const model = editor!.getModel();
+		const at = editor!.getSelections() ?? [];
+		void Promise.all(pictures.map((picture) => saveImageAttachment(picture, path))).then((saved) => {
+			const text = saved.flatMap((each) => each?.markdown ?? []).join("\n");
+			if (!text || !model || model.isDisposed() || editor?.getModel() !== model) return;
+			editor.pushUndoStop();
+			editor.executeEdits("paste", at.map((range) => ({ range, text, forceMoveMarkers: true })));
+			editor.pushUndoStop();
+		});
+	};
 
 	onSettled(() => {
 		const cur = snapshot(state);
@@ -1739,7 +1760,10 @@ export function EditorGroup(props: { index: number }) {
 					</Show>
 					<div
 						class="editor-host"
-						ref={host}
+						ref={(el) => {
+							host = el;
+							el.addEventListener("paste", pastePicture, true);
+						}}
 						onDragOver={(e) => {
 							// A file's row, from the Explorer or the Docs panel: a note of it is written, which is a copy.
 							const effect = e.dataTransfer ? dropEffectFor("code-editor", e.dataTransfer.types) : "none";

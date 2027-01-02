@@ -1484,6 +1484,36 @@ export function demoteMarkdownHeadings(markdown: string, minLevel: number): stri
 		.join("\n");
 }
 
+/**
+ * Replaces what a pattern finds in a document, but not where its marks are code: an example of a link or a picture is
+ * none. Code within what is found, such as the name of a link, is given as it stands.
+ */
+export function replaceOutsideCode(text: string, pattern: RegExp, replaceFn: (...groups: string[]) => string): string {
+	const inCode = codeLines(text);
+	// Code is blanked at its length, so that what is found in the rest is at the same place in the text.
+	const blank = (code: string) => code.replace(/[^\r]/g, "\0");
+	const rest = text
+		.split("\n")
+		.map((line, at) => {
+			if (inCode(at)) return blank(line);
+			let out = "";
+			replaceOutsideInlineCode(line, (words) => {
+				const from = line.indexOf(words, out.length);
+				out += blank(line.slice(out.length, from)) + words;
+				return words;
+			});
+			return out + blank(line.slice(out.length));
+		})
+		.join("\n");
+	let [out, done] = ["", 0];
+	for (const found of rest.matchAll(new RegExp(pattern.source, `${pattern.flags.replace("d", "")}d`))) {
+		const [from, to] = found.indices![0]!;
+		out += text.slice(done, from) + replaceFn(...found.indices!.map((each) => (each ? text.slice(each[0], each[1]) : "")));
+		done = to;
+	}
+	return out + text.slice(done);
+}
+
 /** Applies `replaceFn` only to segments outside inline backtick code spans of any run length. */
 export function replaceOutsideInlineCode(line: string, replaceFn: (segment: string) => string): string {
 	let out = "";

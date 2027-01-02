@@ -128,6 +128,14 @@ const [csvColumns, setCsvColumns] = createSignal<CsvColumnSummary[]>([]);
 const [planStages, setPlanStages] = createSignal<PlanOutlineStage[]>([]);
 export { symbols, symbolsReadyPath, mdSections, csvColumns, planStages };
 
+/** Reads the list of a script anew at once, where it was typed in since the list was read; null where the list is of the text as it is. */
+let behind: (() => void) | null = null;
+/** Whether the list of the script in front is of an older text than it has now. It is then asked for, without the wait for typing to stop. */
+export function symbolsBehind(): boolean {
+	behind?.();
+	return behind !== null;
+}
+
 /** Where the list for the current file stands, so the panel can say which. */
 const [reading, setReading] = createSignal<"idle" | "reading" | "read" | "failed">("idle");
 const [failure, setFailure] = createSignal("");
@@ -243,13 +251,17 @@ export function useSymbols() {
 			}
 			let current = true;
 			let reqSeq = 0;
+			let asked = -1;
 			const load = () => {
 				if (!current || doc.model.isDisposed()) return;
 				const seq = ++reqSeq;
+				const version = (asked = doc.model.getVersionId());
+				const isRead = () => void (doc.model.getVersionId() === version && (behind = null));
 				session.documentSymbols(doc.model).then(
 					(list) => {
 						if (!current || seq !== reqSeq) return;
 						if (doc.model.isDisposed()) return;
+						isRead();
 						setSymbols(list);
 						setSymbolsReadyPath(canonPath);
 						setReading("read");
@@ -257,6 +269,7 @@ export function useSymbols() {
 					(e) => {
 						if (!current || seq !== reqSeq) return;
 						if (doc.model.isDisposed()) return;
+						isRead();
 						setSymbols([]);
 						setSymbolsReadyPath(null);
 						setFailure(String(e?.message ?? e));
@@ -269,9 +282,15 @@ export function useSymbols() {
 			const sub = doc.model.onDidChangeContent(() => {
 				clearTimeout(timer);
 				timer = setTimeout(load, 400);
+				behind = () => {
+					if (asked === doc.model.getVersionId()) return;
+					clearTimeout(timer);
+					load();
+				};
 			});
 			return () => {
 				current = false;
+				behind = null;
 				clearTimeout(timer);
 				sub.dispose();
 			};

@@ -3,7 +3,7 @@
 // the app's own state folder, never in the workspace: one file for a document, in a folder for each workspace.
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, rmSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { IN_SETTINGS, type KeptText } from "../shared/protocol";
 import { renameReplacing } from "./atomic";
 import { isEncoding } from "./encoding";
@@ -63,6 +63,14 @@ export function unsavedNotKept(folder: string, reason: string): string {
 	// The system names the file it could not write, which here is a temporary one in the folder already named.
 	reason = reason.replace(/,\s*[a-z]+\s+'[^']*'(?:\s*->\s*'[^']*')?\s*$/, "");
 	return `Unsaved text is not being kept: it could not be written to ${folder} (${reason}). Until that folder can be written, closing the window or opening another folder asks first what to do with unsaved changes. This is said once, not at every change.`;
+}
+
+/** What is said when a link leads to another folder than before, and unsaved text stayed with that one. */
+export function unsavedElsewhere(folder: string, before: string, paths: readonly string[]): string {
+	const names = paths.map((path) => path.replace(/^untitled:/, "").split(/[\\/]/).at(-1)!);
+	const more = names.length - 3;
+	const said = more > 0 ? `${names.slice(0, 3).join(", ")} and ${more} more` : names.join(", ");
+	return `${basename(folder)} led to ${before} before. Unsaved text is kept with that folder (${said}). Open that folder to have it back.`;
 }
 
 /** A kept file as it reads, or nothing where it does not. */
@@ -219,6 +227,29 @@ export class Unsaved {
 				if (e?.code === "ENOENT") return null;
 				throw e;
 			}
+		});
+	}
+
+	/**
+	 * Notes where a folder that is opened by a link leads now. Gives what is unsaved in the folder that it led to when it
+	 * was noted last, if that is another one: nobody who opens the link finds it there.
+	 */
+	leadsTo(root: string): Promise<{ before: string; paths: string[] } | null> {
+		const path = resolve(root);
+		const real = realOrResolved(root);
+		const file = join(this.base, "links", `${hash(path)}.json`);
+		return stores.run(file, async () => {
+			let before: unknown;
+			try {
+				before = JSON.parse(await Bun.file(file).text())?.real;
+			} catch {
+				// Nothing noted yet, or nothing that reads.
+			}
+			if (before === real || (typeof before !== "string" && real === path)) return null;
+			await atomicWrite(file, JSON.stringify({ path, real }));
+			if (typeof before !== "string") return null;
+			const paths = (await this.list(before)).map((each) => each.path);
+			return paths.length ? { before, paths } : null;
 		});
 	}
 
