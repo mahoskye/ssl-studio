@@ -57,7 +57,7 @@ invariants:
 | `W3` | [Blocks & Graph](blocks-view-and-call-graph.md) | 14 of 64 | SSL Blocks projection & ELK workspace call graph (0002, 0011) |
 | `W3` | [Planning Mode](planning-mode-and-flowcharts.md) | 25 of 69 | Flowchart plans, ELK chart, drift check, plan build (0005, 0033) |
 | `W4` | [Agent & Tidy](agent-integration-and-tidy.md) | 20 of 67 | OpenCode adapter, SQLite threads, SSL tidy checks (0004, 0013) |
-| `W4` | [Health & Diag](health-problems-and-output.md) | 10 of 65 | Health, Problems, Output channels, Document Outline (0018, 0047) |
+| `W4` | [Health & Diag](health-problems-and-output.md) | 11 of 66 | Health, Problems, Output channels, Document Outline (0018, 0047) |
 | `W4` | [Reference](reference-panel-and-read-assist.md) | 9 of 58 | Built-in SSL reference catalog & Read Assist (0003, 0032) |
 | `W4` | [Terminal & Self](integrated-terminal-and-selftest.md) | 7 of 59 | Integrated PTY terminal, system info & IDE self-test (0001) |
 

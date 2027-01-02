@@ -35,12 +35,14 @@ export type Diagnostic = {
 const [diagnostics, setDiagnostics] = createStore<Record<string, Diagnostic[]>>({});
 const [lspReadyEpoch, setLspReadyEpoch] = createSignal(0);
 const [lspDocOpenEpoch, setLspDocOpenEpoch] = createSignal(0);
+/** Goes up when another style is sent: what was found by the one before may not be so any more. */
+const [styleEpoch, setStyleEpoch] = createSignal(0);
 /**
  * False while the server runs and leaves what it was asked unanswered (the rule is the client's, `answerWait`).
  * The one source of that fact: the status bar, the panels and format on save all read it here.
  */
 const [lspAnswering, setLspAnswering] = createSignal(true);
-export { diagnostics, lspAnswering, lspDocOpenEpoch, lspReadyEpoch };
+export { diagnostics, lspAnswering, lspDocOpenEpoch, lspReadyEpoch, styleEpoch };
 
 type Range = { start: { line: number; character: number }; end: { line: number; character: number } };
 const toRange = (r: Range) => new monaco.Range(r.start.line + 1, r.start.character + 1, r.end.line + 1, r.end.character + 1);
@@ -205,6 +207,42 @@ export function clearUriDiagnostics(uri: string) {
 		for (const owner of new Set([LSP_MARKER_OWNER, ...owners])) {
 			monaco.editor.setModelMarkers(model, owner, []);
 		}
+	}
+}
+
+/** A finding as the server gives it, in the editor's lines and columns. */
+const fromServer = (uri: string, d: any): Diagnostic => ({
+	uri,
+	line: d.range.start.line + 1,
+	column: d.range.start.character + 1,
+	endLine: d.range.end.line + 1,
+	endColumn: d.range.end.character + 1,
+	severity: normalizeSeverity(d.severity),
+	message: typeof d.message === "string" ? d.message : String(d.message ?? ""),
+	code: d.code == null ? undefined : String(typeof d.code === "object" ? d.code.value : d.code),
+	source: d.source,
+});
+
+export type ClosedFile = { uri: string; list: Diagnostic[] };
+
+/**
+ * What the server finds in the files that are not open: what opening each would show. It answers in parts of a tenth of a
+ * second, and other questions go between two of them. No part is asked for once `wanted` says no: then it is null. So it is
+ * where the server has no answer of this kind. While it still reads the files it is asked again after `again` milliseconds.
+ */
+export async function closedDiagnostics(wanted: () => boolean, again: number): Promise<ClosedFile[] | null> {
+	const found: ClosedFile[] = [];
+	for (let cursor: string | undefined; ; ) {
+		const part = await session.request("ssl/workspaceDiagnostics", cursor ? { cursor } : {});
+		if (!Array.isArray(part?.items)) return null;
+		for (const item of part.items) {
+			const uri = monaco.Uri.parse(item.uri).toString();
+			if (isSafeDiagnosticUri(uri)) found.push({ uri, list: item.diagnostics.map((d: any) => fromServer(uri, d)) });
+		}
+		if (part.indexing) await new Promise((done) => setTimeout(done, again));
+		else if (!part.next) return found;
+		if (!wanted()) return null;
+		cursor = part.next;
 	}
 }
 
@@ -660,6 +698,7 @@ export class LspSession {
 		if (!this.readyFlag) return;
 		this.styleSent = this.rootStyle();
 		this.client.notify("workspace/didChangeConfiguration", { settings: { ssl: this.styleSent } });
+		setStyleEpoch((n) => n + 1);
 	}
 
 	/** The settings the server was started with, or last sent: they hold wherever `styleOf` has no other answer. */
@@ -1080,17 +1119,7 @@ export class LspSession {
 		// and was put back into Problems for a file no longer open, where nothing took it out again.
 		if (!this.tracked.has(uri) && !this.versions.has(uri)) return;
 		const model = monaco.editor.getModel(parsedUri);
-		const list: Diagnostic[] = params.diagnostics.map((d) => ({
-			uri,
-			line: d.range.start.line + 1,
-			column: d.range.start.character + 1,
-			endLine: d.range.end.line + 1,
-			endColumn: d.range.end.character + 1,
-			severity: normalizeSeverity(d.severity),
-			message: typeof d.message === "string" ? d.message : String(d.message ?? ""),
-			code: d.code == null ? undefined : String(typeof d.code === "object" ? d.code.value : d.code),
-			source: d.source,
-		}));
+		const list = params.diagnostics.map((d) => fromServer(uri, d));
 		setOwnerDiagnostics(uri, LSP_MARKER_OWNER, list);
 		if (model && !model.isDisposed())
 			monaco.editor.setModelMarkers(

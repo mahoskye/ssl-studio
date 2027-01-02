@@ -26,7 +26,7 @@ import { DebugConsole, DebugConsoleHeaderActions } from "./panels/DebugConsole";
 import { debug, isDebugActiveReactive } from "./debug/store";
 import { changedCount, useGit } from "./git";
 import { Objects, useSymbols } from "./panels/Objects";
-import { Output, OutputHeaderActions, Problems, ProblemsHeaderActions, scopedCounts } from "./panels/Problems";
+import { Output, OutputHeaderActions, Problems, ProblemsHeaderActions, closedTally, scopedCounts } from "./panels/Problems";
 import { focusActiveTerminal, Terminal, TerminalHeaderActions, terminalCount } from "./panels/Terminal";
 import { formatScopedProblemsTooltip } from "./panels/problemsModel";
 import { Search } from "./panels/Search";
@@ -1029,7 +1029,7 @@ export function App() {
 									role="tab"
 									aria-selected={state.bottomView === "problems" ? "true" : "false"}
 									class={{ active: state.bottomView === "problems" }}
-									title={formatScopedProblemsTooltip(scopedCounts().activeLabel, scopedCounts().active, scopedCounts().project)}
+									title={formatScopedProblemsTooltip(scopedCounts().activeLabel, scopedCounts().active, scopedCounts().project, closedTally())}
 									onClick={() => setState((s) => { s.bottomView = "problems"; })}
 								>
 									Problems{" "}

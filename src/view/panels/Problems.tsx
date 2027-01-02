@@ -4,6 +4,7 @@
 import { Icon, type IconName } from "../Icon";
 import { createEffect, createMemo, createRoot, createSignal, For, runWithOwner, Show, untrack } from "solid-js";
 import { monaco } from "../editor/monaco";
+import { closedFiles, useClosedProblems } from "../closedProblems";
 import { docAuditData } from "../docAudit";
 import { diagnostics, isSafeDiagnosticUri, normalizeSeverity, type Diagnostic } from "../lsp/session";
 import { canonical, displayName, isInsideWorkspace, isUntitled, onWorkspaceFullReset, openFile, relativeInWorkspace, setState, state, workspaceKey, workspaceResetEpoch } from "../state";
@@ -18,13 +19,17 @@ import { frontUnchecked, serverDown, serverSilent } from "./server";
 import { fileInFront } from "../editor/Review";
 import { FileMark } from "../FileMark";
 import {
+	addTallies,
 	buildProblemTableRows,
+	closedProblems,
 	DEFAULT_SEVERITY_FILTER,
 	diagnosticMatchesQuery,
+	firstFiles,
 	formatProblemCopyText,
 	INITIAL_PROBLEMS_FOLD_STATE,
 	isProjectProblemsOpen,
 	isSeverityFiltered,
+	MAX_CLOSED_PROBLEMS,
 	MAX_PROBLEMS_PER_FILE,
 	MAX_PROBLEMS_TABLE_ROWS,
 	nextTableSort,
@@ -174,6 +179,35 @@ export const scopedCounts = (): { active: ProblemTally; project: ProblemTally; t
 	};
 };
 
+const openCanonPaths = (): Set<string> => new Set(state.groups.flatMap((group) => group.tabs.map((tab) => canonical(tab))));
+
+type ClosedProblems = FileProblems & { label: string; docs: boolean };
+let closedOnes: { entries: () => ClosedProblems[]; tally: () => ProblemTally } | undefined;
+
+/**
+ * The files that are not open and have findings. One that was opened since the server was asked has its own in the list of
+ * the open ones. There can be thousands: what a file is called is worked out once, and only when they or the tabs change.
+ */
+const closedEntries = () =>
+	(closedOnes ??= runWithOwner(null, () =>
+		createRoot(() => {
+			const named = createMemo(() =>
+				closedFiles().map(({ uri, list }): ClosedProblems => {
+					const path = problemPath(uri);
+					return { uri, path, canonPath: canonical(path), list, label: relForProblemUri(uri), docs: isDocPath(path) };
+				}),
+			);
+			const entries = createMemo(() => {
+				const open = openCanonPaths();
+				return named().filter(({ canonPath }) => !open.has(canonPath));
+			});
+			return { entries, tally: createMemo(() => entries().reduce((sum, { list }) => addTallies(sum, tallyDiagnostics(list)), tallyDiagnostics([]))) };
+		}),
+	))!;
+
+/** What is counted of them while Problems shows them. The counts on the tab and the status bar are without these (ADR 0138). */
+export const closedTally = (): ProblemTally | null => (state.bottomView === "problems" && state.settings.layout.bottom && closedFiles().length ? closedEntries().tally() : null);
+
 /** The mark for a severity, named for assistive tech. */
 export function SeverityMark(props: { severity: number }) {
 	const sev = () => normalizeSeverity(props.severity);
@@ -206,6 +240,8 @@ const setCurrentCollapsed = (next: boolean | ((v: boolean) => boolean)) => {
 		return want !== prev.currentCollapsed ? reduceProblemsFoldState(prev, { type: "toggleCurrent" }) : prev;
 	});
 };
+/** Whether the files that are not open are listed: null until somebody says so, and then only what was looked for is. */
+const [closedOverride, setClosedOverride] = createSignal<boolean | null>(null);
 const problemsFilterBox = filterToggle(problemsQuery, setProblemsQuery);
 let lastProblemsRoot: string | undefined;
 let lastProblemsActivePath: string | null | undefined;
@@ -221,6 +257,7 @@ const clearAllProblemsFilters = () => {
 const resetProblemsWorkspaceState = () => {
 	clearAllProblemsFilters();
 	dispatchFold({ type: "resetWorkspace" });
+	setClosedOverride(null);
 };
 
 // Always clear module-level Problems filters & folds on full workspace resets (even while unmounted or same-Primary [A,B]->[A,C]).
@@ -253,11 +290,8 @@ export const problemsPanelState = {
 	},
 };
 
-const isDocDiag = (uri: string, d: Diagnostic): boolean => {
-	if (d.source === "docs") return true;
-	const p = problemPath(uri);
-	return /\.(md|markdown|json|toml|xml|csv|tsv|tab)$/i.test(p);
-};
+const isDocPath = (path: string) => /\.(md|markdown|json|toml|xml|csv|tsv|tab)$/i.test(path);
+const isDocDiag = (uri: string, d: Diagnostic): boolean => d.source === "docs" || isDocPath(problemPath(uri));
 
 const isProblemsFiltering = () =>
 	isSeverityFiltered(severityFilter()) ||
@@ -282,7 +316,7 @@ export const showRuleInProblems = (rule: string) => {
 };
 
 const collapseAllProblems = () => {
-	dispatchFold({ type: "collapseAll", uris: collectMergedProblems().map((e) => e.uri) });
+	dispatchFold({ type: "collapseAll", uris: [...collectMergedProblems(), ...closedFiles()].map((e) => e.uri) });
 };
 
 const expandAllProblems = () => {
@@ -423,6 +457,7 @@ export async function openProblemMenu(uri: string, diag: Diagnostic, at: Point) 
 
 export function Problems() {
 	const mergedFiles = createMemo(collectMergedProblems);
+	useClosedProblems();
 
 	const hasDocIssues = createMemo(() =>
 		mergedFiles().some(({ uri, list }) => list.some((d) => isDocDiag(uri, d))),
@@ -470,37 +505,43 @@ export function Problems() {
 
 	const rel = relForProblemUri;
 
-	const openCanonPaths = createMemo(() => {
-		const set = new Set<string>();
-		for (const g of state.groups) {
-			for (const t of g.tabs) set.add(canonical(t));
-		}
-		return set;
-	});
-
-	const filteredPartition = createMemo(() => {
+	/** The findings of each file that the filters let through. A file's name and kind are asked for once. */
+	const filtered = <T extends FileProblems>(files: readonly T[], labelOf: (file: T) => string, isDoc: (file: T) => boolean): T[] => {
+		if (!isProblemsFiltering()) return [...files];
 		const scope = problemsScope();
 		const sev = severityFilter();
 		const q = problemsQuery();
 		const rule = problemsRule();
-		const cur = fileInFront();
-		const filteredEntries = mergedFiles()
-			.map((entry) => {
-				const displayPath = rel(entry.uri);
-				const list = entry.list.filter((d) => {
-					if (scope === "docs" && !isDocDiag(entry.uri, d)) return false;
-					if (scope === "code" && isDocDiag(entry.uri, d)) return false;
+		return files
+			.map((file) => {
+				const label = labelOf(file);
+				const doc = isDoc(file);
+				const list = file.list.filter((d) => {
+					const ofDocs = doc || d.source === "docs";
+					if (scope === "docs" && !ofDocs) return false;
+					if (scope === "code" && ofDocs) return false;
 					if (!severityAllowed(d.severity, sev)) return false;
 					if (rule !== null && ruleOf(d) !== rule) return false;
-					if (!diagnosticMatchesQuery(d, displayPath, q)) return false;
-					return true;
+					return diagnosticMatchesQuery(d, label, q);
 				});
-				return { ...entry, list };
+				return { ...file, list };
 			})
-			.filter((e) => e.list.length > 0);
+			.filter((file) => file.list.length > 0);
+	};
 
+	// By itself: what is typed in an open file is not looked for among thousands of these.
+	const closed = createMemo(() => {
+		const files = filtered(closedEntries().entries(), (file) => file.label, (file) => file.docs);
+		const labels = new Map(files.map(({ uri, label }) => [uri, label]));
+		return { ...closedProblems(files, (g) => labels.get(g.uri)!), labels };
+	});
+	const closedOpen = () => closedOverride() ?? (Boolean(problemsQuery().trim()) || problemsRule() !== null);
+	const closedDrawn = createMemo(() => firstFiles(closed().files, MAX_CLOSED_PROBLEMS));
+
+	const filteredPartition = createMemo(() => {
+		const cur = fileInFront();
 		return partitionProblems({
-			entries: filteredEntries,
+			entries: filtered(mergedFiles(), (file) => rel(file.uri), (file) => isDocPath(file.path)),
 			activePath: cur,
 			activeCanonPath: cur ? canonical(cur) : null,
 			openCanonPaths: openCanonPaths(),
@@ -520,9 +561,10 @@ export function Problems() {
 	const tableRows = createMemo(() =>
 		buildProblemTableRows(filteredPartition(), {
 			activeOnly: activeFileOnly(),
-			displayPath: (g) => rel(g.uri),
+			displayPath: (g) => closed().labels.get(g.uri) ?? rel(g.uri),
 			fileName: (g) => (isUntitled(g.uri) ? displayName(g.uri) : baseName(g.path)),
 			sort: tableSort(),
+			closedFiles: closed().files,
 		}),
 	);
 
@@ -563,6 +605,82 @@ export function Problems() {
 			</Show>
 		</span>
 	);
+
+	/** One file that is not in front, with its findings. */
+	const fileGroup = (entry: () => [string, Diagnostic[]]) => {
+		const uri = () => entry()[0];
+		const list = () => entry()[1];
+		const sorted = createMemo(() => [...list()].sort((a, b) => a.severity - b.severity || a.line - b.line));
+		const fileOpen = () => !isProjectFileCollapsed(uri());
+		const fileLabel = () => (isUntitled(uri()) ? displayName(uri()) : baseName(problemPath(uri())));
+		const fileDir = () => {
+			if (isUntitled(uri())) return "";
+			const r = rel(uri()).split("\\").join("/");
+			const d = dirName(r);
+			return d === "." || d === r ? "" : d;
+		};
+		return (
+			<div class="problems-file-group">
+				<button
+					type="button"
+					class="tree-row file-head problems-file-row foldable"
+					aria-expanded={fileOpen() ? "true" : "false"}
+					title={isUntitled(uri()) ? displayName(uri()) : problemPath(uri())}
+					onClick={() => toggleProjectFile(uri())}
+				>
+					<Icon name={fileOpen() ? "chevron-down" : "chevron-right"} class="twisty" />
+					<FileMark name={rel(uri())} />
+					<span class="label">{fileLabel()}</span>
+					<Show when={fileDir()}>
+						<span class="problems-file-dir">{fileDir()}</span>
+					</Show>
+					<span class="meta tally">
+						<For each={[1, 2, 3, 4].filter((severity) => list().some((d) => d.severity === severity))}>
+							{(severity) => (
+								<span title={`${list().filter((d) => d.severity === severity).length} × ${SEVERITY[severity]!.toLowerCase()}`}>
+									<SeverityMark severity={severity} /> {list().filter((d) => d.severity === severity).length}
+								</span>
+							)}
+						</For>
+					</span>
+				</button>
+				<Show when={fileOpen()}>
+					<div role="listbox" aria-label={rel(uri())}>
+						<For each={sorted().slice(0, MAX_PROBLEMS_PER_FILE)} keyed={(d) => problemRowKey(uri(), d)}>
+							{(d) => (
+								<Row
+									class="tree-row problem"
+									key={problemRowKey(uri(), d())}
+									style={{ "padding-left": "22px" }}
+									title={`${SEVERITY[normalizeSeverity(d().severity)]}: ${d().message}${d().code ? ` [${d().code}]` : ""} (line ${d().line}, column ${d().column})`}
+									onActivate={() => {
+										if (!isSafeProblemUri(uri())) return;
+										const diag = d();
+										void openFile(problemPath(uri()), {
+											reveal: { line: diag.line, column: diag.column, endLine: diag.endLine, endColumn: diag.endColumn },
+										});
+									}}
+									onMenu={(at) => void openProblemMenu(uri(), d(), at)}
+								>
+									<SeverityMark severity={d().severity} />
+									<span class="label">{d().message}</span>
+									<Show when={d().code}>
+										<span class="code">{d().code}</span>
+									</Show>
+									<span class="meta">
+										{d().line}:{d().column}
+									</span>
+								</Row>
+							)}
+						</For>
+						<Show when={sorted().length > MAX_PROBLEMS_PER_FILE}>
+							<p class="hint">Showing first {MAX_PROBLEMS_PER_FILE} of {sorted().length} problems in this file.</p>
+						</Show>
+					</div>
+				</Show>
+			</div>
+		);
+	};
 
 	const activeFilterChips = createMemo(() => {
 		const chips: { id: string; label: string; clear: () => void }[] = [];
@@ -754,81 +872,35 @@ export function Problems() {
 								</Show>
 								<Show when={!activeFileDisplay() || projectSectionOpen()}>
 									<For each={projectEntries()} keyed={([uri]) => uri}>
-										{(entry) => {
-											const uri = () => entry()[0];
-											const list = () => entry()[1];
-											const sorted = createMemo(() => [...list()].sort((a, b) => a.severity - b.severity || a.line - b.line));
-											const fileOpen = () => !isProjectFileCollapsed(uri());
-											const fileLabel = () => (isUntitled(uri()) ? displayName(uri()) : baseName(problemPath(uri())));
-											const fileDir = () => {
-												if (isUntitled(uri())) return "";
-												const r = rel(uri()).split("\\").join("/");
-												const d = dirName(r);
-												return d === "." || d === r ? "" : d;
-											};
-											return (
-												<div class="problems-file-group">
-													<button
-														type="button"
-														class="tree-row file-head problems-file-row foldable"
-														aria-expanded={fileOpen() ? "true" : "false"}
-														title={isUntitled(uri()) ? displayName(uri()) : problemPath(uri())}
-														onClick={() => toggleProjectFile(uri())}
-													>
-														<Icon name={fileOpen() ? "chevron-down" : "chevron-right"} class="twisty" />
-														<FileMark name={rel(uri())} />
-														<span class="label">{fileLabel()}</span>
-														<Show when={fileDir()}>
-															<span class="problems-file-dir">{fileDir()}</span>
-														</Show>
-														<span class="meta tally">
-															<For each={[1, 2, 3, 4].filter((severity) => list().some((d) => d.severity === severity))}>
-																{(severity) => (
-																	<span title={`${list().filter((d) => d.severity === severity).length} × ${SEVERITY[severity]!.toLowerCase()}`}>
-																		<SeverityMark severity={severity} /> {list().filter((d) => d.severity === severity).length}
-																	</span>
-																)}
-															</For>
-														</span>
-													</button>
-													<Show when={fileOpen()}>
-														<div role="listbox" aria-label={rel(uri())}>
-															<For each={sorted().slice(0, MAX_PROBLEMS_PER_FILE)} keyed={(d) => problemRowKey(uri(), d)}>
-																{(d) => (
-																	<Row
-																		class="tree-row problem"
-																		key={problemRowKey(uri(), d())}
-																		style={{ "padding-left": "22px" }}
-																		title={`${SEVERITY[normalizeSeverity(d().severity)]}: ${d().message}${d().code ? ` [${d().code}]` : ""} (line ${d().line}, column ${d().column})`}
-																		onActivate={() => {
-																			if (!isSafeProblemUri(uri())) return;
-																			const diag = d();
-																			void openFile(problemPath(uri()), {
-																				reveal: { line: diag.line, column: diag.column, endLine: diag.endLine, endColumn: diag.endColumn },
-																			});
-																		}}
-																		onMenu={(at) => void openProblemMenu(uri(), d(), at)}
-																	>
-																		<SeverityMark severity={d().severity} />
-																		<span class="label">{d().message}</span>
-																		<Show when={d().code}>
-																			<span class="code">{d().code}</span>
-																		</Show>
-																		<span class="meta">
-																			{d().line}:{d().column}
-																		</span>
-																	</Row>
-																)}
-															</For>
-															<Show when={sorted().length > MAX_PROBLEMS_PER_FILE}>
-																<p class="hint">Showing first {MAX_PROBLEMS_PER_FILE} of {sorted().length} problems in this file.</p>
-															</Show>
-														</div>
-													</Show>
-												</div>
-											);
-										}}
+										{fileGroup}
 									</For>
+								</Show>
+							</div>
+						</Show>
+						<Show when={closed().files.length > 0}>
+							<div class="problems-project-group" data-problems-zone="closed">
+								<button
+									type="button"
+									class="problems-divider"
+									aria-expanded={closedOpen() ? "true" : "false"}
+									title={closedOpen() ? "Collapse files that are not open" : "Expand files that are not open"}
+									onClick={() => setClosedOverride(!closedOpen())}
+								>
+									<Icon name={closedOpen() ? "chevron-down" : "chevron-right"} class="twisty" />
+									<span class="problems-divider-label">Files not open</span>
+									<span class="problems-divider-count">{closed().files.length}</span>
+									<span class="spacer" />
+									{renderTally(closed().tally)}
+								</button>
+								<Show when={closedOpen()}>
+									<For each={closedDrawn().map((f): [string, Diagnostic[]] => [f.uri, f.list])} keyed={([uri]) => uri}>
+										{fileGroup}
+									</For>
+									<Show when={closedDrawn().length < closed().files.length}>
+										<p class="hint">
+											Showing first {closedDrawn().length} of {closed().files.length} files. Filter to narrow results.
+										</p>
+									</Show>
 								</Show>
 							</div>
 						</Show>
@@ -876,16 +948,18 @@ export function Problems() {
 							<div role="listbox" aria-label="Problems table">
 								<For each={tableRows().slice(0, MAX_PROBLEMS_TABLE_ROWS)}>
 									{(item, index) => {
-										const showProjectBreak = () =>
-											tableSort().key === "priority" &&
-											!item.isCurrent &&
-											index() > 0 &&
-											tableRows()[index() - 1]?.isCurrent;
+										const before = () => tableRows()[index() - 1];
+										const breakOf = () => {
+											if (tableSort().key !== "priority") return "";
+											// Said over the first row too: the tab does not count these.
+											if (item.isClosed) return before()?.isClosed ? "" : "Files not open";
+											return !item.isCurrent && before()?.isCurrent ? "Other project files" : "";
+										};
 										return (
 											<>
-												<Show when={showProjectBreak()}>
+												<Show when={breakOf()}>
 													<div class="problems-table-divider" role="separator">
-														<span>Other project files</span>
+														<span>{breakOf()}</span>
 													</div>
 												</Show>
 												<Row
