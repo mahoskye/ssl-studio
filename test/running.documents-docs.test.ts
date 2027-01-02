@@ -40,6 +40,8 @@ test("the list says of each ticket how far it is, and a status that is set there
 	await app.type(" By May.");
 	await app.click("WL-8 The quarry well", RIGHT);
 	await app.click("Set status");
+	// Until the menu is there, "done" is the line of WL-9.
+	await app.sees(/menuitemcheckbox "done"/i);
 	await app.click("done");
 	await app.sees("Status: done. Change it");
 	const ticked = EIGHT.replace("status: done", "status: in progress").replace("[ ] The form", "[x] The form");
