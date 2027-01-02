@@ -1016,6 +1016,18 @@ The pin moved from 0.33.1, past 0.34.0
   variables, `?Name?` in SQL with no such variable, and calls to scripts that are
   not in the workspace.
 
+## starlims-lsp 0.40.1 (2027-01-02)
+
+- **The hints beside a call into another script are that script's own parameters,** and
+  follow when it is changed. The same two words on every `ExecFunction` are gone.
+- **Graph, Blocks and charts follow a call to the script it names,** not to one that
+  only has the same last name.
+- **Two more checks** can be turned on in the style profile: a name that is assigned and
+  declared nowhere, and a variable that is read and never given a value.
+- **A data source under a banner closed with `;`** is read as SQL, and the banner is the
+  one error.
+- **A script of tests** is not told to split for its many cases.
+
 ## The first working days (2026-12-24)
 
 Three developers of different models each worked a day on a standing project,

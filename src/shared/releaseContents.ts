@@ -1,6 +1,6 @@
 // What a release is made of (ADR 0065): the files in the commits that name its tickets, and what a ticket, its plan or
 // its specification links to. Nothing else: not what those files call, and not what only uses a setting of theirs.
-import { CODE_FILE, scriptCallName } from "./callPath";
+import { CODE_FILE, isNamed, scriptCallName } from "./callPath";
 import { classifyDeploymentArtifact, REMOVED } from "./docExport";
 import { languageFor } from "./languages";
 import { isDataSourceName } from "./lexicalTokens";
@@ -226,10 +226,37 @@ export function releaseContents(
 /**
  * A call out of one file: `to` is null where the language server found nothing by that name in the folder. `name` is as
  * it stands in the call, "Orders.Desk.Open". `whole` where that is a script and nothing in it, as an :INCLUDE, a class and
- * a data source are named: of another one the last part may be a procedure.
+ * a data source are named: of another one the last part may be a procedure. `like` is a script of that name in another
+ * category, where the one that is called is not here.
  */
-export type ReleaseCall = { from: string; to: string | null; name: string; whole?: boolean; at?: { path: string; line: number } };
+export type ReleaseCall = { from: string; to: string | null; name: string; like?: string; whole?: boolean; at?: { path: string; line: number } };
 export type CalledOutside = { name: string; by: string[] };
+
+/** A code file, with what may be looked for in it. */
+export type CodeFile = { path: string; sort: "script" | "class" | "data"; procedures: readonly string[] };
+/**
+ * What a call may mean that the language server did not find. `to` is the file of exactly that name: the server does not
+ * find a category with a dot in a plain folder (L37 in docs/LSP-REQUESTS.md). Where there is none, `like` has the files
+ * of that name in other categories, with the procedure that is called: one of them may be what was moved or renamed.
+ */
+export function filesMeant(files: readonly CodeFile[]): (name: string, kind?: string) => { to?: string; like: string[] } {
+	const named = new Map<string, CodeFile[]>();
+	for (const file of files) {
+		const name = file.path.slice(Math.max(file.path.lastIndexOf("/"), file.path.lastIndexOf("\\")) + 1).replace(CODE_FILE, "").toLowerCase();
+		named.set(name, [...(named.get(name) ?? []), file]);
+	}
+	return (called, kind = "") => {
+		const whole = /^(?:include|runds|inherit|create)/i.test(kind);
+		const name = (whole ? called : before(called)).toLowerCase();
+		if (!before(name)) return { like: [] };
+		const procedure = whole ? "" : lastOf(called).toLowerCase();
+		const fits = ({ sort }: CodeFile) => (/^runds/i.test(kind) ? sort === "data" : /^(?:inherit|create)/i.test(kind) ? sort === "class" : sort !== "data");
+		const all = (named.get(lastOf(name)) ?? []).filter(fits);
+		const has = (of: readonly CodeFile[]) => of.filter(({ procedures }) => !procedure || procedures.some((one) => one.toLowerCase() === procedure)).map(({ path }) => path);
+		const own = all.filter(({ path }) => isNamed(path, name));
+		return own.length ? { to: has(own)[0], like: [] } : { like: has(all) };
+	};
+}
 
 /** A name without its last part: a script's category, or the script of a procedure. Without a dot there is none. */
 const before = (name: string) => name.slice(0, Math.max(0, name.lastIndexOf(".")));
@@ -310,8 +337,11 @@ export function callsToNothing(calls: readonly ReleaseCall[], files: readonly st
 	const categories = new Set([...here.keys()].map(before).filter(Boolean));
 	const dots = (category: string) => category.split(".").length;
 	const lengths = new Set([...categories].map(dots));
-	/** The script that the server led a call to, by its name in small letters. */
-	const ledTo = ({ to }: ReleaseCall) => (to === null || inside(to, docsFolder) ? "" : scriptCallName(to, codeFolder).toLowerCase());
+	/** The script that a call leads to, or one like it, by its name in small letters. */
+	const ledTo = ({ to, like }: ReleaseCall) => {
+		const led = to ?? like;
+		return !led || inside(led, docsFolder) ? "" : scriptCallName(led, codeFolder).toLowerCase();
+	};
 	const read = (name: string, parts: number): Reading => {
 		const said = name.split(".").slice(0, parts).join(".");
 		const id = said.toLowerCase();
@@ -334,7 +364,7 @@ export function callsToNothing(calls: readonly ReleaseCall[], files: readonly st
 	/** What is a category, and so no script: those that are here, and what the calls name as one or have before two more parts. */
 	const named = new Set([...categories, ...all.map(({ means }) => means.at(-1)!.category)]);
 	for (const one of all)
-		if (one.means.length > 1) one.means = one.means.filter(({ id, category, procedure }) => (procedure ? !named.has(id) : named.has(category) || (one.call.to === null && lengths.has(dots(category)))));
+		if (one.means.length > 1) one.means = one.means.filter(({ id, category, procedure }) => (procedure ? !named.has(id) : named.has(category) || (one.call.to === null && !one.call.like && lengths.has(dots(category)))));
 
 	/** Of each category that is called, its scripts that are. */
 	const calledOf = new Map<string, Set<string>>();

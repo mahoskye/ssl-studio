@@ -346,7 +346,7 @@ describe("drift", () => {
 	});
 	test("where two categories have a data source or a class of one name, the one that the code names is meant", () => {
 		const script = "src/Rivers/Report.ssl";
-		/** The server looks for both by the last name alone, and gives every one that it finds. */
+		/** More than one place for a call: what the code writes says which is meant. */
 		const runs = (category: string, ...found: string[]) => found.map((one) => `${category}.DayList -> src/${one}/DayList.ds`);
 		const reads = (category: string, ...found: string[]) => found.flatMap((one) => [`${category}.Gauge -> src/${one}/Gauge.ssl`, `oGauge:Read -> src/${one}/Gauge.ssl#Read`]);
 		const step = (id: string, ref?: string) => ({ id, kind: "step" as const, text: "A day at the river", ...(ref ? { ref } : {}) });

@@ -6,7 +6,7 @@ import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { validateAgentServerUrl } from "../shared/agentCustomizations";
 import type { StrictFinding, ToolStatus } from "../shared/protocol";
 
-export const LSP_PIN = "0.39.0";
+export const LSP_PIN = "0.40.1";
 const MAX_TOOL_STDOUT_BYTES = 64 * 1024;
 
 function isWindowsCmdShim(command: readonly string[]): boolean {

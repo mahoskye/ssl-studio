@@ -295,6 +295,10 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 		"Omit :PARAMETERS when a script or procedure takes no parameters.",
 	undeclared_variable:
 		"Declare every local variable with :DECLARE (bare identifiers only, no := initializer) before use, or verify parameter spelling. A keyword needs its colon (:NEXT;, :ENDIF;).",
+	undeclared_assignment:
+		"Nothing in the script declares this variable. Add it to the procedure's :DECLARE, or correct the name on the left of :=.",
+	variable_never_set:
+		"The procedure declares and reads this variable and gives it no value, so it holds an empty string. Put back the assignment that is missing, or write := where a plain = stands.",
 	unused_variable:
 		"Remove unused :DECLARE locals or use them in the procedure body.",
 	redeclare_is_noop:
@@ -417,6 +421,8 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
 		"Remove statement-terminating semicolons from SQL data-source bodies.",
 	datasource_undeclared_placeholder:
 		"Declare every `@paramName` used in a SQL data source in its header `:PARAMETERS` list with an inline `:=` default.",
+	datasource_sql_unclosed_comment:
+		"In a SQL data source a comment ends with */ alone: ';' does not end it, and the query below becomes part of it. Write /* text */.",
 	datasource_sql_question_placeholder:
 		"SQL data-source bodies use `@paramName` placeholders (declared in `:PARAMETERS`), not positional `?`.",
 	datasource_sql_colon_placeholder:

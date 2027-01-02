@@ -40,23 +40,16 @@ None open.
   lines, scrolled to the end under the sticky line. Three tries to repeat it
   failed: typing brought the line back below the sticky line each time.
   *Seen by: report, 2026-12-23.*
-- **`ExecFunction(sName: …, aParameters: …)` stands on almost every line** as
-  parameter hints, always the same two words, and `DoProc` has two of its own.
-  `starlims-lsp` 0.39.0 gives them whatever the least number of parameters is
-  set to. Asked of the server (mahoskye/starlims-lsp#422): hint the target's own
-  parameters, not the dispatcher's.
-  *Seen by: app, 2026-12-25, and the server's code.*
-- **A test script with more than 12 small procedures is told to check what it is
-  responsible for** (`script_size_review`). The style guide exempts scripts named
-  `<UnitName>Tests` from the count, by the user's decision of 2027-01-01. The note goes
-  when the language server follows it (mahoskye/starlims-lsp#425).
-  *Seen by: app, 2026-12-25.*
 - **A call to a procedure that no longer exists is told of only in an open file.** After
-  a split or a rename by hand, callers in closed scripts are in Problems nowhere, and
-  neither is a class field that is gone. Asked of `starlims-lsp`: diagnostics for the
-  workspace's closed files (mahoskye/starlims-lsp#423). Unknown fields it leaves out on
-  purpose, since assigning one makes it.
+  a split or a rename by hand, callers in closed scripts are in Problems nowhere. Since
+  0.40.0 the language server answers for closed files when it is asked
+  (`ssl/workspaceDiagnostics`, mahoskye/starlims-lsp#423); the application does not ask yet.
   *Seen by: app, 2026-12-25.*
+- **Calls into a folder with a dot in its name are shown as leading nowhere** in Graph and
+  Blocks, and a flow chart's check says that what they call does not exist, where the
+  project has plain folders (`src/Rain.Days/Gauge.ssl`). Under `Server Scripts/` all is
+  well. The language server does not find them since 0.40.0 (mahoskye/starlims-lsp#437).
+  *Seen by: report, 2027-01-02.*
 - **Health is silent about a renamed category whose only call is a script's own.** A script
   that calls itself by the name its category had before looks the same as one that covers a
   vendor's script of its name, and a wrong hint is worse than none. As soon as another script

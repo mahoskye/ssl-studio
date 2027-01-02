@@ -746,8 +746,8 @@ export const isCallTo = (called: string, ref: string): boolean => {
 
 /**
  * What a script calls, by whole names. The code has `DoProc("Of")` and `oGauge:Read`, and other scripts have an `Of` or a
- * `Read` too: the server says where each call goes. It looks for a class and a data source by the last name alone, so
- * these have the words that are written, and so has what it did not find.
+ * `Read` too: the server says where each call goes. A class, a data source and what it did not find have the words that
+ * are written: a name without its category may stand for more than one of them.
  */
 export const callsIn = <E extends Edge>(edges: readonly E[]): (E & { called: string })[] =>
 	edges.map((e) => ({ ...e, called: e.to?.procedure ? nameIn(e.to.script, e.to.procedure) : e.target.slice(e.target.lastIndexOf(":") + 1) }));
